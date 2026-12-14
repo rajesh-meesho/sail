@@ -14,6 +14,7 @@ use sail_common::spec;
 use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
@@ -906,6 +907,14 @@ fn coerce_comparison_pair(
         }
     }
 
+    // Spark compares a BOOLEAN with a string by casting the string to BOOLEAN.
+    if left_type == DataType::Boolean && is_string_type(&right_type) {
+        return Ok((left, cast_string_to_boolean(right, config.ansi_mode)));
+    }
+    if is_string_type(&left_type) && right_type == DataType::Boolean {
+        return Ok((cast_string_to_boolean(left, config.ansi_mode), right));
+    }
+
     if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
         && is_string_type(&right_type)
     {
@@ -919,6 +928,10 @@ fn coerce_comparison_pair(
         return Ok((left, right));
     }
     Ok((left, right))
+}
+
+fn cast_string_to_boolean(expression: expr::Expr, ansi_mode: bool) -> expr::Expr {
+    ScalarUDF::from(CastStringToBoolean::new(!ansi_mode)).call(vec![expression])
 }
 
 fn coerce_string_to_timestamp(

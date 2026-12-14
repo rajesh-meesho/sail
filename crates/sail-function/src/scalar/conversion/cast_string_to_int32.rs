@@ -149,7 +149,7 @@ pub fn parse_spark_legacy_string_to_i64(value: &str) -> Option<i64> {
     }
 }
 
-fn is_spark_trim_byte(byte: u8) -> bool {
+pub(crate) fn is_spark_trim_byte(byte: u8) -> bool {
     byte <= b' ' || byte == 0x7f
 }
 
