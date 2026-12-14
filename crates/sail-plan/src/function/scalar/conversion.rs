@@ -6,6 +6,7 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_expr::{ExprSchemable, ScalarUDF, expr};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
+use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::time::Time;
@@ -13,6 +14,21 @@ use sail_function::scalar::datetime::time::Time;
 use super::datetime::to_timestamp;
 use crate::error::PlanResult;
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+
+/// `int(x)` and the other integer conversion functions are casts in Spark.
+fn cast_to_integer(target: DataType) -> ScalarFunction {
+    Arc::new(move |input: ScalarFunctionInput| {
+        let arg = input.arguments.one()?;
+        let from = arg.get_type(input.function_context.schema)?;
+        if !input.function_context.plan_config.ansi_mode
+            && LegacyCastToInteger::applies(&from, &target)
+        {
+            Ok(ScalarUDF::new_from_impl(LegacyCastToInteger::new(target.clone())).call(vec![arg]))
+        } else {
+            Ok(datafusion_expr::cast(arg, target.clone()))
+        }
+    })
+}
 
 pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let arg = input.arguments.one()?;
@@ -103,7 +119,7 @@ pub(super) fn list_built_in_conversion_functions() -> Vec<(&'static str, ScalarF
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("bigint", F::cast(DataType::Int64)),
+        ("bigint", cast_to_integer(DataType::Int64)),
         ("binary", F::cast(DataType::Binary)),
         ("boolean", F::custom(cast_to_boolean)),
         ("cast", F::unknown("cast")),
@@ -111,11 +127,11 @@ pub(super) fn list_built_in_conversion_functions() -> Vec<(&'static str, ScalarF
         ("decimal", F::cast(DataType::Decimal128(10, 0))),
         ("double", F::cast(DataType::Float64)),
         ("float", F::cast(DataType::Float32)),
-        ("int", F::cast(DataType::Int32)),
-        ("smallint", F::cast(DataType::Int16)),
+        ("int", cast_to_integer(DataType::Int32)),
+        ("smallint", cast_to_integer(DataType::Int16)),
         ("string", F::custom(cast_to_string)),
         ("time", F::custom(cast_to_time)),
         ("timestamp", F::custom(cast_to_timestamp)),
-        ("tinyint", F::cast(DataType::Int8)),
+        ("tinyint", cast_to_integer(DataType::Int8)),
     ]
 }

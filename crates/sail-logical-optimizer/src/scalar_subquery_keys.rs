@@ -22,6 +22,7 @@ use datafusion_expr::{
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::float_decimal_keys::restore_cast_keys;
@@ -156,7 +157,8 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>()
+                if (function.func.inner().is::<FloatToDecimal>()
+                    || function.func.inner().is::<LegacyCastToInteger>())
                     && matches!(function.args.as_slice(), [Expr::Column(_)]))
     };
     let (left, right) = (
@@ -572,14 +574,15 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// A FLOAT or DOUBLE to DECIMAL cast that Sail plans as a function rounding like Spark.
-    FloatToDecimal(FieldRef, Arc<ScalarUDF>),
+    /// A cast that Sail plans as a function: FLOAT or DOUBLE to DECIMAL rounding like Spark,
+    /// or an integer cast that wraps or saturates with ANSI mode off.
+    Function(FieldRef, Arc<ScalarUDF>),
 }
 
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::FloatToDecimal(field, _) => field,
+            Self::Cast(field) | Self::TryCast(field) | Self::Function(field, _) => field,
         }
     }
 
@@ -589,7 +592,7 @@ impl KeyCast {
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
             }
-            Self::FloatToDecimal(_, function) => {
+            Self::Function(_, function) => {
                 Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
             }
         }
@@ -626,6 +629,20 @@ fn lifted_key<'a>(
             ))
         }
         Expr::ScalarFunction(function) => {
+            if let Some(integer) = function.func.inner().downcast_ref::<LegacyCastToInteger>() {
+                let [Expr::Column(column)] = function.args.as_slice() else {
+                    return None;
+                };
+                // It never yields NULL for a value, so it is a key like CAST.
+                let field = Arc::new(Field::new("", integer.target().clone(), true));
+                return (!pinned.contains(&column.name)).then(|| {
+                    (
+                        Some(KeyCast::Function(field, Arc::clone(&function.func))),
+                        column,
+                        outer,
+                    )
+                });
+            }
             let decimal = function.func.inner().downcast_ref::<FloatToDecimal>()?;
             let [Expr::Column(column)] = function.args.as_slice() else {
                 return None;
@@ -638,7 +655,7 @@ fn lifted_key<'a>(
             // The null-on-overflow form is a key like TRY_CAST, the strict form like CAST.
             (decimal.null_on_overflow() || !pinned.contains(&column.name)).then(|| {
                 (
-                    Some(KeyCast::FloatToDecimal(field, Arc::clone(&function.func))),
+                    Some(KeyCast::Function(field, Arc::clone(&function.func))),
                     column,
                     outer,
                 )
