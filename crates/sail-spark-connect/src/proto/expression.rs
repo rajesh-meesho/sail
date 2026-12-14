@@ -44,12 +44,18 @@ impl TryFrom<Expression> for spec::Expr {
                 is_metadata_column,
             }) => {
                 // The unparsed identifier such as `a.b` is supposed to be parsed as nested
-                // object names. However, there may be raw identifier such as `array(1)` which
-                // cannot be parsed. Therefore, when parsing fails, we create an object name
-                // containing the single raw identifier.
-                let name = parse_object_name(unparsed_identifier.as_str())
+                // object names. A name that is not a SQL identifier, such as `p.@timestamp`, is
+                // split as Spark splits attribute names. A raw identifier such as `array(1)` that
+                // Spark would also reject becomes an object name with the single raw identifier.
+                let name = match parse_object_name(unparsed_identifier.as_str())
                     .and_then(from_ast_object_name)
-                    .unwrap_or_else(|_| spec::ObjectName::from(vec![unparsed_identifier]));
+                {
+                    Ok(name) => name,
+                    Err(_) => spec::ObjectName::from(
+                        parse_spark_attribute_name(&unparsed_identifier)
+                            .unwrap_or_else(|| vec![unparsed_identifier]),
+                    ),
+                };
                 Ok(spec::Expr::UnresolvedAttribute {
                     name,
                     plan_id,
@@ -533,6 +539,54 @@ impl TryFrom<UnresolvedNamedLambdaVariable> for spec::UnresolvedNamedLambdaVaria
     }
 }
 
+/// Splits an attribute name into its parts as Spark's `UnresolvedAttribute.parseAttributeName`
+/// does. Parts are separated by dots outside backticks, a doubled backtick inside backticks is a
+/// literal backtick, and any other character belongs to the part. Returns `None` for a name that
+/// Spark rejects, such as an unclosed backtick or an empty part.
+fn parse_spark_attribute_name(name: &str) -> Option<Vec<String>> {
+    let chars = name.chars().collect::<Vec<_>>();
+    let mut parts = vec![];
+    let mut part = String::new();
+    let mut in_backtick = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_backtick {
+            if c == '`' {
+                if chars.get(i + 1) == Some(&'`') {
+                    part.push('`');
+                    i += 1;
+                } else {
+                    in_backtick = false;
+                    if chars.get(i + 1).is_some_and(|next| *next != '.') {
+                        return None;
+                    }
+                }
+            } else {
+                part.push(c);
+            }
+        } else if c == '`' {
+            if !part.is_empty() {
+                return None;
+            }
+            in_backtick = true;
+        } else if c == '.' {
+            if i == 0 || chars[i - 1] == '.' || i == chars.len() - 1 {
+                return None;
+            }
+            parts.push(std::mem::take(&mut part));
+        } else {
+            part.push(c);
+        }
+        i += 1;
+    }
+    if in_backtick {
+        return None;
+    }
+    parts.push(part);
+    Some(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use std::thread;
@@ -542,7 +596,27 @@ mod tests {
     use sail_sql_analyzer::parser::parse_named_expression;
     use sail_sql_analyzer::query::from_ast_named_expression;
 
+    use super::parse_spark_attribute_name;
     use crate::error::SparkError;
+
+    #[test]
+    fn test_parse_spark_attribute_name() {
+        let parts = |name: &str| parse_spark_attribute_name(name);
+        let expected = |values: &[&str]| Some(values.iter().map(|x| x.to_string()).collect());
+        assert_eq!(parts("p.@timestamp"), expected(&["p", "@timestamp"]));
+        assert_eq!(parts("s.b c"), expected(&["s", "b c"]));
+        assert_eq!(parts("`a.b`"), expected(&["a.b"]));
+        assert_eq!(parts("`s`.d"), expected(&["s", "d"]));
+        assert_eq!(parts("`we``ird`"), expected(&["we`ird"]));
+        assert_eq!(parts("count(a.b)"), expected(&["count(a", "b)"]));
+        assert_eq!(parts("array(1)"), expected(&["array(1)"]));
+        assert_eq!(parts("s..d"), None);
+        assert_eq!(parts("s."), None);
+        assert_eq!(parts(".s"), None);
+        assert_eq!(parts("`s`d"), None);
+        assert_eq!(parts("s.`d"), None);
+        assert_eq!(parts("we`ird"), None);
+    }
 
     #[test]
     fn test_sql_to_expression() -> Result<(), Box<dyn std::error::Error>> {

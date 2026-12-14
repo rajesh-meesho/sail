@@ -843,3 +843,25 @@ def test_renamed_columns_keep_qualifier_of_others(spark, operation, kept, rename
         assert result.select(renamed).collect() == [("a",)]
         with pytest.raises(PySparkException, match=r"(?i)(cannot resolve|missing|unresolved|not found)"):
             result.select(f"t1.{renamed}").collect()
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("p.@timestamp", "t"), ("p.a@b", "y"), ("p.b c", "z"), ("`p`.v", "x"), ("p.`@timestamp`", "t")],
+)
+def test_col_resolves_nested_field_with_special_characters(spark, name, expected):
+    df = spark.sql("SELECT named_struct('@timestamp', 't', 'v', 'x', 'a@b', 'y', 'b c', 'z') AS p")
+    assert df.select(f.col(name)).collect()[0][0] == expected
+
+
+def test_col_splits_dotted_name_that_is_not_an_identifier(spark):
+    df = spark.sql("SELECT 1 AS `count(a.b)`")
+    with pytest.raises(PySparkException):
+        df.select(f.col("count(a.b)")).collect()
+    assert df.select(f.col("`count(a.b)`")).collect()[0][0] == 1
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects the attribute name syntax")
+def test_col_keeps_name_with_empty_part_as_single_name(spark):
+    df = spark.sql("SELECT 1 AS `a..b`")
+    assert df.select(f.col("a..b")).collect()[0][0] == 1
