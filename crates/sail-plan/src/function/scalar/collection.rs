@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::ScalarValue;
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, ScalarUDFImpl, cast, expr, lit, when};
 use datafusion_functions::math::expr_fn::abs;
 use datafusion_functions_nested::expr_fn;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::{array_element, map_element};
 use sail_function::scalar::collection::reverse::Reverse;
@@ -14,6 +17,119 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+
+/// Spark concatenates arrays with different element types by casting them to the common
+/// element type that the `array` function gives the same values. Element types that the
+/// rules below do not cover are left to the `concat` type check:
+/// - With ANSI mode off, a string mixes only with integer and DATE elements, whose list cast
+///   to string gives Spark's text. With ANSI mode on, Spark casts the string to the other type.
+/// - Struct fields must have the same names in the same order, as in Spark.
+fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let fields = arguments
+        .iter()
+        .map(|arg| Ok(arg.to_field(function_context.schema)?.1))
+        .collect::<PlanResult<Vec<_>>>()?;
+    let items = fields
+        .iter()
+        .map(|field| match field.data_type() {
+            DataType::List(item) => Some(item),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    let call = |arguments| ScalarUDF::from(Concat::new()).call(arguments);
+    let Some(items) = items else {
+        return Ok(call(arguments));
+    };
+    let item_types = items
+        .iter()
+        .map(|item| item.data_type().clone())
+        .filter(|data_type| !data_type.is_null())
+        .collect::<Vec<_>>();
+    if item_types
+        .windows(2)
+        .all(|pair| pair[0].equals_datatype(&pair[1]))
+    {
+        return Ok(call(arguments));
+    }
+    let ansi_mode = function_context.plan_config.ansi_mode;
+    if item_types.iter().any(|data_type| data_type.is_string())
+        && !item_types.iter().all(|data_type| {
+            data_type.is_string()
+                || (!ansi_mode && (data_type.is_integer() || *data_type == DataType::Date32))
+        })
+    {
+        return Ok(call(arguments));
+    }
+    if !item_types
+        .windows(2)
+        .all(|pair| struct_names_match(&pair[0], &pair[1]))
+    {
+        return Ok(call(arguments));
+    }
+    let Some(item_type) = ArrayFromValues::new()
+        .coerce_types(&item_types)
+        .ok()
+        .and_then(|types| types.into_iter().next())
+    else {
+        return Ok(call(arguments));
+    };
+    // With ANSI mode on, Spark widens an integer and a FLOAT to DOUBLE.
+    let item_type = if ansi_mode
+        && item_type == DataType::Float32
+        && item_types.iter().any(|data_type| data_type.is_integer())
+    {
+        DataType::Float64
+    } else {
+        item_type
+    };
+    let nullable = items.iter().any(|item| item.is_nullable());
+    let list_type = DataType::List(Arc::new(Field::new_list_field(item_type, nullable)));
+    let arguments = arguments
+        .into_iter()
+        .zip(items)
+        .map(|(arg, item)| {
+            if item.data_type().is_null() {
+                arg
+            } else {
+                cast(arg, list_type.clone())
+            }
+        })
+        .collect();
+    Ok(call(arguments))
+}
+
+/// Whether structs at the same position in two types have the same field names in order.
+fn struct_names_match(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|(left, right)| {
+                    left.name() == right.name()
+                        && struct_names_match(left.data_type(), right.data_type())
+                })
+        }
+        (DataType::List(left), DataType::List(right)) => {
+            struct_names_match(left.data_type(), right.data_type())
+        }
+        // Compare map keys and values, not the names of the Arrow entry struct.
+        (DataType::Map(left, _), DataType::Map(right, _)) => {
+            match (left.data_type(), right.data_type()) {
+                (DataType::Struct(left), DataType::Struct(right)) => {
+                    left.len() == right.len()
+                        && left.iter().zip(right.iter()).all(|(left, right)| {
+                            struct_names_match(left.data_type(), right.data_type())
+                        })
+                }
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
 
 fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let value = input.arguments.one()?;
@@ -81,7 +197,7 @@ pub(super) fn list_built_in_collection_functions() -> Vec<(&'static str, ScalarF
         ("element_at", F::custom(|input| element_at(input, false))),
         ("size", F::custom(size)),
         ("array_concat", F::udf(Concat::new())),
-        ("concat", F::udf(Concat::new())),
+        ("concat", F::custom(concat)),
         ("reverse", F::udf(Reverse::new())),
         ("try_element_at", F::custom(|input| element_at(input, true))),
     ]

@@ -34,6 +34,102 @@ Feature: concat function
         | concat empty array with typed array | array(), array(1, 2, 3) | [1, 2, 3] |
         | concat typed array with empty array | array(1, 2), array()    | [1, 2]    |
 
+  Rule: Arrays with different element types
+
+    # Spark widens the element types to their common type, as the array function does.
+    Scenario Outline: Element types: <case>
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT typeof(r) AS type, r AS result FROM (SELECT concat(<args>) AS r)
+        """
+      Then query result
+        | type   | result   |
+        | <type> | <result> |
+
+      Examples:
+        | case               | args                                                | type                 | result         |
+        | int and decimal    | array(1), array(1.5)                                | array<decimal(11,1)> | [1.0, 1.5]     |
+        | int and bigint     | array(1), array(2L)                                 | array<bigint>        | [1, 2]         |
+        | int and double     | array(1), array(CAST(2.5 AS DOUBLE))                | array<double>        | [1.0, 2.5]     |
+        | int and string     | array(1), array('a')                                | array<string>        | [1, a]         |
+        | tinyint and int    | array(CAST(1 AS TINYINT)), array(300)               | array<int>           | [1, 300]       |
+        | two decimals       | array(1.25), array(100000.5)                        | array<decimal(8,2)>  | [1.25, 100000.50] |
+        | three types        | array(1), array(2L), array(3.5)                     | array<decimal(21,1)> | [1.0, 2.0, 3.5] |
+        | nested arrays      | array(array(1)), array(array(2L))                   | array<array<bigint>> | [[1], [2]]     |
+        | structs            | array(named_struct('a', 1)), array(named_struct('a', 2L)) | array<struct<a:bigint>> | [{1}, {2}] |
+        | int and null       | array(1), array(NULL)                               | array<int>           | [1, NULL]      |
+
+    Scenario Outline: Element types with ANSI mode on: <case>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT typeof(r) AS type, r AS result FROM (SELECT concat(<args>) AS r)
+        """
+      Then query result
+        | type   | result   |
+        | <type> | <result> |
+
+      Examples:
+        | case             | args                                 | type                 | result     |
+        | int and decimal  | array(1), array(1.5)                 | array<decimal(11,1)> | [1.0, 1.5] |
+        | int and float    | array(1), array(CAST(1.5 AS FLOAT))  | array<double>        | [1.0, 1.5] |
+        | bigint and float | array(2L), array(CAST(1.5 AS FLOAT)) | array<double>        | [2.0, 1.5] |
+
+    Scenario: Timestamp arrays without and with a time zone with ANSI mode off
+      Given config spark.sql.ansi.enabled = false
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT typeof(r) AS type, CAST(r AS STRING) AS result
+        FROM (SELECT concat(array(TIMESTAMP_NTZ'2020-01-02 03:04:05'), array(TIMESTAMP'2020-01-02 04:04:05')) AS r)
+        """
+      Then query result
+        | type             | result                                     |
+        | array<timestamp> | [2020-01-02 03:04:05, 2020-01-02 04:04:05] |
+
+    Scenario Outline: Arrays Spark cannot concatenate: <case>
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT concat(<args>) AS result
+        """
+      Then query error .*
+
+      Examples:
+        | case               | args                                                                       |
+        | boolean and string | array(true), array('a')                                                    |
+        | binary and string  | array(X'01'), array('a')                                                   |
+        | struct field order | array(named_struct('a', 1, 'b', 2)), array(named_struct('b', 3L, 'a', 4)) |
+
+    Scenario: Arrays of columns with different element types
+      When query
+        """
+        SELECT concat(a, d) AS result
+        FROM VALUES (1, array(1, 2), array(1.5D)), (2, array(3), NULL), (3, array(), array(2.5D)) AS t(id, a, d)
+        ORDER BY id
+        """
+      Then query result ordered
+        | result          |
+        | [1.0, 2.0, 1.5] |
+        | NULL            |
+        | [2.5]           |
+
+    Scenario: Arrays of INT and an invalid STRING fail with ANSI mode on
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT concat(array(1), array('a')) AS result
+        """
+      Then query error .*
+
+    Scenario: Arrays of BOOLEAN and INT cannot be concatenated
+      When query
+        """
+        SELECT concat(array(true), array(1)) AS result
+        """
+      Then query error .*
+
   Rule: Null propagation
 
     Scenario Outline: Array null propagation: <case>
