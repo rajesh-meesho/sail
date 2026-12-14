@@ -471,8 +471,15 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
                 }
             }
         }
+        // An array of NULL, such as `array(NULL)`, adds null elements to the result.
+        let has_null_elements = arg_types.iter().any(|arg_type| {
+            matches!(arg_type, DataType::List(field) if field.data_type().is_null() && field.is_nullable())
+        });
         // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
         match expr_type {
+            Some(DataType::List(field)) if has_null_elements && !field.is_nullable() => Ok(
+                DataType::List(Arc::new(field.as_ref().clone().with_nullable(true))),
+            ),
             Some(expr_type) => Ok(expr_type),
             None => match arg_types.first() {
                 Some(first) => normalize_list_type(first),
