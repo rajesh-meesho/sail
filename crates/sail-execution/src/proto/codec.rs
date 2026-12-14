@@ -196,6 +196,7 @@ use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::CollectionElement;
 use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -5074,6 +5075,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(ArrayCompact::new()))),
             "spark_cast_string_to_int32" => Ok(Arc::new(ScalarUDF::from(CastStringToInt32::new()))),
+            CastStringToBoolean::NAME => {
+                Ok(Arc::new(ScalarUDF::from(CastStringToBoolean::new(false))))
+            }
+            CastStringToBoolean::TRY_NAME => {
+                Ok(Arc::new(ScalarUDF::from(CastStringToBoolean::new(true))))
+            }
             "sail_hive_partition_value" => {
                 Ok(Arc::new(ScalarUDF::from(HivePartitionValue::default())))
             }
@@ -5319,6 +5326,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ArrayPosition>()
             || node_inner.is::<ArrayCompact>()
             || node_inner.is::<CastStringToInt32>()
+            || node_inner.is::<CastStringToBoolean>()
             || node_inner.is::<HivePartitionValue>()
             || node_inner.is::<VectorCosineSimilarity>()
             || node_inner.is::<VectorInnerProduct>()
@@ -11289,6 +11297,18 @@ mod tests {
             let decoded = round_trip_udf(ScalarUDF::from(SparkOrderKey::new(descending)))?;
             let decoded = downcast_udf::<SparkOrderKey>(&decoded, "SparkOrderKey")?;
             assert_eq!(decoded, &SparkOrderKey::new(descending));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spark_cast_string_to_boolean_udf() -> Result<()> {
+        for null_on_invalid in [false, true] {
+            let udf = ScalarUDF::from(CastStringToBoolean::new(null_on_invalid));
+            let name = udf.name().to_string();
+            let decoded = round_trip_udf(udf)?;
+            downcast_udf::<CastStringToBoolean>(&decoded, "SparkCastStringToBoolean")?;
+            assert_eq!(decoded.name(), name);
         }
         Ok(())
     }
