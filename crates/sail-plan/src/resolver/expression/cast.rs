@@ -15,6 +15,7 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::{
@@ -378,6 +379,11 @@ impl PlanResolver<'_> {
                 DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type),
+            (from, to, false)
+                if !self.config.ansi_mode && LegacyCastToInteger::applies(&from, &to) =>
+            {
+                ScalarUDF::new_from_impl(LegacyCastToInteger::new(to)).call(vec![expr])
+            }
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };

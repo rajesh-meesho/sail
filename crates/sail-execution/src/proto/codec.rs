@@ -199,6 +199,7 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
@@ -4856,6 +4857,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
+            UdfKind::SparkLegacyCastToInteger(r#gen::SparkLegacyCastToIntegerUdf { bit_width }) => {
+                let target = match bit_width {
+                    8 => DataType::Int8,
+                    16 => DataType::Int16,
+                    32 => DataType::Int32,
+                    64 => DataType::Int64,
+                    _ => return plan_err!("invalid integer bit width: {bit_width}"),
+                };
+                let udf = LegacyCastToInteger::new(target);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
             UdfKind::SparkDateFormat(r#gen::SparkDateFormatUdf {
                 session_timezone,
                 nullable,
@@ -5567,6 +5579,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 scale: i32::from(func.scale()),
                 null_on_overflow: func.null_on_overflow(),
             })
+        } else if let Some(func) = node.inner().downcast_ref::<LegacyCastToInteger>() {
+            let bit_width = match func.target() {
+                DataType::Int8 => 8,
+                DataType::Int16 => 16,
+                DataType::Int32 => 32,
+                DataType::Int64 => 64,
+                other => return plan_err!("unsupported legacy integer cast target: {other}"),
+            };
+            UdfKind::SparkLegacyCastToInteger(r#gen::SparkLegacyCastToIntegerUdf { bit_width })
         } else if let Some(func) = node.inner().downcast_ref::<DateFormat>() {
             let session_timezone = func.session_timezone().to_string();
             let nullable = func.nullable();
@@ -13642,6 +13663,22 @@ mod tests {
                 .downcast_ref::<DayTimeIntervalToCalendarInterval>()
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_legacy_cast_to_integer_preserves_target() -> Result<()> {
+        for target in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+        ] {
+            let decoded =
+                round_trip_udf(ScalarUDF::from(LegacyCastToInteger::new(target.clone())))?;
+            let decoded = downcast_udf::<LegacyCastToInteger>(&decoded, "LegacyCastToInteger")?;
+            assert_eq!(decoded.target(), &target);
+        }
         Ok(())
     }
 
