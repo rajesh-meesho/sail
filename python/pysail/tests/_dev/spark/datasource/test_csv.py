@@ -7,6 +7,7 @@ import lzma
 from collections.abc import Mapping
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -293,6 +294,31 @@ def test_csv_read_null_value_with_delimiter(spark, tmp_path):
     (tmp_path / "data.csv").write_text(",x\ny,\n", newline="\n")
     df = spark.read.option("nullValue", "a,b").csv(str(tmp_path)).orderBy("_c1")
     assert df.collect() == [Row(_c0="y", _c1=None), Row(_c0=None, _c1="x")]
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, '1,""\n2,\n3,x\n'),
+        ({"nullValue": "NA"}, '1,""\n2,NA\n3,x\n'),
+        ({"quote": "'"}, '1,""\n2,\n3,x\n'),
+    ],
+)
+def test_csv_write_quotes_empty_strings(spark, tmp_path, options, expected):
+    # Spark writes an empty string as `""`, so that it reads back apart from null.
+    path = str(tmp_path / "data")
+    df = spark.sql("SELECT * FROM VALUES (1, ''), (2, NULL), (3, 'x') AS t(id, v)").coalesce(1)
+    df.write.option("header", "false").options(**options).csv(path)
+    content = "".join(Path(f).read_text() for f in sorted(glob.glob(f"{path}/*.csv")))
+    assert content == expected
+
+
+def test_csv_write_empty_strings_read_back_with_null_value(spark, tmp_path):
+    path = str(tmp_path / "data")
+    df = spark.sql("SELECT * FROM VALUES (1, ''), (2, NULL), (3, 'x') AS t(id, v)")
+    df.write.option("header", "true").option("nullValue", "NA").csv(path)
+    read_df = spark.read.option("header", "true").option("nullValue", "NA").schema("id int, v string").csv(path)
+    assert read_df.orderBy("id").collect() == [Row(id=1, v=""), Row(id=2, v=None), Row(id=3, v="x")]
 
 
 @pytest.mark.parametrize("infer_schema", [True, False])
