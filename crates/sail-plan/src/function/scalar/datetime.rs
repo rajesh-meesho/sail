@@ -1321,6 +1321,11 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
         Expr::Literal(value, _) => value.try_as_str().flatten(),
         _ => None,
     };
+    if let Some(field) = field
+        && let Some(result) = interval_part(&date, field, &input.function_context)?
+    {
+        return Ok(result);
+    }
     let date = date_part_argument(date, field, &input.function_context)?;
     let udf = ScalarUDF::from(DatePart::new());
     match field.map(str::to_ascii_uppercase).as_deref() {
@@ -1328,6 +1333,59 @@ fn date_part(input: ScalarFunctionInput) -> PlanResult<Expr> {
         Some("DOW_ISO" | "DAYOFWEEK_ISO") => Ok(udf.call(vec![lit("ISODOW"), date])),
         _ => Ok(udf.call(vec![part, date])),
     }
+}
+
+/// Extracts a field of an interval as Spark does: DAY and YEAR are whole units, HOUR is
+/// 0 to 23, MINUTE is 0 to 59 and MONTH is 0 to 11, each keeping the sign of the interval.
+/// Returns `None` unless the value is `Duration(Microsecond)` (day-time interval),
+/// `Interval(YearMonth)` or `Interval(MonthDayNano)` (calendar interval).
+fn interval_part(
+    value: &Expr,
+    field: &str,
+    context: &FunctionContextInput,
+) -> PlanResult<Option<Expr>> {
+    let data_type = value.get_type(context.schema)?;
+    let (day_time, month_day_nano) = match &data_type {
+        DataType::Duration(TimeUnit::Microsecond) => (true, false),
+        DataType::Interval(IntervalUnit::YearMonth) => (false, false),
+        DataType::Interval(IntervalUnit::MonthDayNano) => (false, true),
+        _ => return Ok(None),
+    };
+    let has_months = !day_time;
+    let has_time = day_time || month_day_nano;
+    let part = |name: &str| ScalarUDF::from(DatePart::new()).call(vec![lit(name), value.clone()]);
+    let micros = || cast(value.clone(), DataType::Int64);
+    let result = match field.to_ascii_uppercase().as_str() {
+        "YEAR" | "Y" | "YEARS" | "YR" | "YRS" if has_months => cast(part("YEAR"), DataType::Int32),
+        "MONTH" | "MON" | "MONS" | "MONTHS" if has_months => cast(part("MONTH"), DataType::Int8),
+        "DAY" | "D" | "DAYS" if day_time => cast(micros() / lit(MICROS_PER_DAY), DataType::Int32),
+        // The time of a month-day-nano interval can exceed a day; Spark counts whole days of it
+        // and fails if the sum overflows.
+        "DAY" | "D" | "DAYS" if month_day_nano => cast(
+            cast(part("DAY"), DataType::Int64) + cast(part("HOUR"), DataType::Int64) / lit(24_i64),
+            DataType::Int32,
+        ),
+        "HOUR" | "H" | "HOURS" | "HR" | "HRS" if day_time => cast(
+            micros() / lit(3_600_000_000_i64) % lit(24_i64),
+            DataType::Int8,
+        ),
+        "HOUR" | "H" | "HOURS" | "HR" | "HRS" if month_day_nano => {
+            cast(part("HOUR") % lit(24), DataType::Int8)
+        }
+        "MINUTE" | "M" | "MIN" | "MINS" | "MINUTES" if day_time => {
+            cast(micros() / lit(60_000_000_i64) % lit(60_i64), DataType::Int8)
+        }
+        "MINUTE" | "M" | "MIN" | "MINS" | "MINUTES" if month_day_nano => {
+            cast(part("MINUTE"), DataType::Int8)
+        }
+        "SECOND" | "S" | "SEC" | "SECONDS" | "SECS" if has_time => part("SECOND"),
+        _ => {
+            return Err(PlanError::AnalysisError(format!(
+                "[INVALID_EXTRACT_FIELD] Cannot extract `{field}` from an interval of type {data_type}"
+            )));
+        }
+    };
+    Ok(Some(result))
 }
 
 fn months_between(input: ScalarFunctionInput) -> PlanResult<Expr> {
