@@ -143,6 +143,7 @@ impl CsvReadOptions {
             terminator,
             escape,
             comment,
+            null_value: (!null_value.is_empty()).then_some(null_value),
             null_regex,
             schema_infer_max_rec,
             compression,
@@ -269,7 +270,7 @@ mod tests {
         assert_eq!(options.escape, Some(b'*'));
         assert_eq!(options.comment, Some(b'^'));
         assert_eq!(options.has_header, Some(true));
-        assert_eq!(options.null_value, None);
+        assert_eq!(options.null_value, Some("MEOW".to_string()));
         assert_eq!(options.null_regex, Some("^MEOW$".to_string()));
         assert_eq!(options.terminator, Some(b'@'));
         // `inferSchema` defaults to `false` (Spark parity), which collapses

@@ -9,6 +9,7 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 
 const READ_BUFFER_SIZE: usize = 8 * 1024;
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 const REPLACEMENT_CHARACTER: &[u8] = "\u{FFFD}".as_bytes();
 
 #[derive(Debug, PartialEq)]
@@ -307,12 +308,253 @@ impl BlankLineFilter {
     }
 }
 
+/// Where the filter is within a record, following csv_core with `double_quote` on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FieldState {
+    /// No byte of the current record has been read.
+    RecordStart,
+    /// A delimiter was read and the next field has no byte yet.
+    FieldStart,
+    Unquoted,
+    Quoted,
+    /// The escape byte was read inside a quoted field.
+    QuotedEscape,
+    /// A quote was read inside a quoted field: it ends the quotes unless another follows.
+    QuoteInQuoted,
+    Comment,
+}
+
+/// Writes `nullValue` into every unquoted empty field.
+///
+/// Spark reads an unquoted empty field as `nullValue` and a quoted empty field (`""`) as
+/// an empty string. The parsers drop the quotes before the null pattern is applied, so the
+/// two can only be told apart here. Empty lines and the header are left as they are.
+#[derive(Debug)]
+struct EmptyFieldFilter {
+    delimiter: u8,
+    quote: u8,
+    escape: Option<u8>,
+    comment: Option<u8>,
+    terminator: Option<u8>,
+    /// The bytes written for an empty field: `nullValue`, quoted if the parser would
+    /// otherwise split or skip it.
+    marker: Vec<u8>,
+    in_header: bool,
+    state: FieldState,
+    /// How many bytes of a leading UTF-8 BOM have been read, which the parser skips,
+    /// or `None` once the input is past where one could be.
+    bom: Option<usize>,
+}
+
+impl EmptyFieldFilter {
+    fn new(options: &CsvOptions, null_value: &str) -> Self {
+        let delimiter = options.delimiter;
+        let quote = options.quote;
+        let escape = options.escape;
+        let comment = options.comment;
+        let terminator = options.terminator;
+        let special = |byte: u8| {
+            byte == delimiter
+                || byte == quote
+                || Some(byte) == escape
+                || byte == b'\n'
+                || byte == b'\r'
+                || Some(byte) == terminator
+        };
+        let bytes = null_value.as_bytes();
+        let marker = if bytes.iter().any(|&b| special(b)) || bytes.first().copied() == comment {
+            let mut marker = vec![quote];
+            for &byte in bytes {
+                if byte == quote || Some(byte) == escape {
+                    marker.push(escape.unwrap_or(quote));
+                }
+                marker.push(byte);
+            }
+            marker.push(quote);
+            marker
+        } else {
+            bytes.to_vec()
+        };
+        Self {
+            delimiter,
+            quote,
+            escape,
+            comment,
+            terminator,
+            marker,
+            in_header: options.has_header.unwrap_or(false),
+            state: FieldState::RecordStart,
+            bom: Some(0),
+        }
+    }
+
+    /// Without a terminator, csv_core ends a record at `\n`, `\r` or `\r\n`.
+    fn is_terminator(&self, byte: u8) -> bool {
+        match self.terminator {
+            Some(terminator) => byte == terminator,
+            None => byte == b'\n' || byte == b'\r',
+        }
+    }
+
+    /// The offset of the next byte that can end an unquoted field.
+    fn find_field_end(&self, input: &[u8]) -> Option<usize> {
+        match self.terminator {
+            Some(terminator) => memchr::memchr2(self.delimiter, terminator, input),
+            None => memchr::memchr3(self.delimiter, b'\n', b'\r', input),
+        }
+    }
+
+    /// The offset of the next byte that can change the state of a quoted field.
+    fn find_quoted_end(&self, input: &[u8]) -> Option<usize> {
+        match self.escape {
+            Some(escape) => memchr::memchr2(self.quote, escape, input),
+            None => memchr::memchr(self.quote, input),
+        }
+    }
+
+    fn end_record(&mut self) {
+        self.in_header = false;
+        self.state = FieldState::RecordStart;
+    }
+
+    /// Returns the input with the marker before every delimiter or terminator that ends an
+    /// unquoted empty field, or the input itself if it has none.
+    fn filter(&mut self, input: Bytes) -> Bytes {
+        let mut output: Option<Vec<u8>> = None;
+        // `input[kept..position]` is kept, but not copied into `output` yet.
+        let mut kept = 0;
+        let mut position = 0;
+        while let Some(read) = self.bom
+            && position < input.len()
+        {
+            if input[position] == UTF8_BOM[read] {
+                position += 1;
+                self.bom = (read + 1 < UTF8_BOM.len()).then_some(read + 1);
+            } else {
+                self.bom = None;
+                if read > 0 {
+                    // The bytes of an incomplete BOM are field bytes.
+                    self.state = FieldState::Unquoted;
+                }
+            }
+        }
+        while position < input.len() {
+            match self.state {
+                FieldState::Unquoted => match self.find_field_end(&input[position..]) {
+                    Some(offset) => {
+                        position += offset;
+                        if input[position] == self.delimiter {
+                            self.state = FieldState::FieldStart;
+                        } else {
+                            self.end_record();
+                        }
+                        position += 1;
+                    }
+                    None => position = input.len(),
+                },
+                FieldState::Quoted => match self.find_quoted_end(&input[position..]) {
+                    Some(offset) => {
+                        position += offset;
+                        self.state = if input[position] == self.quote {
+                            FieldState::QuoteInQuoted
+                        } else {
+                            FieldState::QuotedEscape
+                        };
+                        position += 1;
+                    }
+                    None => position = input.len(),
+                },
+                FieldState::QuotedEscape => {
+                    self.state = FieldState::Quoted;
+                    position += 1;
+                }
+                // A comment ends at the record terminator, as in Spark and the projected decoder.
+                FieldState::Comment => {
+                    match memchr::memchr(self.terminator.unwrap_or(b'\n'), &input[position..]) {
+                        Some(offset) => {
+                            // A comment line is not a record, so the header may still follow.
+                            self.state = FieldState::RecordStart;
+                            position += offset + 1;
+                        }
+                        None => position = input.len(),
+                    }
+                }
+                state => {
+                    let byte = input[position];
+                    let ends_field = byte == self.delimiter || self.is_terminator(byte);
+                    if state == FieldState::QuoteInQuoted {
+                        self.state = if byte == self.quote {
+                            FieldState::Quoted
+                        } else {
+                            FieldState::Unquoted
+                        };
+                        if !ends_field {
+                            position += 1;
+                        }
+                        continue;
+                    }
+                    if state == FieldState::RecordStart {
+                        if self.comment == Some(byte) {
+                            self.state = FieldState::Comment;
+                            position += 1;
+                            continue;
+                        }
+                        if self.is_terminator(byte) {
+                            // An empty line has no field.
+                            position += 1;
+                            continue;
+                        }
+                    }
+                    if ends_field {
+                        if !self.in_header {
+                            let output = output.get_or_insert_with(|| {
+                                Vec::with_capacity(input.len() + 16 * self.marker.len())
+                            });
+                            output.extend_from_slice(&input[kept..position]);
+                            output.extend_from_slice(&self.marker);
+                            kept = position;
+                        }
+                        if byte == self.delimiter {
+                            self.state = FieldState::FieldStart;
+                        } else {
+                            self.end_record();
+                        }
+                    } else if byte == self.quote {
+                        self.state = FieldState::Quoted;
+                    } else {
+                        self.state = FieldState::Unquoted;
+                    }
+                    position += 1;
+                }
+            }
+        }
+        match output {
+            None => input,
+            Some(mut output) => {
+                output.extend_from_slice(&input[kept..]);
+                Bytes::from(output)
+            }
+        }
+    }
+
+    /// Returns the marker if the input ends with an unquoted empty field.
+    fn finish(&mut self) -> Bytes {
+        if self.state == FieldState::FieldStart && !self.in_header {
+            self.state = FieldState::RecordStart;
+            Bytes::from(self.marker.clone())
+        } else {
+            Bytes::new()
+        }
+    }
+}
+
 /// Prepares the bytes of a CSV file for the parser: invalid UTF-8 is replaced, and
 /// blank lines are dropped unless values may span lines.
 #[derive(Debug, Default)]
 pub(super) struct CsvInputDecoder {
     utf8: LossyUtf8Decoder,
     blank_lines: Option<BlankLineFilter>,
+    empty_fields: Option<EmptyFieldFilter>,
 }
 
 impl CsvInputDecoder {
@@ -322,6 +564,11 @@ impl CsvInputDecoder {
         Self {
             utf8: LossyUtf8Decoder::default(),
             blank_lines: (!multi_line).then(|| BlankLineFilter::new(options.terminator)),
+            empty_fields: options
+                .null_value
+                .as_deref()
+                .filter(|null_value| !null_value.is_empty())
+                .map(|null_value| EmptyFieldFilter::new(options, null_value)),
         }
     }
 
@@ -337,11 +584,26 @@ impl CsvInputDecoder {
 
     fn finish(&mut self) -> Bytes {
         let decoded = self.utf8.finish();
-        self.filter(decoded)
+        let decoded = self.filter(decoded);
+        match &mut self.empty_fields {
+            Some(filter) => {
+                let end = filter.finish();
+                if end.is_empty() {
+                    decoded
+                } else {
+                    [decoded, end].concat().into()
+                }
+            }
+            None => decoded,
+        }
     }
 
     fn filter(&mut self, input: Bytes) -> Bytes {
-        match &mut self.blank_lines {
+        let input = match &mut self.blank_lines {
+            Some(filter) => filter.filter(input),
+            None => input,
+        };
+        match &mut self.empty_fields {
             Some(filter) => filter.filter(input),
             None => input,
         }
@@ -446,7 +708,8 @@ mod tests {
     use futures::{StreamExt, stream};
 
     use super::{
-        BlankLineFilter, CsvInputDecoder, CsvInputReader, LossyUtf8Decoder, decode_csv_input_stream,
+        BlankLineFilter, CsvInputDecoder, CsvInputReader, EmptyFieldFilter, LossyUtf8Decoder,
+        UTF8_BOM, decode_csv_input_stream,
     };
 
     fn split_bytes(input: &[u8], boundary_mask: usize) -> Vec<Bytes> {
@@ -535,6 +798,310 @@ mod tests {
                 "input {:?}, boundary mask {boundary_mask:#b}",
                 String::from_utf8_lossy(input),
             );
+        }
+    }
+
+    fn csv_options(configure: impl FnOnce(&mut CsvOptions)) -> CsvOptions {
+        let mut options = CsvOptions {
+            has_header: Some(false),
+            ..CsvOptions::default()
+        };
+        configure(&mut options);
+        options
+    }
+
+    fn assert_empty_fields_for_all_chunkings(
+        options: &CsvOptions,
+        null_value: &str,
+        input: &[u8],
+        expected: &[u8],
+    ) {
+        let boundary_count = input.len().saturating_sub(1);
+        for boundary_mask in 0..(1 << boundary_count) {
+            let mut filter = EmptyFieldFilter::new(options, null_value);
+            let mut output = split_bytes(input, boundary_mask)
+                .into_iter()
+                .map(|chunk| filter.filter(chunk))
+                .collect::<Vec<_>>()
+                .concat();
+            output.extend_from_slice(&filter.finish());
+            assert_eq!(
+                String::from_utf8_lossy(&output),
+                String::from_utf8_lossy(expected),
+                "input {:?}, boundary mask {boundary_mask:#b}",
+                String::from_utf8_lossy(input),
+            );
+        }
+    }
+
+    #[test]
+    fn test_empty_field_filter_marks_unquoted_empty_fields() {
+        let options = csv_options(|_| {});
+        assert_empty_fields_for_all_chunkings(&options, "N", b",a,\n\"\",b\n", b"N,a,N\n\"\",b\n");
+    }
+
+    #[test]
+    fn test_empty_field_filter_skips_header_and_empty_lines() {
+        let options = csv_options(|o| o.has_header = Some(true));
+        assert_empty_fields_for_all_chunkings(&options, "N", b"a,\n\n,b\n", b"a,\n\nN,b\n");
+    }
+
+    #[test]
+    fn test_empty_field_filter_ignores_delimiters_in_quotes() {
+        let options = csv_options(|_| {});
+        assert_empty_fields_for_all_chunkings(&options, "N", b"\"x,\"\"\",\n", b"\"x,\"\"\",N\n");
+        let options = csv_options(|o| o.escape = Some(b'\\'));
+        assert_empty_fields_for_all_chunkings(&options, "N", b"\"a\\\",\",\n", b"\"a\\\",\",N\n");
+    }
+
+    #[test]
+    fn test_empty_field_filter_marks_fields_before_crlf_and_end_of_input() {
+        let options = csv_options(|_| {});
+        assert_empty_fields_for_all_chunkings(&options, "N", b"1,\r\n2,", b"1,N\r\n2,N");
+    }
+
+    #[test]
+    fn test_empty_field_filter_skips_comment_lines() {
+        let options = csv_options(|o| {
+            o.comment = Some(b'#');
+            o.has_header = Some(true);
+        });
+        assert_empty_fields_for_all_chunkings(&options, "N", b"#,,\nh,\n,1\n", b"#,,\nh,\nN,1\n");
+    }
+
+    #[test]
+    fn test_empty_field_filter_quotes_a_marker_the_parser_would_split() {
+        let options = csv_options(|_| {});
+        assert_empty_fields_for_all_chunkings(&options, "a,b", b",\n", b"\"a,b\",\"a,b\"\n");
+        assert_eq!(
+            EmptyFieldFilter::new(&options, "a\"b").marker,
+            b"\"a\"\"b\""
+        );
+        let options = csv_options(|o| o.escape = Some(b'\\'));
+        assert_eq!(
+            EmptyFieldFilter::new(&options, "a\"b").marker,
+            b"\"a\\\"b\""
+        );
+        let options = csv_options(|o| o.comment = Some(b'#'));
+        assert_eq!(EmptyFieldFilter::new(&options, "#").marker, b"\"#\"");
+    }
+
+    /// Parses CSV input as arrow-csv does, returning each record's fields.
+    fn csv_core_records(options: &CsvOptions, input: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        let mut builder = csv_core::ReaderBuilder::new();
+        builder
+            .delimiter(options.delimiter)
+            .quote(options.quote)
+            .escape(options.escape)
+            .comment(options.comment);
+        if let Some(terminator) = options.terminator {
+            builder.terminator(csv_core::Terminator::Any(terminator));
+        }
+        let mut reader = builder.build();
+        let mut records = Vec::new();
+        let mut output = vec![0; 4 * input.len() + 64];
+        let mut ends = vec![0; 4 * input.len() + 64];
+        // A record read over several calls continues in the rest of the buffers, and its field
+        // ends count from the start of the record.
+        let (mut written, mut ended) = (0, 0);
+        let mut input = input;
+        loop {
+            let (result, read, more_written, more_ended) =
+                reader.read_record(input, &mut output[written..], &mut ends[ended..]);
+            input = &input[read..];
+            written += more_written;
+            ended += more_ended;
+            match result {
+                csv_core::ReadRecordResult::Record => {
+                    let mut start = 0;
+                    records.push(
+                        ends[..ended]
+                            .iter()
+                            .map(|&end| {
+                                let field = output[start..end].to_vec();
+                                start = end;
+                                field
+                            })
+                            .collect(),
+                    );
+                    (written, ended) = (0, 0);
+                }
+                csv_core::ReadRecordResult::End => return records,
+                csv_core::ReadRecordResult::InputEmpty => {}
+                csv_core::ReadRecordResult::OutputFull
+                | csv_core::ReadRecordResult::OutputEndsFull => {
+                    unreachable!("the output buffers fit the input")
+                }
+            }
+        }
+    }
+
+    /// Parses CSV input with the projected decoder over four string columns, padding short
+    /// records and dropping extra fields, returning each row's values.
+    fn projected_rows(
+        options: &CsvOptions,
+        input: &[u8],
+    ) -> std::result::Result<Vec<Vec<Option<String>>>, String> {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_datasource::decoder::Decoder;
+
+        use super::super::projected::{ProjectedCsvDecoder, ProjectedCsvOptions};
+
+        let fields = (0..4)
+            .map(|i| Field::new(format!("c{i}"), DataType::Utf8, true))
+            .collect::<Vec<_>>();
+        let mut decoder = ProjectedCsvDecoder::try_new(ProjectedCsvOptions {
+            schema: std::sync::Arc::new(Schema::new(fields)),
+            projection: (0..4).collect(),
+            delimiter: options.delimiter,
+            quote: options.quote,
+            escape: options.escape,
+            comment: options.comment,
+            terminator: options.terminator,
+            has_header: options.has_header.unwrap_or(false),
+            truncated_rows: true,
+            ignore_extra_fields: true,
+            null_regex: None,
+            batch_size: 1024,
+            eq_filters: Vec::new(),
+        })
+        .map_err(|e| e.to_string())?;
+        let mut batches = Vec::new();
+        let mut buf = input;
+        while !buf.is_empty() {
+            let decoded = decoder.decode(buf).map_err(|e| e.to_string())?;
+            buf = &buf[decoded..];
+            if decoded == 0 {
+                batches.extend(decoder.flush().map_err(|e| e.to_string())?);
+            }
+        }
+        decoder.decode(&[]).map_err(|e| e.to_string())?;
+        batches.extend(decoder.flush().map_err(|e| e.to_string())?);
+        Ok(batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(move |row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| {
+                            let column = column.as_string::<i32>();
+                            (!column.is_null(row)).then(|| column.value(row).to_string())
+                        })
+                        .collect()
+                })
+            })
+            .collect())
+    }
+
+    #[test]
+    fn test_empty_field_filter_only_fills_empty_fields_as_csv_core_reads_them() {
+        // Every short input, and a fixed sample of longer ones, over an alphabet of the bytes
+        // that drive the parser, for each option set. Parsing the filtered input must give the
+        // same records, with only empty fields outside the header changed.
+        let option_sets = [
+            csv_options(|_| {}),
+            csv_options(|o| o.escape = Some(b'\\')),
+            csv_options(|o| {
+                o.comment = Some(b'#');
+                o.has_header = Some(true);
+            }),
+            csv_options(|o| {
+                o.terminator = Some(b'|');
+                o.comment = Some(b'#');
+            }),
+            csv_options(|o| o.escape = Some(b'"')),
+        ];
+        let alphabet = *b",\"\\#\n\r|a";
+        let mut inputs = Vec::new();
+        for length in 0..=4 {
+            for mut index in 0..alphabet.len().pow(length) {
+                let mut input = Vec::new();
+                for _ in 0..length {
+                    input.push(alphabet[index % alphabet.len()]);
+                    index /= alphabet.len();
+                }
+                inputs.push(input);
+            }
+        }
+        // A comment line followed by a quoted value that spans a line break.
+        inputs.push(b"#x|\"\n\",,\"|".to_vec());
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4000 {
+            let length = 5 + next() % 8;
+            inputs.push(
+                (0..length)
+                    .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                    .collect(),
+            );
+        }
+        let marker = b"N";
+        for options in &option_sets {
+            let header = options.has_header.unwrap_or(false);
+            for input in &inputs {
+                for bom in [false, true] {
+                    let input = if bom {
+                        [UTF8_BOM, input].concat()
+                    } else {
+                        input.clone()
+                    };
+                    let mut filter = EmptyFieldFilter::new(options, "N");
+                    let mut filtered = filter.filter(Bytes::from(input.clone())).to_vec();
+                    filtered.extend_from_slice(&filter.finish());
+                    let expected_rows = projected_rows(options, &input);
+                    let actual_rows = projected_rows(options, &filtered);
+                    match (&expected_rows, &actual_rows) {
+                        (Ok(expected_rows), Ok(actual_rows)) => {
+                            assert_eq!(expected_rows.len(), actual_rows.len(), "{input:?}");
+                            for (expected, actual) in expected_rows.iter().zip(actual_rows) {
+                                for (expected, actual) in expected.iter().zip(actual) {
+                                    // Without a null pattern an empty field reads as null.
+                                    assert!(
+                                        expected == actual
+                                            || (expected.is_none()
+                                                && actual.as_deref() == Some("N")),
+                                        "projected {input:?} {filtered:?}"
+                                    );
+                                }
+                            }
+                        }
+                        _ => assert_eq!(
+                            expected_rows.is_ok(),
+                            actual_rows.is_ok(),
+                            "projected {input:?} {filtered:?}"
+                        ),
+                    }
+                    let expected = csv_core_records(options, &input);
+                    let actual = csv_core_records(options, &filtered);
+                    let context = format!(
+                        "input {:?}, filtered {:?}, expected {expected:?}, actual {actual:?}, \
+                             header {header}",
+                        String::from_utf8_lossy(&input),
+                        String::from_utf8_lossy(&filtered)
+                    );
+                    assert_eq!(expected.len(), actual.len(), "{context}");
+                    for (index, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+                        assert_eq!(expected.len(), actual.len(), "{context}");
+                        for (expected, actual) in expected.iter().zip(actual) {
+                            if expected != actual {
+                                assert!(
+                                    expected.is_empty()
+                                        && actual == marker
+                                        && !(header && index == 0),
+                                    "{context}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
