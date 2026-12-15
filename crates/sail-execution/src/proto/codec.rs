@@ -130,7 +130,7 @@ use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::csv::{CsvSink, CsvSource};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -1727,6 +1727,46 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     return plan_err!("Avro sink schema does not match its input");
                 }
                 let sink = AvroSink::try_new(config)?;
+                let sort_order = sort_order
+                    .map(|order| {
+                        let nodes = order
+                            .physical_sort_expr_nodes
+                            .iter()
+                            .map(|node| try_decode_message(node))
+                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                        parse_physical_sort_exprs(
+                            &nodes,
+                            &PhysicalPlanDecodeContext::new(ctx, self),
+                            &input.schema(),
+                            proto_converter,
+                        )
+                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+                    })
+                    .transpose()?
+                    .flatten();
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::CsvSink(r#gen::CsvSinkExecNode {
+                base_config,
+                options,
+                sort_order,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!("CSV sink expects exactly one input, got {}", inputs.len());
+                };
+                let config: datafusion_proto::protobuf::FileSinkConfig =
+                    try_decode_message(&base_config)?;
+                let config = FileSinkConfig::try_from(&config)?;
+                if config.output_schema != input.schema() {
+                    return plan_err!("CSV sink schema does not match its input");
+                }
+                let options = try_decode_message::<gen_datafusion_common::CsvOptions>(&options)?;
+                let options: CsvOptions = (&options).try_into()?;
+                let sink = CsvSink::try_new(config, options)?;
                 let sort_order = sort_order
                     .map(|order| {
                         let nodes = order
@@ -3830,6 +3870,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     base_config: try_encode_message(
                         datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
                     )?,
+                    sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<CsvSink>() {
+                NodeKind::CsvSink(r#gen::CsvSinkExecNode {
+                    base_config: try_encode_message(
+                        datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
+                    )?,
+                    options: try_encode_message(gen_datafusion_common::CsvOptions::try_from(
+                        sink.options(),
+                    )?)?,
                     sort_order,
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
@@ -10475,6 +10525,69 @@ mod tests {
 
         assert_eq!(file_scan.file_compression_type, FileCompressionType::GZIP);
         assert_eq!(csv_source.options(), &expected_options);
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_csv_sink_preserves_options() -> Result<()> {
+        use datafusion::common::parsers::CsvQuoteStyle;
+        use datafusion::datasource::listing::ListingTableUrl;
+        use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
+        use datafusion::datasource::sink::DataSinkExec;
+        use datafusion::logical_expr::dml::InsertOp;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_data_source::formats::csv::CsvSink;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+        let options = CsvOptions {
+            has_header: Some(false),
+            delimiter: b';',
+            quote: b'\'',
+            escape: Some(b'\\'),
+            double_quote: Some(false),
+            null_value: Some("NA".to_string()),
+            compression: CompressionTypeVariant::GZIP,
+            compression_level: Some(7),
+            quote_style: CsvQuoteStyle::NonNumeric,
+            date_format: Some("%d/%m/%Y".to_string()),
+            timestamp_format: Some("%Y-%m-%d %H:%M".to_string()),
+            ignore_leading_whitespace: Some(true),
+            ignore_trailing_whitespace: Some(false),
+            ..Default::default()
+        };
+        let config = FileSinkConfig {
+            original_url: "file:///tmp/out".to_string(),
+            object_store_url: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(
+            ),
+            file_group: Default::default(),
+            table_paths: vec![ListingTableUrl::parse("file:///tmp/out")?],
+            output_schema: Arc::clone(&schema),
+            table_partition_cols: vec![],
+            insert_op: InsertOp::Append,
+            keep_partition_by_columns: false,
+            file_extension: "csv.gz".to_string(),
+            file_output_mode: FileOutputMode::Automatic,
+        };
+        let sink = CsvSink::try_new(config, options.clone())?;
+        let plan = Arc::new(DataSinkExec::new(
+            Arc::new(EmptyExec::new(schema)),
+            Arc::new(sink),
+            None,
+        )) as Arc<dyn ExecutionPlan>;
+        let codec = RemoteExecutionCodec;
+
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<DataSinkExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a data sink"))?;
+        let sink = decoded
+            .sink()
+            .downcast_ref::<CsvSink>()
+            .ok_or_else(|| plan_datafusion_err!("decoded sink is not Sail CSV"))?;
+        assert_eq!(sink.options(), &options);
+        assert_eq!(sink.config().file_extension, "csv.gz");
         Ok(())
     }
 

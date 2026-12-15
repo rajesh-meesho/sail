@@ -20,7 +20,7 @@ mod write;
 
 pub use read::CsvReadFormat;
 pub use source::CsvSource;
-pub use write::CsvWriteFormat;
+pub use write::{CsvSink, CsvWriteFormat};
 
 pub type CsvDataSource = ListingDataSource<CsvFormatFactory>;
 
