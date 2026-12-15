@@ -262,6 +262,39 @@ def test_csv_write_options(spark, sample_df, tmp_path, infer_schema):
     assert sorted(read_df.collect(), key=safe_sort_key) == expected
 
 
+@pytest.mark.parametrize("multi_line", [False, True], ids=["single-line", "multi-line"])
+def test_csv_read_null_value_applies_to_unquoted_empty_fields(spark, tmp_path, multi_line):
+    # An unquoted empty field reads as `nullValue`; a quoted empty field is an empty string.
+    (tmp_path / "data.csv").write_text('id,v,w\n1,,x\n2,"",\n3,NA,y\n', newline="\n")
+    df = (
+        spark.read.option("header", "true")
+        .option("nullValue", "NA")
+        .option("multiLine", multi_line)
+        .csv(str(tmp_path))
+        .orderBy("id")
+    )
+    assert df.collect() == [
+        Row(id="1", v=None, w="x"),
+        Row(id="2", v="", w=None),
+        Row(id="3", v=None, w="y"),
+    ]
+
+
+@pytest.mark.parametrize("schema", ["id int, v int", None], ids=["schema", "inferred"])
+def test_csv_read_null_value_applies_to_unquoted_empty_numbers(spark, tmp_path, schema):
+    (tmp_path / "data.csv").write_text("id,v\n1,NA\n2,5\n3,\n", newline="\n")
+    reader = spark.read.option("header", "true").option("nullValue", "NA")
+    reader = reader.schema(schema) if schema else reader.option("inferSchema", "true")
+    df = reader.csv(str(tmp_path)).orderBy("id")
+    assert [tuple(row) for row in df.collect()] == [(1, None), (2, 5), (3, None)]
+
+
+def test_csv_read_null_value_with_delimiter(spark, tmp_path):
+    (tmp_path / "data.csv").write_text(",x\ny,\n", newline="\n")
+    df = spark.read.option("nullValue", "a,b").csv(str(tmp_path)).orderBy("_c1")
+    assert df.collect() == [Row(_c0="y", _c1=None), Row(_c0=None, _c1="x")]
+
+
 @pytest.mark.parametrize("infer_schema", [True, False])
 def test_csv_read_options(spark, tmp_path, infer_schema):
     path = tmp_path / f"csv_read_options_{infer_schema}"
