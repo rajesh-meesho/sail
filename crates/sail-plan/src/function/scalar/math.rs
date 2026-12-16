@@ -20,15 +20,17 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::math::abs::Abs;
 use sail_function::scalar::math::bin::Bin;
-use sail_function::scalar::math::bround::BRound;
+use sail_function::scalar::math::bround::{BRound, spark_round_decimal_type};
 use sail_function::scalar::math::ceil_floor::{Ceil, Floor};
 use sail_function::scalar::math::conv::Conv;
+use sail_function::scalar::math::decimal_arithmetic::{DecimalArithmetic, DecimalOperator};
 use sail_function::scalar::math::div::Div;
 use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::math::pmod::Pmod;
 use sail_function::scalar::math::rand_poisson::RandPoisson;
 use sail_function::scalar::math::randn::Randn;
 use sail_function::scalar::math::random::Random;
+use sail_function::scalar::math::round_double::RoundDouble;
 use sail_function::scalar::math::signum::Signum;
 use sail_function::scalar::math::sqrt::Sqrt;
 use sail_function::scalar::math::try_add::TryAdd;
@@ -41,7 +43,7 @@ use sail_function::scalar::math::uniform::Uniform;
 use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, legacy_cast_string_to_number};
 use crate::function::datetime_utils::{
     is_interval, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
     with_timestamp_ntz_coercion,
@@ -123,6 +125,49 @@ fn add_day_time_interval_to_string(
 /// Most of the above conditions are handled by DataFusion. Spark-specific coercion differences are
 /// rewritten here before constructing the DataFusion expression. For DataFusion's rules, see:
 ///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
+/// A binary arithmetic operator whose string operands are cast to DOUBLE when the other operand
+/// is a number or a string, as Spark does with ANSI mode off. A string that is not a number
+/// casts to NULL.
+fn string_operands_as_double(
+    f: fn(ScalarFunctionInput) -> PlanResult<Expr>,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> + Send + Sync + 'static {
+    move |input: ScalarFunctionInput| {
+        if input.function_context.plan_config.ansi_mode || input.arguments.len() != 2 {
+            return f(input);
+        }
+        let schema = input.function_context.schema;
+        let types = input
+            .arguments
+            .iter()
+            .map(|arg| arg.get_type(schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        let is_string = |t: &DataType| t.is_string();
+        if !types.iter().any(is_string)
+            || !types
+                .iter()
+                .all(|t| is_string(t) || t.is_numeric() || t == &DataType::Null)
+        {
+            return f(input);
+        }
+        let arguments = input
+            .arguments
+            .into_iter()
+            .zip(&types)
+            .map(|(arg, t)| {
+                if is_string(t) {
+                    legacy_cast_string_to_number(arg, &DataType::Float64)
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        f(ScalarFunctionInput {
+            arguments,
+            function_context: input.function_context,
+        })
+    }
+}
+
 fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ScalarFunctionInput {
         arguments,
@@ -181,9 +226,18 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
                 cast(cast(left, DataType::Int32) + right, DataType::Date32)
             }
+            (Ok(left_type), Ok(right_type)) => spark_decimal_arithmetic(
+                DecimalOperator::Add,
+                &left,
+                &left_type,
+                &right,
+                &right_type,
+                function_context.plan_config.ansi_mode,
+            )
+            .unwrap_or(left + right),
             // TODO: In case getting the type fails, we don't want to fail the query.
             //  Future work is needed here, ideally we create something like `Operator::SparkPlus`.
-            (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left + right,
+            (Err(_), _) | (_, Err(_)) => left + right,
         })
     }
 }
@@ -249,15 +303,30 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             return Ok(expr);
         }
         Ok(match (left_type, right_type) {
+            // Spark gives the days between two dates as a day-time interval.
+            (Ok(DataType::Date32), Ok(DataType::Date32)) => cast(
+                (cast(left, DataType::Int64) - cast(right, DataType::Int64))
+                    * lit(86_400_000_000_i64),
+                DataType::Duration(TimeUnit::Microsecond),
+            ),
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
             }
             (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
                 cast(cast(left, DataType::Int32) - right, DataType::Date32)
             }
+            (Ok(left_type), Ok(right_type)) => spark_decimal_arithmetic(
+                DecimalOperator::Subtract,
+                &left,
+                &left_type,
+                &right,
+                &right_type,
+                function_context.plan_config.ansi_mode,
+            )
+            .unwrap_or(left - right),
             // TODO: In case getting the type fails, we don't want to fail the query.
             //  Future work is needed here, ideally we create something like `Operator::SparkMinus`.
-            (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left - right,
+            (Err(_), _) | (_, Err(_)) => left - right,
         })
     }
 }
@@ -305,10 +374,81 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 DataType::Duration(TimeUnit::Microsecond),
             )
         }
+        (Ok(left_type), Ok(right_type)) => spark_decimal_arithmetic(
+            DecimalOperator::Multiply,
+            &left,
+            &left_type,
+            &right,
+            &right_type,
+            function_context.plan_config.ansi_mode,
+        )
+        .unwrap_or(left * right),
         // TODO: In case getting the type fails, we don't want to fail the query.
         //  Future work is needed here, ideally we create something like `Operator::SparkMultiply`.
-        (Ok(_), Ok(_)) | (Err(_), _) | (_, Err(_)) => left * right,
+        (Err(_), _) | (_, Err(_)) => left * right,
     })
+}
+
+/// The decimal type Spark gives an operand of decimal arithmetic. A DECIMAL keeps its type. When
+/// the other operand is a DECIMAL, an INT, SMALLINT or BIGINT literal takes the fewest digits
+/// that hold its value, and any other integer takes the digits of its type.
+fn spark_decimal_operand(expr: &Expr, data_type: &DataType) -> Option<(u8, i8)> {
+    let literal_digits = |value: i64| -> u8 {
+        let digits = value.unsigned_abs().checked_ilog10().map_or(1, |d| d + 1);
+        // An i64 has at most 19 digits.
+        digits as u8
+    };
+    match (data_type, expr) {
+        (DataType::Decimal128(precision, scale), _) if *scale >= 0 => Some((*precision, *scale)),
+        (_, Expr::Literal(ScalarValue::Int8(Some(v)), _)) => {
+            Some((literal_digits(i64::from(*v)), 0))
+        }
+        (_, Expr::Literal(ScalarValue::Int16(Some(v)), _)) => {
+            Some((literal_digits(i64::from(*v)), 0))
+        }
+        (_, Expr::Literal(ScalarValue::Int32(Some(v)), _)) => {
+            Some((literal_digits(i64::from(*v)), 0))
+        }
+        (_, Expr::Literal(ScalarValue::Int64(Some(v)), _)) => Some((literal_digits(*v), 0)),
+        (DataType::Int8, _) => Some((3, 0)),
+        (DataType::Int16, _) => Some((5, 0)),
+        (DataType::Int32, _) => Some((10, 0)),
+        (DataType::Int64, _) => Some((20, 0)),
+        _ => None,
+    }
+}
+
+/// Plans `+`, `-`, `*` or `/` with a DECIMAL operand and a DECIMAL or integer operand with
+/// Spark's result type and rounding. Returns `None` for other operand types.
+fn spark_decimal_arithmetic(
+    operator: DecimalOperator,
+    left: &Expr,
+    left_type: &DataType,
+    right: &Expr,
+    right_type: &DataType,
+    ansi_mode: bool,
+) -> Option<Expr> {
+    if !matches!(left_type, DataType::Decimal128(..))
+        && !matches!(right_type, DataType::Decimal128(..))
+    {
+        return None;
+    }
+    let (p1, s1) = spark_decimal_operand(left, left_type)?;
+    let (p2, s2) = spark_decimal_operand(right, right_type)?;
+    let (precision, scale) = operator.result_type(p1, s1, p2, s2);
+    let operand = |expr: &Expr, data_type: &DataType, p: u8, s: i8| match data_type {
+        DataType::Decimal128(..) => expr.clone(),
+        _ => cast(expr.clone(), DataType::Decimal128(p, s)),
+    };
+    Some(
+        ScalarUDF::new_from_impl(DecimalArithmetic::new(
+            operator, precision, scale, ansi_mode,
+        ))
+        .call(vec![
+            operand(left, left_type, p1, s1),
+            operand(right, right_type, p2, s2),
+        ]),
+    )
 }
 
 /// Check if an expression represents a zero literal value.
@@ -412,18 +552,29 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors (fast path, better error UX).
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // With ANSI mode off, the zero guard below gives NULL with the result type of the division.
+    if is_zero_literal(&divisor) && function_context.plan_config.ansi_mode {
+        return Err(PlanError::ArrowError(ArrowError::DivideByZero));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
     let dividend_type = dividend.get_type(function_context.schema);
     let divisor_type = divisor.get_type(function_context.schema);
+
+    // Decimal division handles a zero divisor itself, and an integer literal divisor sets
+    // the result type, so it must not be wrapped first.
+    if let (Ok(dividend_type), Ok(divisor_type)) = (&dividend_type, &divisor_type)
+        && let Some(expr) = spark_decimal_arithmetic(
+            DecimalOperator::Divide,
+            &dividend,
+            dividend_type,
+            &divisor,
+            divisor_type,
+            ansi_mode,
+        )
+    {
+        return Ok(expr);
+    }
 
     // Apply runtime zero-divisor guard to the divisor before building the division expression.
     let effective_divisor_type = divisor_type.as_ref().cloned().unwrap_or(DataType::Int32);
@@ -437,8 +588,6 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let div_expr = match (&dividend_type, &divisor_type) {
         // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
         //  Seems to be a bug in DataFusion.
-        // TODO: Cast the precision and scale that matches the Spark's behavior after the division.
-        //  See `test_divide` in python/pysail/tests/spark/test_math.py
         (Ok(DataType::Decimal128(_, _)), Ok(_))
         | (Ok(_), Ok(DataType::Decimal128(_, _)))
         | (Ok(DataType::Decimal256(_, _)), Ok(_))
@@ -478,13 +627,9 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::DivideByZero));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // With ANSI mode off, the zero guard below gives NULL with the result type of the division.
+    if is_zero_literal(&divisor) && function_context.plan_config.ansi_mode {
+        return Err(PlanError::ArrowError(ArrowError::DivideByZero));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -667,15 +812,11 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
     let (dividend, divisor) = arguments.two()?;
 
-    // Plan-time check for literal zero divisors.
-    if is_zero_literal(&divisor) {
-        if function_context.plan_config.ansi_mode {
-            return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
-                "Remainder by zero".to_string(),
-            )));
-        } else {
-            return Ok(Expr::Literal(ScalarValue::Null, None));
-        }
+    // With ANSI mode off, the zero guard below gives NULL with the result type of the remainder.
+    if is_zero_literal(&divisor) && function_context.plan_config.ansi_mode {
+        return Err(PlanError::ArrowError(ArrowError::ArithmeticOverflow(
+            "Remainder by zero".to_string(),
+        )));
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
@@ -744,9 +885,6 @@ fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
     }
 }
 
-// TODO: Spark rounds a DOUBLE via `BigDecimal(d).setScale(scale, HALF_UP)` on the shortest
-//  decimal representation, while DataFusion computes `(x * 10^scale).round() / 10^scale`,
-//  so inexact binary ties differ (e.g. `round('1.005', 2)` is 1.01 in Spark but 1.0 in Sail).
 fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ScalarFunctionInput {
         mut arguments,
@@ -767,19 +905,83 @@ fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
         // TODO: Shared expression resolution raises literal division-by-zero errors before
         //  this guard; defer those errors so a NULL scale can skip the entire value.
         let guarded =
-            when(scale.is_null(), lit(ScalarValue::Utf8(None))).otherwise(value.clone())?;
+            when(scale.clone().is_null(), lit(ScalarValue::Utf8(None))).otherwise(value.clone())?;
         // Preserve Spark's nullable result; the inner ANSI cast still propagates errors.
         *value = try_cast(
             string_to_double(guarded, function_context.plan_config.ansi_mode),
             DataType::Float64,
         );
     }
-    Ok(expr_fn::round(arguments))
+    let digits = match arguments.get(1) {
+        None => Some(0),
+        Some(Expr::Literal(ScalarValue::Int32(Some(digits)), _)) => Some(*digits),
+        Some(_) => None,
+    };
+    match (
+        arguments
+            .first()
+            .map(|v| v.get_type(function_context.schema)),
+        digits,
+    ) {
+        // Spark rounds the decimal of `Double.toString`.
+        (Some(Ok(DataType::Float64)), _) => {
+            let value = arguments.swap_remove(0);
+            Ok(ScalarUDF::from(RoundDouble::new()).call(vec![value, cast(scale, DataType::Int32)]))
+        }
+        // Spark's result type keeps the integral digits plus one and at most `digits` of scale.
+        (Some(Ok(DataType::Decimal128(precision, decimal_scale))), Some(digits)) => {
+            let (precision, decimal_scale) =
+                spark_round_decimal_type(precision, decimal_scale, digits);
+            Ok(cast(
+                expr_fn::round(arguments),
+                DataType::Decimal128(precision, decimal_scale),
+            ))
+        }
+        _ => Ok(expr_fn::round(arguments)),
+    }
 }
 
 /// Spark unary minus / `negative(x)`. Duration negation goes through
 /// `NegateDuration`; everything else uses `Negative`, which honors the ANSI
 /// overflow semantics with `ansi_mode` baked at planning time.
+/// `greatest` or `least`, whose DECIMAL arguments are compared as DOUBLE when a FLOAT or DOUBLE
+/// argument is present, as Spark does.
+fn spark_greatest_least(
+    f: fn(Vec<Expr>) -> Expr,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> + Send + Sync + 'static {
+    let inner = with_timestamp_ntz_coercion(f);
+    move |input: ScalarFunctionInput| {
+        let schema = input.function_context.schema;
+        let types = input
+            .arguments
+            .iter()
+            .map(|arg| arg.get_type(schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_float = types
+            .iter()
+            .any(|t| matches!(t, DataType::Float16 | DataType::Float32 | DataType::Float64));
+        let has_decimal = types
+            .iter()
+            .any(|t| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)));
+        if !(has_float && has_decimal) {
+            return inner(input);
+        }
+        let arguments = input
+            .arguments
+            .into_iter()
+            .zip(types)
+            .map(|(arg, t)| match t {
+                DataType::Decimal128(..) | DataType::Decimal256(..) => cast(arg, DataType::Float64),
+                _ => arg,
+            })
+            .collect();
+        inner(ScalarFunctionInput {
+            arguments,
+            function_context: input.function_context,
+        })
+    }
+}
+
 fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr {
     match arg.get_type(schema) {
         // DataFusion's `Negative` doesn't support Duration types, so route those
@@ -824,11 +1026,11 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("%", F::custom(spark_modulo)),
-        ("*", F::custom(spark_multiply)),
-        ("+", F::custom(spark_plus)),
-        ("-", F::custom(spark_minus)),
-        ("/", F::custom(spark_divide)),
+        ("%", F::custom(string_operands_as_double(spark_modulo))),
+        ("*", F::custom(string_operands_as_double(spark_multiply))),
+        ("+", F::custom(string_operands_as_double(spark_plus))),
+        ("-", F::custom(string_operands_as_double(spark_minus))),
+        ("/", F::custom(string_operands_as_double(spark_divide))),
         ("abs", F::custom(spark_abs)),
         ("acos", F::unary(double(expr_fn::acos))),
         ("acosh", F::unary(double(expr_fn::acosh))),
@@ -856,20 +1058,17 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
+            F::custom(spark_greatest_least(expr_fn::greatest)),
         ),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
-        (
-            "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
-        ),
+        ("least", F::custom(spark_greatest_least(expr_fn::least))),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
         ("log10", F::unary(double(log10))),
         ("log1p", F::unary(double(log1p))),
         ("log2", F::unary(double(log2))),
-        ("mod", F::custom(spark_modulo)),
+        ("mod", F::custom(string_operands_as_double(spark_modulo))),
         ("negative", F::custom(spark_negative)),
         ("pi", F::nullary(expr_fn::pi)),
         ("pmod", F::custom(spark_pmod)),

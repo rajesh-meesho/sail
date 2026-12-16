@@ -23,6 +23,7 @@ use datafusion_expr::{
 };
 use datafusion_functions::utils::make_scalar_function;
 use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 
@@ -63,7 +64,7 @@ impl ToJsonOptions {
     pub const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
     // Default ISO 8601 format with timezone offset (not Z)
     // Using Java DateTimeFormatter patterns
-    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX";
+    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX";
     pub const TIMESTAMP_NTZ_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSS";
     pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
 
@@ -348,12 +349,16 @@ fn array_value_to_json(
             ))
         }
         DataType::Float32 => {
-            downcast_and_convert!(array, index, Float32Array, |v: f32| number_from_f64(
-                v as f64
+            downcast_and_convert!(array, index, Float32Array, |v: f32| float_to_json(
+                f64::from(v),
+                spark_f32_to_string(v)
             ))
         }
         DataType::Float64 => {
-            downcast_and_convert!(array, index, Float64Array, |v: f64| number_from_f64(v))
+            downcast_and_convert!(array, index, Float64Array, |v: f64| float_to_json(
+                v,
+                spark_f64_to_string(v)
+            ))
         }
         DataType::Utf8 => {
             downcast_and_convert!(array, index, StringArray, |v: &str| JsonValue::String(
@@ -698,7 +703,9 @@ fn decimal_to_json_number(value: impl Display, scale: i8) -> Result<JsonValue> {
     Ok(JsonValue::RawNumber(raw))
 }
 
-fn number_from_f64(value: f64) -> JsonValue {
+/// Writes a finite FLOAT or DOUBLE as `text`, its Java `toString` form such as `1.0E20`, as
+/// Spark's JSON generator does, and NaN and infinity as strings.
+fn float_to_json(value: f64, text: String) -> JsonValue {
     if value.is_nan() {
         return JsonValue::String("NaN".to_string());
     }
@@ -709,9 +716,9 @@ fn number_from_f64(value: f64) -> JsonValue {
             JsonValue::String("-Infinity".to_string())
         };
     }
-    serde_json::Number::from_f64(value)
-        .map(JsonValue::Number)
-        .unwrap_or_else(|| JsonValue::String(value.to_string()))
+    RawValue::from_string(text)
+        .map(JsonValue::RawNumber)
+        .unwrap_or_else(|_| JsonValue::String(value.to_string()))
 }
 
 fn parse_boolean_option(value: &str) -> Result<bool> {

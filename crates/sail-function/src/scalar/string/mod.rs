@@ -6,6 +6,7 @@ pub mod btrim;
 pub mod concat_ws;
 pub mod encode_decode;
 pub mod format_number;
+pub mod initcap;
 pub mod jaro_winkler;
 pub mod length;
 pub mod levenshtein;

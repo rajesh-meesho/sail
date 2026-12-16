@@ -243,7 +243,7 @@ impl NumericPercentileAccumulator {
             }
         }
 
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.sort_by(spark_double_order);
         values
     }
 }
@@ -412,7 +412,7 @@ impl MultiNumericPercentileAccumulator {
             }
         }
 
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.sort_by(spark_double_order);
         values
     }
 }
@@ -1708,4 +1708,15 @@ fn extract_literal(expr: &Arc<dyn PhysicalExpr>) -> Result<f64, DataFusionError>
 
     // Use helper function to convert to f64
     scalar_to_f64(&scalar)
+}
+
+/// Spark's ordering of DOUBLE values, in which NaN is greater than any other value and `-0.0`
+/// equals `0.0`.
+fn spark_double_order(a: &f64, b: &f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+    }
 }

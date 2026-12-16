@@ -541,10 +541,14 @@ fn datediff(input: ScalarFunctionInput) -> PlanResult<Expr> {
         2 => {
             let [start, end] = <[Expr; 2]>::try_from(args)
                 .map_err(|_| PlanError::invalid("datediff requires 2 or 3 arguments"))?;
-            Ok(date_days_arithmetic(
-                calendar_date_argument(start, &function_context)?,
-                calendar_date_argument(end, &function_context)?,
-                Operator::Minus,
+            // Spark's `datediff` returns an INT.
+            Ok(cast(
+                date_days_arithmetic(
+                    calendar_date_argument(start, &function_context)?,
+                    calendar_date_argument(end, &function_context)?,
+                    Operator::Minus,
+                ),
+                DataType::Int32,
             ))
         }
         3 => {

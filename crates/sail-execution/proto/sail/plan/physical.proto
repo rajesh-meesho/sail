@@ -383,6 +383,7 @@ message ExtendedScalarUdf {
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
     SparkLegacyCastToIntegerUdf spark_legacy_cast_to_integer = 47;
+    SparkDecimalArithmeticUdf spark_decimal_arithmetic = 48;
   }
 }
 
@@ -505,12 +506,27 @@ message SparkSequenceUdf {
 
 message SparkToStringUdf {
   optional string timezone = 1;
+  bool java_decimal_notation = 2;
 }
 
 message SparkFloatToDecimalUdf {
   uint32 precision = 1;
   int32 scale = 2;
   bool null_on_overflow = 3;
+}
+
+message SparkDecimalArithmeticUdf {
+  SparkDecimalOperator operator = 1;
+  uint32 precision = 2;
+  int32 scale = 3;
+  bool fail_on_overflow = 4;
+}
+
+enum SparkDecimalOperator {
+  SPARK_DECIMAL_OPERATOR_ADD = 0;
+  SPARK_DECIMAL_OPERATOR_SUBTRACT = 1;
+  SPARK_DECIMAL_OPERATOR_MULTIPLY = 2;
+  SPARK_DECIMAL_OPERATOR_DIVIDE = 3;
 }
 
 message SparkLegacyCastToIntegerUdf {

@@ -508,31 +508,22 @@ fn append_to_builder(
         },
         FieldBuilder::Int8(b) => match value {
             Value::Number(num) => {
-                if let Some(n) = num.as_i64() {
-                    b.append_value(n as i8);
-                } else {
-                    b.append_null();
-                }
+                // Spark reads a number out of the field type's range as NULL.
+                b.append_option(num.as_i64().and_then(|n| i8::try_from(n).ok()));
             }
             _ => b.append_null(),
         },
         FieldBuilder::Int16(b) => match value {
             Value::Number(num) => {
-                if let Some(n) = num.as_i64() {
-                    b.append_value(n as i16);
-                } else {
-                    b.append_null();
-                }
+                // Spark reads a number out of the field type's range as NULL.
+                b.append_option(num.as_i64().and_then(|n| i16::try_from(n).ok()));
             }
             _ => b.append_null(),
         },
         FieldBuilder::Int32(b) => match value {
             Value::Number(num) => {
-                if let Some(n) = num.as_i64() {
-                    b.append_value(n as i32);
-                } else {
-                    b.append_null();
-                }
+                // Spark reads a number out of the field type's range as NULL.
+                b.append_option(num.as_i64().and_then(|n| i32::try_from(n).ok()));
             }
             _ => b.append_null(),
         },

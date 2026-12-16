@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use datafusion::arrow::array::make_array;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::utils::take_function_args;
@@ -91,10 +92,32 @@ impl ScalarUDFImpl for Negative {
         } else {
             Arc::clone(&NON_ANSI_CONFIG)
         };
+        let input_type = args.args.first().map(|arg| arg.data_type());
         let args = ScalarFunctionArgs {
             config_options,
             ..args
         };
-        self.inner.invoke_with_args(args)
+        let result = self.inner.invoke_with_args(args)?;
+        // The kernel gives a negated DECIMAL array the default precision and scale with ANSI
+        // mode off. The values are the same at the input's precision and scale.
+        match (result, input_type) {
+            (
+                ColumnarValue::Array(array),
+                Some(
+                    input_type @ (DataType::Decimal32(..)
+                    | DataType::Decimal64(..)
+                    | DataType::Decimal128(..)
+                    | DataType::Decimal256(..)),
+                ),
+            ) if *array.data_type() != input_type => {
+                let data = array
+                    .to_data()
+                    .into_builder()
+                    .data_type(input_type)
+                    .build()?;
+                Ok(ColumnarValue::Array(make_array(data)))
+            }
+            (result, _) => Ok(result),
+        }
     }
 }

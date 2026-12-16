@@ -13,6 +13,7 @@ use sail_function::scalar::collection::concat::Concat;
 use sail_function::scalar::collection::element::{array_element, map_element};
 use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
@@ -42,6 +43,24 @@ fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .collect::<Option<Vec<_>>>();
     let call = |arguments| ScalarUDF::from(Concat::new()).call(arguments);
     let Some(items) = items else {
+        // Spark casts FLOAT and DOUBLE arguments to strings in Java notation, such as `1.0E20`,
+        // and DECIMAL arguments too with ANSI mode off, such as `1.00E-8`.
+        let java_decimal_notation = !function_context.plan_config.ansi_mode;
+        let arguments = arguments
+            .into_iter()
+            .zip(&fields)
+            .map(|(arg, field)| match field.data_type() {
+                DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..) => {
+                    ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(java_decimal_notation))
+                        .call(vec![arg])
+                }
+                _ => arg,
+            })
+            .collect();
         return Ok(call(arguments));
     };
     let item_types = items

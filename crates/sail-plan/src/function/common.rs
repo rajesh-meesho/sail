@@ -17,6 +17,8 @@ use datafusion_expr::{
 use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
@@ -547,4 +549,29 @@ pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool
                 if function.func.inner().is::<CastToVariant>()
         ))
     })?)
+}
+
+/// Whether [`legacy_cast_string_to_number`] casts to `to` like Spark.
+pub(crate) fn is_legacy_string_number_target(to: &DataType) -> bool {
+    matches!(
+        to,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+    )
+}
+
+/// Spark's non-ANSI cast of a string to an integer, FLOAT or DOUBLE type, which gives NULL for a
+/// string that is not a number of that type. Other target types use a plain cast.
+pub(crate) fn legacy_cast_string_to_number(expr: expr::Expr, to: &DataType) -> expr::Expr {
+    match to {
+        DataType::Int32 => ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![expr]),
+        _ => match CastStringToNumber::try_new(to) {
+            Some(udf) => ScalarUDF::new_from_impl(udf).call(vec![expr]),
+            None => cast(expr, to.clone()),
+        },
+    }
 }

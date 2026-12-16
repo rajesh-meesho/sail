@@ -214,30 +214,34 @@ fn coerce_string_temporal_values(
     let has_string = data_types.iter().any(is_string_type);
     let temporal_type =
         common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
-    let arguments = if has_string {
-        if let Some(temporal_type) = temporal_type {
-            if function_context.plan_config.ansi_mode {
-                arguments
-                    .into_iter()
-                    .zip(data_types.iter())
-                    .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
-                    .collect::<PlanResult<Vec<_>>>()?
-            } else {
-                arguments
-                    .into_iter()
-                    .zip(data_types)
-                    .map(|(arg, data_type)| {
-                        if is_temporal_type(&data_type) {
-                            ScalarUDF::from(ToUtf8::new().with_timezone(Some(
+    let arguments = if has_string && !function_context.plan_config.ansi_mode {
+        // With ANSI mode off, the common type of a STRING and a numeric or datetime type is
+        // STRING, and the values are cast to strings as Spark casts them.
+        arguments
+            .into_iter()
+            .zip(data_types)
+            .map(|(arg, data_type)| {
+                if is_temporal_type(&data_type) || data_type.is_numeric() {
+                    ScalarUDF::from(
+                        ToUtf8::new()
+                            .with_timezone(Some(
                                 function_context.plan_config.session_timezone.clone(),
-                            )))
-                            .call(vec![arg])
-                        } else {
-                            arg
-                        }
-                    })
-                    .collect()
-            }
+                            ))
+                            .with_java_decimal_notation(true),
+                    )
+                    .call(vec![arg])
+                } else {
+                    arg
+                }
+            })
+            .collect()
+    } else if has_string {
+        if let Some(temporal_type) = temporal_type {
+            arguments
+                .into_iter()
+                .zip(data_types.iter())
+                .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
+                .collect::<PlanResult<Vec<_>>>()?
         } else {
             arguments
         }
