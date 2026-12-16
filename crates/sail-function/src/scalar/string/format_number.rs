@@ -2,15 +2,18 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int32Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::cast::as_float64_array;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, StringArray};
+use datafusion::arrow::datatypes::{
+    DataType, Decimal128Type, Field, FieldRef, Float64Type, Int64Type,
+};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
-use super::utils::decimal_format::{format_with_parsed_pattern, insert_grouping, parse_pattern};
+use super::utils::decimal_format::{
+    FormatInput, format_with_parsed_pattern, insert_grouping, parse_pattern,
+};
 
 /// Formats a number to a string with comma grouping or a DecimalFormat pattern.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -77,7 +80,7 @@ impl ScalarUDFImpl for FormatNumber {
                 ScalarValue::Utf8(Some(pattern)) => {
                     let parsed = parse_pattern(pattern)?;
                     format_with_scalar_spec(&args[0], |v| {
-                        Some(format_with_parsed_pattern(v, &parsed))
+                        Some(format_with_parsed_pattern(&v, &parsed))
                     })
                 }
                 ScalarValue::Int8(None)
@@ -111,30 +114,31 @@ impl ScalarUDFImpl for FormatNumber {
 }
 
 /// Formats a number with `d` decimal places and comma-separated thousands.
-fn format_number_fixed(value: f64, decimal_places: i32) -> Option<String> {
+fn format_number_fixed(value: FormatInput, decimal_places: i32) -> Option<String> {
     if decimal_places < 0 {
         return None;
     }
-    let d = decimal_places as usize;
-    let rounded = format!("{:.prec$}", value, prec = d);
-    Some(insert_grouping(&rounded, 3))
+    if let Some(text) = value.non_finite_text() {
+        return Some(text.to_string());
+    }
+    Some(insert_grouping(&value.to_fixed(decimal_places as usize), 3))
 }
 
 /// Formats numbers using a single scalar format spec broadcast across all rows.
 fn format_with_scalar_spec(
     number: &ColumnarValue,
-    fmt: impl Fn(f64) -> Option<String>,
+    fmt: impl Fn(FormatInput) -> Option<String>,
 ) -> Result<ColumnarValue> {
     match number {
         ColumnarValue::Scalar(scalar) => {
-            let value = scalar_to_f64(scalar)?;
+            let value = scalar_to_input(scalar)?;
             Ok(ColumnarValue::Scalar(ScalarValue::Utf8(
                 value.and_then(&fmt),
             )))
         }
         ColumnarValue::Array(arr) => {
-            let f64_arr = cast_arrow_array_to_f64(arr)?;
-            let result: StringArray = f64_arr.iter().map(|opt| opt.and_then(&fmt)).collect();
+            let inputs = array_to_inputs(arr)?;
+            let result: StringArray = inputs.into_iter().map(|opt| opt.and_then(&fmt)).collect();
             Ok(ColumnarValue::Array(Arc::new(result)))
         }
     }
@@ -157,9 +161,9 @@ fn format_with_per_row_decimal_places(
 
     match number {
         ColumnarValue::Array(arr) => {
-            let f64_arr = cast_arrow_array_to_f64(arr)?;
-            let result: StringArray = f64_arr
-                .iter()
+            let inputs = array_to_inputs(arr)?;
+            let result: StringArray = inputs
+                .into_iter()
                 .zip(d_arr.iter())
                 .map(|(v_opt, d_opt)| match (v_opt, d_opt) {
                     (Some(v), Some(d)) => format_number_fixed(v, d),
@@ -169,7 +173,7 @@ fn format_with_per_row_decimal_places(
             Ok(ColumnarValue::Array(Arc::new(result)))
         }
         ColumnarValue::Scalar(scalar) => {
-            let value = scalar_to_f64(scalar)?;
+            let value = scalar_to_input(scalar)?;
             let result: StringArray = d_arr
                 .iter()
                 .map(|d_opt| match (value, d_opt) {
@@ -199,14 +203,14 @@ fn format_with_per_row_pattern(
 
     match number {
         ColumnarValue::Array(arr) => {
-            let f64_arr = cast_arrow_array_to_f64(arr)?;
-            let result: Result<Vec<Option<String>>> = f64_arr
-                .iter()
+            let inputs = array_to_inputs(arr)?;
+            let result: Result<Vec<Option<String>>> = inputs
+                .into_iter()
                 .zip(p_arr.iter())
                 .map(|(v_opt, p_opt)| match (v_opt, p_opt) {
                     (Some(v), Some(p)) => {
                         let parsed = parse_pattern(p)?;
-                        Ok(Some(format_with_parsed_pattern(v, &parsed)))
+                        Ok(Some(format_with_parsed_pattern(&v, &parsed)))
                     }
                     _ => Ok(None),
                 })
@@ -215,13 +219,13 @@ fn format_with_per_row_pattern(
             Ok(ColumnarValue::Array(Arc::new(arr)))
         }
         ColumnarValue::Scalar(scalar) => {
-            let value = scalar_to_f64(scalar)?;
+            let value = scalar_to_input(scalar)?;
             let result: Result<Vec<Option<String>>> = p_arr
                 .iter()
                 .map(|p_opt| match (value, p_opt) {
                     (Some(v), Some(p)) => {
                         let parsed = parse_pattern(p)?;
-                        Ok(Some(format_with_parsed_pattern(v, &parsed)))
+                        Ok(Some(format_with_parsed_pattern(&v, &parsed)))
                     }
                     _ => Ok(None),
                 })
@@ -232,32 +236,41 @@ fn format_with_per_row_pattern(
     }
 }
 
-/// Extracts an f64 value from a ScalarValue.
-fn scalar_to_f64(scalar: &ScalarValue) -> Result<Option<f64>> {
+/// Reads a scalar as Spark passes it to `DecimalFormat`: integers and DECIMAL values exactly, and
+/// FLOAT values widened to DOUBLE.
+fn scalar_to_input(scalar: &ScalarValue) -> Result<Option<FormatInput>> {
+    let exact = |v: Option<i64>| {
+        v.map(|v| FormatInput::Exact {
+            unscaled: i128::from(v),
+            scale: 0,
+        })
+    };
     match scalar {
-        ScalarValue::Float64(v) => Ok(*v),
-        ScalarValue::Float32(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::Int8(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::Int16(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::Int32(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::Int64(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::UInt8(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::UInt16(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::UInt32(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::UInt64(v) => Ok(v.map(|x| x as f64)),
-        ScalarValue::Decimal128(v, _, scale) => Ok(v.map(|x| x as f64 / 10f64.powi(*scale as i32))),
-        ScalarValue::Decimal256(v, _, scale) => match v {
-            Some(x) => {
-                let f = x.to_string().parse::<f64>().map_err(|e| {
-                    datafusion_common::DataFusionError::Internal(format!(
-                        "failed to parse Decimal256 as f64: {e}"
-                    ))
-                })?;
-                Ok(Some(f / 10f64.powi(*scale as i32)))
-            }
-            None => Ok(None),
-        },
+        ScalarValue::Float64(v) => Ok(v.map(FormatInput::Float)),
+        ScalarValue::Float32(v) => Ok(v.map(|x| FormatInput::Float(f64::from(x)))),
+        ScalarValue::Int8(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::Int16(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::Int32(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::Int64(v) => Ok(exact(*v)),
+        ScalarValue::UInt8(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::UInt16(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::UInt32(v) => Ok(exact(v.map(i64::from))),
+        ScalarValue::UInt64(v) => Ok(v.map(|v| FormatInput::Exact {
+            unscaled: i128::from(v),
+            scale: 0,
+        })),
+        ScalarValue::Decimal128(v, _, scale) if *scale >= 0 => Ok(v.map(|v| FormatInput::Exact {
+            unscaled: v,
+            scale: *scale as u32,
+        })),
         ScalarValue::Null => Ok(None),
+        other if other.data_type().is_numeric() => {
+            let value = other.cast_to(&DataType::Float64)?;
+            match value {
+                ScalarValue::Float64(v) => Ok(v.map(FormatInput::Float)),
+                _ => Ok(None),
+            }
+        }
         other => exec_err!(
             "`format_number` first argument must be numeric, got {}",
             other.data_type()
@@ -265,9 +278,38 @@ fn scalar_to_f64(scalar: &ScalarValue) -> Result<Option<f64>> {
     }
 }
 
-/// Casts an Arrow array to Float64Array using Arrow's cast kernel.
-fn cast_arrow_array_to_f64(arr: &ArrayRef) -> Result<Float64Array> {
-    let casted = datafusion::arrow::compute::cast(arr, &DataType::Float64)?;
-    let f64_arr = as_float64_array(&casted)?;
-    Ok(f64_arr.clone())
+/// Reads an array as [`scalar_to_input`] reads a scalar.
+fn array_to_inputs(arr: &ArrayRef) -> Result<Vec<Option<FormatInput>>> {
+    match arr.data_type() {
+        DataType::Decimal128(_, scale) if *scale >= 0 => {
+            let scale = *scale as u32;
+            Ok(arr
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .map(|v| v.map(|unscaled| FormatInput::Exact { unscaled, scale }))
+                .collect())
+        }
+        data_type if data_type.is_integer() => {
+            let casted = datafusion::arrow::compute::cast(arr, &DataType::Int64)?;
+            Ok(casted
+                .as_primitive::<Int64Type>()
+                .iter()
+                .map(|v| {
+                    v.map(|v| FormatInput::Exact {
+                        unscaled: i128::from(v),
+                        scale: 0,
+                    })
+                })
+                .collect())
+        }
+        DataType::Null => Ok(vec![None; arr.len()]),
+        _ => {
+            let casted = datafusion::arrow::compute::cast(arr, &DataType::Float64)?;
+            Ok(casted
+                .as_primitive::<Float64Type>()
+                .iter()
+                .map(|v| v.map(FormatInput::Float))
+                .collect())
+        }
+    }
 }

@@ -186,14 +186,20 @@ fn hash_decimal128<F: Fn(&[u8], u32) -> u32>(value: i128, precision: u8, seed: u
         return f(&(value as i64).to_le_bytes(), seed);
     }
     let bytes = value.to_be_bytes();
+    f(&bytes[minimal_twos_complement_start(&bytes)..], seed)
+}
+
+/// Returns where the shortest two's complement form of a big-endian integer starts, as in Java's
+/// `BigInteger.toByteArray`: leading bytes are dropped while they only repeat the sign bit.
+pub(crate) fn minimal_twos_complement_start(bytes: &[u8]) -> usize {
     let mut start = 0;
-    while start < bytes.len() - 1
+    while start + 1 < bytes.len()
         && ((bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
             || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
     {
         start += 1;
     }
-    f(&bytes[start..], seed)
+    start
 }
 
 /// Hash the values in a dictionary array

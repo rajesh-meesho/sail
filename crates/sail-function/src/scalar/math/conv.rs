@@ -70,6 +70,9 @@ impl ScalarUDFImpl for Conv {
         }
 
         let num_str = match num {
+            ColumnarValue::Scalar(scalar) if scalar.is_null() => {
+                return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
+            }
             ColumnarValue::Scalar(scalar) => scalar.to_string(),
             _ => {
                 return Err(unsupported_data_type_exec_err(
@@ -84,18 +87,9 @@ impl ScalarUDFImpl for Conv {
             (
                 ColumnarValue::Scalar(ScalarValue::Int32(Some(from))),
                 ColumnarValue::Scalar(ScalarValue::Int32(Some(to))),
-            ) => {
-                if *from < 2 || *from > 36 || *to < 2 || *to > 36 {
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
-                }
-                match i64::from_str_radix(&num_str, *from as u32) {
-                    Ok(n) => {
-                        let result = to_radix_string(n, *to as u32);
-                        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(result))))
-                    }
-                    Err(_) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
-                }
-            }
+            ) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(spark_conv(
+                &num_str, *from, *to,
+            )))),
             _ => {
                 let types = vec![num.data_type(), from_base.data_type(), to_base.data_type()];
                 Err(unsupported_data_types_exec_err(
@@ -116,16 +110,24 @@ impl ScalarUDFImpl for Conv {
             ));
         };
 
-        let valid_string: bool = matches!(
-            input_type,
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Int32
-        );
+        // Spark casts the number to a string, so other numeric types are read as that text.
+        let input_type = match input_type {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Int32 => {
+                Some(input_type.clone())
+            }
+            DataType::Null => Some(DataType::Utf8),
+            other if other.is_numeric() => Some(DataType::Utf8),
+            _ => None,
+        };
         let valid_from: bool = matches!(from_base_type, DataType::Int32);
         let valid_to: bool = matches!(to_base_type, DataType::Int32);
 
-        if valid_string && valid_from && valid_to {
+        if let Some(input_type) = input_type
+            && valid_from
+            && valid_to
+        {
             Ok(vec![
-                input_type.clone(),
+                input_type,
                 from_base_type.clone(),
                 to_base_type.clone(),
             ])
@@ -175,7 +177,7 @@ fn invoke_vectorized(
 
     let len: usize = array.len();
 
-    if !(2..=36).contains(&from) || !(2..=36).contains(&to) {
+    if !(2..=36).contains(&from) || !(2..=36).contains(&to.unsigned_abs()) {
         return Ok(ColumnarValue::Array(Arc::new(StringArray::from_iter(
             std::iter::repeat_n(None::<String>, len),
         ))));
@@ -185,32 +187,20 @@ fn invoke_vectorized(
             let strings = as_generic_string_array::<i32>(array)?;
             strings
                 .iter()
-                .map(|opt| {
-                    opt.and_then(|s| {
-                        i64::from_str_radix(s, from as u32)
-                            .ok()
-                            .map(|n| to_radix_string(n, to as u32))
-                    })
-                })
+                .map(|opt| opt.and_then(|s| spark_conv(s, from, to)))
                 .collect()
         }
         DataType::LargeUtf8 => {
             let strings = as_generic_string_array::<i64>(array)?;
             strings
                 .iter()
-                .map(|opt| {
-                    opt.and_then(|s| {
-                        i64::from_str_radix(s, from as u32)
-                            .ok()
-                            .map(|n| to_radix_string(n, to as u32))
-                    })
-                })
+                .map(|opt| opt.and_then(|s| spark_conv(s, from, to)))
                 .collect()
         }
         DataType::Int32 => {
             let ints = as_primitive_array::<Int32Type>(array);
             ints.iter()
-                .map(|opt| opt.map(|v| to_radix_string(v as i64, to as u32)))
+                .map(|opt| opt.and_then(|v| spark_conv(&v.to_string(), from, to)))
                 .collect()
         }
         _ => {
@@ -229,34 +219,69 @@ fn invoke_vectorized(
     Ok(ColumnarValue::Array(Arc::new(result)))
 }
 
-fn to_radix_string(mut n: i64, radix: u32) -> String {
-    if n == 0 {
-        return "0".to_string();
+/// Converts a number between bases as Spark's `NumberConverter` does. Spaces around the number
+/// are ignored. The digits after an
+/// optional `-` are read up to the first character that is not a digit in `from`, as an unsigned
+/// 64-bit value that becomes all ones on overflow. A negative number is written in two's
+/// complement when `to` is positive, and with a sign when `to` is negative.
+fn spark_conv(num: &str, from: i32, to: i32) -> Option<String> {
+    let num = num.trim_matches(' ');
+    if !(2..=36).contains(&from) || !(2..=36).contains(&to.unsigned_abs()) || num.is_empty() {
+        return None;
     }
+    let (mut negative, digits) = match num.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, num),
+    };
+    let from = from as u32;
+    let mut value: u64 = 0;
+    for c in digits.chars() {
+        let Some(digit) = c.to_digit(from) else {
+            break;
+        };
+        match value
+            .checked_mul(from as u64)
+            .and_then(|v| v.checked_add(digit as u64))
+        {
+            Some(v) => value = v,
+            None => {
+                value = u64::MAX;
+                break;
+            }
+        }
+    }
+    if negative && to > 0 {
+        value = if (value as i64) < 0 {
+            u64::MAX
+        } else {
+            value.wrapping_neg()
+        };
+    }
+    if to < 0 && (value as i64) < 0 {
+        value = value.wrapping_neg();
+        negative = true;
+    }
+    let mut text = to_unsigned_radix_string(value, to.unsigned_abs());
+    if negative && to < 0 {
+        text.insert(0, '-');
+    }
+    Some(text)
+}
 
-    let negative: bool = n < 0;
-    n = n.abs();
-
-    let mut digits: Vec<char> = vec![];
-    let radix: i64 = radix as i64;
-
+fn to_unsigned_radix_string(mut n: u64, radix: u32) -> String {
+    let mut digits = vec![];
     loop {
-        let rem: u8 = (n % radix) as u8;
+        let digit = (n % radix as u64) as u32;
         digits.push(
-            char::from_digit(rem as u32, 36)
+            char::from_digit(digit, radix)
                 .map(|c| c.to_ascii_uppercase())
                 .unwrap_or('?'),
         );
-        n /= radix;
+        n /= radix as u64;
         if n == 0 {
             break;
         }
     }
-
-    if negative {
-        digits.push('-');
-    }
-
     digits.iter().rev().collect()
 }
 
@@ -264,28 +289,35 @@ fn to_radix_string(mut n: i64, radix: u32) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn test_to_radix_string_basic_cases() {
-        assert_eq!(to_radix_string(10, 2), "1010");
-        assert_eq!(to_radix_string(10, 8), "12");
-        assert_eq!(to_radix_string(10, 10), "10");
-        assert_eq!(to_radix_string(10, 16), "A");
-        assert_eq!(to_radix_string(255, 16), "FF");
-        assert_eq!(to_radix_string(31, 16), "1F");
-        assert_eq!(to_radix_string(36, 36), "10");
-    }
-
-    #[test]
-    fn test_to_radix_string_negative_values() {
-        assert_eq!(to_radix_string(-10, 2), "-1010");
-        assert_eq!(to_radix_string(-10, 8), "-12");
-        assert_eq!(to_radix_string(-10, 10), "-10");
-        assert_eq!(to_radix_string(-10, 16), "-A");
-    }
-
-    #[test]
-    fn test_to_radix_string_zero() {
-        assert_eq!(to_radix_string(0, 2), "0");
-        assert_eq!(to_radix_string(0, 10), "0");
-        assert_eq!(to_radix_string(0, 36), "0");
+    fn test_conv_matches_spark() {
+        assert_eq!(spark_conv("10", 10, 2).as_deref(), Some("1010"));
+        assert_eq!(spark_conv("255", 10, 16).as_deref(), Some("FF"));
+        assert_eq!(spark_conv("ff", 16, 10).as_deref(), Some("255"));
+        assert_eq!(spark_conv("0", 10, 36).as_deref(), Some("0"));
+        assert_eq!(
+            spark_conv("-7", 10, 16).as_deref(),
+            Some("FFFFFFFFFFFFFFF9")
+        );
+        assert_eq!(
+            spark_conv("-2147483648", 10, 16).as_deref(),
+            Some("FFFFFFFF80000000")
+        );
+        assert_eq!(spark_conv("-7", 10, -16).as_deref(), Some("-7"));
+        assert_eq!(
+            spark_conv("FFFFFFFFFFFFFFF9", 16, -10).as_deref(),
+            Some("-7")
+        );
+        assert_eq!(spark_conv("12x4", 10, 16).as_deref(), Some("C"));
+        assert_eq!(spark_conv("x", 10, 16).as_deref(), Some("0"));
+        assert_eq!(
+            spark_conv("99999999999999999999999", 10, 16).as_deref(),
+            Some("FFFFFFFFFFFFFFFF")
+        );
+        assert_eq!(spark_conv("", 10, 16), None);
+        assert_eq!(spark_conv(" 7", 10, 16).as_deref(), Some("7"));
+        assert_eq!(spark_conv("-", 10, 16).as_deref(), Some("0"));
+        assert_eq!(spark_conv("zz", 36, 10).as_deref(), Some("1295"));
+        assert_eq!(spark_conv("10", 1, 16), None);
+        assert_eq!(spark_conv("10", 10, 37), None);
     }
 }

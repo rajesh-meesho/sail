@@ -186,10 +186,24 @@ fn trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (date, part) = input.arguments.two()?;
     // Spark truncates the date of a TIMESTAMP in the session time zone.
     let date = date_part_argument(date, Some("day"), &input.function_context)?;
-    Ok(cast(
-        expr_fn::date_trunc(trunc_part_conversion(part), date),
-        DataType::Date32,
-    ))
+    // Spark's `trunc` gives NULL for any unit finer than a week and for an unknown unit.
+    let supported = expr_fn::upper(part.clone()).in_list(
+        [
+            "WEEK", "MON", "MONTH", "MM", "QUARTER", "YEAR", "YYYY", "YY",
+        ]
+        .into_iter()
+        .map(lit)
+        .collect(),
+        false,
+    );
+    Ok(when(
+        supported,
+        cast(
+            expr_fn::date_trunc(trunc_part_conversion(part), date),
+            DataType::Date32,
+        ),
+    )
+    .otherwise(lit(ScalarValue::Date32(None)))?)
 }
 
 fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -394,15 +408,44 @@ fn dateadd(input: ScalarFunctionInput, function_name: &str) -> PlanResult<Expr> 
     }
 }
 
-fn make_date(year: Expr, month: Expr, day: Expr) -> Expr {
+fn make_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (year, month, day) = input.arguments.three()?;
     match (&year, &month, &day) {
         (Expr::Literal(ScalarValue::Null, metadata), _, _)
         | (_, Expr::Literal(ScalarValue::Null, metadata), _)
         | (_, _, Expr::Literal(ScalarValue::Null, metadata)) => {
-            Expr::Literal(ScalarValue::Null, metadata.clone())
+            return Ok(Expr::Literal(ScalarValue::Null, metadata.clone()));
         }
-        _ => expr_fn::make_date(year, month, day),
+        _ => {}
     }
+    if input.function_context.plan_config.ansi_mode {
+        return Ok(expr_fn::make_date(year, month, day));
+    }
+    // With ANSI mode off, Spark gives NULL for a day that is not in the calendar.
+    let (y, m, d) = (
+        cast(year.clone(), DataType::Int64),
+        cast(month.clone(), DataType::Int64),
+        cast(day.clone(), DataType::Int64),
+    );
+    let leap = (y.clone() % lit(4_i64))
+        .eq(lit(0_i64))
+        .and((y.clone() % lit(100_i64)).not_eq(lit(0_i64)))
+        .or((y % lit(400_i64)).eq(lit(0_i64)));
+    let days_in_month = when(m.clone().eq(lit(2_i64)).and(leap), lit(29_i64))
+        .when(m.clone().eq(lit(2_i64)), lit(28_i64))
+        .when(
+            m.clone()
+                .in_list(vec![lit(4_i64), lit(6_i64), lit(9_i64), lit(11_i64)], false),
+            lit(30_i64),
+        )
+        .otherwise(lit(31_i64))?;
+    let valid = m
+        .clone()
+        .between(lit(1_i64), lit(12_i64))
+        .and(d.clone().gt_eq(lit(1_i64)))
+        .and(d.lt_eq(days_in_month));
+    Ok(when(valid, expr_fn::make_date(year, month, day))
+        .otherwise(lit(ScalarValue::Date32(None)))?)
 }
 
 fn date_days_arithmetic(dt1: Expr, dt2: Expr, op: Operator) -> Expr {
@@ -1722,7 +1765,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "localtimestamp",
             F::custom(current_localtimestamp_microseconds),
         ),
-        ("make_date", F::ternary(make_date)),
+        ("make_date", F::custom(make_date)),
         ("make_dt_interval", F::udf(SparkMakeDtInterval::new())),
         ("make_interval", F::udf(SparkMakeInterval::new())),
         ("make_time", F::udf(MakeTime::new())),

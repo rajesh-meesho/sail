@@ -49,11 +49,126 @@ use crate::function::datetime_utils::{
     with_timestamp_ntz_coercion,
 };
 
+/// Plans `try_add`, `try_subtract` or `try_multiply` of two numbers whose types the `try_*`
+/// functions do not take: integers of different or small widths, DECIMAL or floating-point
+/// values. The result has Spark's type for the operator and is NULL where Spark's overflows.
+/// Returns `None` for other operand types.
+fn try_numeric_arithmetic(
+    operator: DecimalOperator,
+    left: &Expr,
+    left_type: &DataType,
+    right: &Expr,
+    right_type: &DataType,
+) -> Option<Expr> {
+    if !left_type.is_numeric() || !right_type.is_numeric() {
+        return None;
+    }
+    if let Some(expr) =
+        spark_decimal_arithmetic(operator, left, left_type, right, right_type, false)
+    {
+        return Some(expr);
+    }
+    let binary = |left: Expr, right: Expr| match operator {
+        DecimalOperator::Add => left + right,
+        DecimalOperator::Subtract => left - right,
+        DecimalOperator::Multiply => left * right,
+        DecimalOperator::Divide => left / right,
+    };
+    if left_type.is_floating() || right_type.is_floating() {
+        return Some(binary(
+            cast(left.clone(), DataType::Float64),
+            cast(right.clone(), DataType::Float64),
+        ));
+    }
+    let width = |data_type: &DataType| match data_type {
+        DataType::Int8 => Some(8),
+        DataType::Int16 => Some(16),
+        DataType::Int32 => Some(32),
+        DataType::Int64 => Some(64),
+        _ => None,
+    };
+    let (left_width, right_width) = (width(left_type)?, width(right_type)?);
+    if left_width == right_width && left_width >= 32 {
+        return None;
+    }
+    let result_type = if left_width >= right_width {
+        left_type.clone()
+    } else {
+        right_type.clone()
+    };
+    let wide_type = if left_width.max(right_width) == 64 {
+        DataType::Int64
+    } else {
+        DataType::Int32
+    };
+    let left = cast(left.clone(), wide_type.clone());
+    let right = cast(right.clone(), wide_type.clone());
+    let wide = match operator {
+        DecimalOperator::Add => ScalarUDF::from(TryAdd::new()).call(vec![left, right]),
+        DecimalOperator::Subtract => ScalarUDF::from(TrySubtract::new()).call(vec![left, right]),
+        DecimalOperator::Multiply => ScalarUDF::from(TryMult::new()).call(vec![left, right]),
+        DecimalOperator::Divide => return None,
+    };
+    if result_type == wide_type {
+        return Some(wide);
+    }
+    let (min, max) = match result_type {
+        DataType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+        _ => (i64::from(i16::MIN), i64::from(i16::MAX)),
+    };
+    let wide = cast(wide, DataType::Int64);
+    when(
+        wide.clone().between(lit(min), lit(max)),
+        cast(wide, result_type.clone()),
+    )
+    .otherwise(lit(ScalarValue::try_from(&result_type).ok()?))
+    .ok()
+}
+
+/// `try_divide` with a DECIMAL operand divides with Spark's decimal rules, giving NULL for a zero
+/// divisor or an overflow.
+fn try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (left, right) = input.arguments.two()?;
+    let schema = input.function_context.schema;
+    let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
+    Ok(spark_decimal_arithmetic(
+        DecimalOperator::Divide,
+        &left,
+        &left_type,
+        &right,
+        &right_type,
+        false,
+    )
+    .unwrap_or_else(|| ScalarUDF::from(TryDiv::new()).call(vec![left, right])))
+}
+
+fn try_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (left, right) = input.arguments.two()?;
+    let schema = input.function_context.schema;
+    let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
+    Ok(try_numeric_arithmetic(
+        DecimalOperator::Multiply,
+        &left,
+        &left_type,
+        &right,
+        &right_type,
+    )
+    .unwrap_or_else(|| ScalarUDF::from(TryMult::new()).call(vec![left, right])))
+}
+
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
     let (left, right) = input.arguments.two()?;
     let context = input.function_context;
     let left_type = left.get_type(context.schema)?;
     let right_type = right.get_type(context.schema)?;
+    let operator = if subtract {
+        DecimalOperator::Subtract
+    } else {
+        DecimalOperator::Add
+    };
+    if let Some(expr) = try_numeric_arithmetic(operator, &left, &left_type, &right, &right_type) {
+        return Ok(expr);
+    }
     let (timestamp, label, interval) = match (&left_type, &right_type) {
         (DataType::Timestamp(TimeUnit::Microsecond, label), ty) if is_interval(ty) => {
             (left, label, right)
@@ -125,14 +240,15 @@ fn add_day_time_interval_to_string(
 /// Most of the above conditions are handled by DataFusion. Spark-specific coercion differences are
 /// rewritten here before constructing the DataFusion expression. For DataFusion's rules, see:
 ///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-/// A binary arithmetic operator whose string operands are cast to DOUBLE when the other operand
-/// is a number or a string, as Spark does with ANSI mode off. A string that is not a number
-/// casts to NULL.
+/// A unary or binary arithmetic operator whose string operands are cast to DOUBLE when every
+/// operand is a number or a string, as Spark does with ANSI mode off. A string that is not a
+/// number casts to NULL.
 fn string_operands_as_double(
     f: fn(ScalarFunctionInput) -> PlanResult<Expr>,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> + Send + Sync + 'static {
     move |input: ScalarFunctionInput| {
-        if input.function_context.plan_config.ansi_mode || input.arguments.len() != 2 {
+        if input.function_context.plan_config.ansi_mode || !(1..=2).contains(&input.arguments.len())
+        {
             return f(input);
         }
         let schema = input.function_context.schema;
@@ -515,8 +631,18 @@ fn make_safe_divisor(
         return divisor;
     }
 
+    // Arrow compares floats by total order, where -0.0 differs from 0.0, so a float divisor is
+    // compared by its absolute value.
+    let is_float = matches!(
+        divisor_type,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    );
     if ansi_mode {
-        let zero_check = divisor.clone().eq(lit(0));
+        let zero_check = if is_float {
+            expr_fn::abs(divisor.clone()).eq(lit(0))
+        } else {
+            divisor.clone().eq(lit(0))
+        };
         let raise = Expr::ScalarFunction(expr::ScalarFunction {
             func: Arc::new(ScalarUDF::from(RaiseError::new())),
             args: vec![lit(error_message)],
@@ -526,6 +652,18 @@ fn make_safe_divisor(
             when_then_expr: vec![(Box::new(zero_check), Box::new(raise))],
             else_expr: Some(Box::new(divisor)),
         })
+    } else if is_float {
+        match ScalarValue::try_from(divisor_type) {
+            Ok(null) => Expr::Case(expr::Case {
+                expr: None,
+                when_then_expr: vec![(
+                    Box::new(expr_fn::abs(divisor.clone()).eq(lit(0))),
+                    Box::new(lit(null)),
+                )],
+                else_expr: Some(Box::new(divisor)),
+            }),
+            Err(_) => expr_fn::nullif(divisor, lit(0)),
+        }
     } else {
         expr_fn::nullif(divisor, lit(0))
     }
@@ -820,7 +958,26 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
+    let dividend_type = dividend.get_type(function_context.schema);
     let divisor_type = divisor.get_type(function_context.schema);
+
+    // Spark's remainder of decimals is `DECIMAL(min(p1 - s1, p2 - s2) + max(s1, s2), max(s1, s2))`.
+    let decimal_result_type = match (&dividend_type, &divisor_type) {
+        (Ok(left_type), Ok(right_type))
+            if matches!(left_type, DataType::Decimal128(..))
+                || matches!(right_type, DataType::Decimal128(..)) =>
+        {
+            spark_decimal_operand(&dividend, left_type)
+                .zip(spark_decimal_operand(&divisor, right_type))
+                .map(|((p1, s1), (p2, s2))| {
+                    let scale = s1.max(s2);
+                    let integral = (p1 as i16 - s1 as i16).min(p2 as i16 - s2 as i16);
+                    let precision = (integral + scale as i16).clamp(1, 38) as u8;
+                    DataType::Decimal128(precision, scale)
+                })
+        }
+        _ => None,
+    };
 
     // Apply runtime zero-divisor guard to the divisor before building the modulo expression.
     let effective_divisor_type = divisor_type.unwrap_or(DataType::Int32);
@@ -831,11 +988,16 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
         "Remainder by zero",
     );
 
-    Ok(Expr::BinaryExpr(BinaryExpr {
+    let remainder = Expr::BinaryExpr(BinaryExpr {
         left: Box::new(dividend),
         op: Operator::Modulo,
         right: Box::new(divisor),
-    }))
+    });
+    // The remainder is smaller in magnitude than both operands, so it fits the Spark type.
+    Ok(match decimal_result_type {
+        Some(data_type) => cast(remainder, data_type),
+        None => remainder,
+    })
 }
 
 fn spark_abs(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -1022,7 +1184,67 @@ fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
     ))
 }
 
+/// Math functions whose string arguments Spark casts to DOUBLE.
+const STRING_AS_DOUBLE_FUNCTIONS: &[&str] = &[
+    "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "bround", "cbrt", "ceil",
+    "ceiling", "cos", "cosh", "cot", "csc", "degrees", "exp", "expm1", "floor", "hypot", "ln",
+    "log", "log10", "log1p", "log2", "negative", "pmod", "positive", "pow", "power", "radians",
+    "rint", "round", "sec", "sign", "signum", "sin", "sinh", "sqrt", "tan", "tanh",
+];
+
+/// With ANSI mode off, passes the string arguments of `f` as a legacy cast to DOUBLE, which is
+/// NULL for text that is not a number, when every argument is a string, a number or NULL.
+fn string_arguments_as_double(f: ScalarFunction) -> ScalarFunction {
+    Arc::new(move |input: ScalarFunctionInput| {
+        if input.function_context.plan_config.ansi_mode {
+            return f(input);
+        }
+        let schema = input.function_context.schema;
+        let types = input
+            .arguments
+            .iter()
+            .map(|arg| arg.get_type(schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !types.iter().any(|t| t.is_string())
+            || !types
+                .iter()
+                .all(|t| t.is_string() || t.is_numeric() || t == &DataType::Null)
+        {
+            return f(input);
+        }
+        let arguments = input
+            .arguments
+            .into_iter()
+            .zip(&types)
+            .map(|(arg, t)| {
+                if t.is_string() {
+                    legacy_cast_string_to_number(arg, &DataType::Float64)
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        f(ScalarFunctionInput {
+            arguments,
+            function_context: input.function_context,
+        })
+    })
+}
+
 pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunction)> {
+    list_math_functions()
+        .into_iter()
+        .map(|(name, f)| {
+            if STRING_AS_DOUBLE_FUNCTIONS.contains(&name) {
+                (name, string_arguments_as_double(f))
+            } else {
+                (name, f)
+            }
+        })
+        .collect()
+}
+
+fn list_math_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
@@ -1094,8 +1316,8 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
             "try_add",
             F::custom(|input| try_interval_arithmetic(input, false)),
         ),
-        ("try_divide", F::udf(TryDiv::new())),
-        ("try_multiply", F::udf(TryMult::new())),
+        ("try_divide", F::custom(try_divide)),
+        ("try_multiply", F::custom(try_multiply)),
         ("try_mod", F::udf(TryMod::new())),
         (
             "try_subtract",

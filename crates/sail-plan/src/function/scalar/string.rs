@@ -8,7 +8,9 @@ use datafusion::functions::regex::expr_fn as regex_fn;
 use datafusion::functions::regex::regexpcount::RegexpCountFunc;
 use datafusion_common::types::NativeType;
 use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit, try_cast, when};
+use datafusion_expr::{
+    ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, expr, lit, try_cast, when,
+};
 use datafusion_functions_nested::expr_fn::array_element;
 use datafusion_spark::function::math::expr_fn as math_fn;
 use datafusion_spark::function::string::elt::SparkElt;
@@ -629,6 +631,39 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
 }
 
+/// `decode(bin, charset)` decodes bytes. With more arguments, `decode(expr, search, result, ...
+/// [, default])` gives the result of the first search value equal to `expr`, where NULL equals
+/// NULL, as Spark does.
+fn decode(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let mut arguments = input.arguments;
+    if arguments.len() < 3 {
+        return Ok(ScalarUDF::from(Decode::new()).call(arguments));
+    }
+    let value = arguments.remove(0);
+    let default = if arguments.len() % 2 == 1 {
+        arguments.pop()
+    } else {
+        None
+    };
+    let mut pairs = arguments.into_iter();
+    let mut when_then_expr = vec![];
+    while let (Some(search), Some(result)) = (pairs.next(), pairs.next()) {
+        when_then_expr.push((
+            Box::new(expr::Expr::BinaryExpr(expr::BinaryExpr::new(
+                Box::new(value.clone()),
+                Operator::IsNotDistinctFrom,
+                Box::new(search),
+            ))),
+            Box::new(result),
+        ));
+    }
+    Ok(expr::Expr::Case(expr::Case {
+        expr: None,
+        when_then_expr,
+        else_expr: default.map(Box::new),
+    }))
+}
+
 pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
@@ -645,7 +680,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("collation", F::unknown("collation")),
         ("concat_ws", F::udf(ConcatWs::new())),
         ("contains", F::custom(contains)),
-        ("decode", F::udf(Decode::new())),
+        ("decode", F::custom(decode)),
         ("elt", F::udf(SparkElt::new())),
         ("encode", F::udf(Encode::new())),
         ("endswith", F::custom(endswith)),

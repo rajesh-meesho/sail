@@ -146,11 +146,15 @@ impl ScalarUDFImpl for Signum {
             }
             ColumnarValue::Scalar(ScalarValue::Float32(val)) => {
                 Ok(ColumnarValue::Scalar(ScalarValue::Float64(val.map(|x| {
-                    if x == 0_f32 { 0_f64 } else { x.signum() as f64 }
+                    if x == 0_f32 {
+                        f64::from(x)
+                    } else {
+                        x.signum() as f64
+                    }
                 }))))
             }
             ColumnarValue::Scalar(ScalarValue::Float64(val)) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Float64(val.map(|x| if x == 0_f64 { 0_f64 } else { x.signum() })),
+                ScalarValue::Float64(val.map(|x| if x == 0_f64 { x } else { x.signum() })),
             )),
             ColumnarValue::Scalar(ScalarValue::Decimal128(val, _precision, _scale)) => {
                 Ok(ColumnarValue::Scalar(ScalarValue::Float64(val.map(|x| {
@@ -286,15 +290,19 @@ impl ScalarUDFImpl for Signum {
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Float32 => {
-                        let result: Float64Array = array
-                            .as_primitive::<Float32Type>()
-                            .unary(|x| if x == 0_f32 { 0_f64 } else { x.signum() as f64 });
+                        let result: Float64Array = array.as_primitive::<Float32Type>().unary(|x| {
+                            if x == 0_f32 {
+                                f64::from(x)
+                            } else {
+                                x.signum() as f64
+                            }
+                        });
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Float64 => {
                         let result: Float64Array = array
                             .as_primitive::<Float64Type>()
-                            .unary(|x| if x == 0_f64 { 0_f64 } else { x.signum() });
+                            .unary(|x| if x == 0_f64 { x } else { x.signum() });
                         Ok(Arc::new(result) as ArrayRef)
                     }
                     DataType::Decimal128(_p, _s) => {

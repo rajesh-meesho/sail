@@ -234,6 +234,7 @@ use sail_function::scalar::explode::{Explode, MapExplodeEntry, explode_name_to_k
 use sail_function::scalar::geo::st_asbinary::StAsBinary;
 use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
+use sail_function::scalar::hash::decimal_hash_bytes::SparkDecimalHashBytes;
 use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
     FromJson, GetJsonObject, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
@@ -5229,6 +5230,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_hex" | "hex" => Ok(Arc::new(ScalarUDF::from(SparkHex::new()))),
             "spark_unhex" | "unhex" => Ok(Arc::new(ScalarUDF::from(UnHex::new()))),
             "spark_murmur3_hash" | "hash" => Ok(Arc::new(ScalarUDF::from(Murmur3Hash::new()))),
+            SparkDecimalHashBytes::NAME => {
+                Ok(Arc::new(ScalarUDF::from(SparkDecimalHashBytes::new())))
+            }
             "spark_reverse" | "reverse" => Ok(Arc::new(ScalarUDF::from(Reverse::new()))),
             "spark_xxhash64" | "xxhash64" => Ok(Arc::new(ScalarUDF::from(SparkXxhash64::new()))),
             "hll_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(HllSketchEstimate::new()))),
@@ -5482,6 +5486,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Mask>()
             || node_inner.is::<ConcatWs>()
             || node_inner.is::<Murmur3Hash>()
+            || node_inner.is::<SparkDecimalHashBytes>()
             || node_inner.is::<RegexpExtract>()
             || node_inner.is::<RegexpExtractAll>()
             || node_inner.is::<Reverse>()
@@ -13904,6 +13909,8 @@ mod tests {
         downcast_udf::<InitCap>(&decoded, "InitCap")?;
         let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::new()))?;
         downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
+        let decoded = round_trip_udf(ScalarUDF::from(SparkDecimalHashBytes::new()))?;
+        downcast_udf::<SparkDecimalHashBytes>(&decoded, "SparkDecimalHashBytes")?;
         Ok(())
     }
 
