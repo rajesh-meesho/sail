@@ -19,12 +19,14 @@ use regex_syntax::hir::Look;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::math::round_double::RoundDouble;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
 use sail_function::scalar::string::base64::{Base64, Unbase64};
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
 use sail_function::scalar::string::format_number::FormatNumber;
+use sail_function::scalar::string::initcap::InitCap;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
 use sail_function::scalar::string::length::{BitLength, OctetLength};
 use sail_function::scalar::string::levenshtein::Levenshtein;
@@ -141,6 +143,119 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             ],
         ),
     ))
+}
+
+/// `format_string`, whose FLOAT and DOUBLE arguments for a `%f` conversion are first rounded
+/// half up at the conversion's precision from their shortest decimal digits, as Java's formatter
+/// rounds them. This applies to a literal format in which each such argument has one conversion.
+fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        mut arguments,
+        function_context,
+    } = input;
+    if let Some(expr::Expr::Literal(
+        ScalarValue::Utf8(Some(format))
+        | ScalarValue::LargeUtf8(Some(format))
+        | ScalarValue::Utf8View(Some(format)),
+        _,
+    )) = arguments.first()
+    {
+        let conversions = format_conversions(format);
+        for (index, precision) in conversions.iter().filter_map(|c| c.fixed_precision) {
+            let single = conversions
+                .iter()
+                .filter(|c| c.argument == Some(index))
+                .count()
+                == 1;
+            let Some(argument) = arguments.get_mut(index) else {
+                continue;
+            };
+            if single
+                && matches!(
+                    argument.get_type(function_context.schema)?,
+                    DataType::Float32 | DataType::Float64
+                )
+            {
+                let value = std::mem::replace(argument, lit(ScalarValue::Null));
+                *argument = ScalarUDF::from(RoundDouble::new())
+                    .call(vec![cast(value, DataType::Float64), lit(precision)]);
+            }
+        }
+    }
+    Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments))
+}
+
+/// A conversion of a `format_string` format.
+struct FormatConversion {
+    /// The position of the argument in the function call, where the format is at 0.
+    argument: Option<usize>,
+    /// The argument position and the precision of a `%f` conversion.
+    fixed_precision: Option<(usize, i32)>,
+}
+
+/// The conversions of a Java format string, with the arguments they refer to.
+fn format_conversions(format: &str) -> Vec<FormatConversion> {
+    let bytes = format.as_bytes();
+    let mut conversions = Vec::new();
+    let mut next = 1;
+    let mut previous = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut explicit = None;
+        let n = digits(i);
+        if n > 0 && bytes.get(i + n) == Some(&b'$') {
+            explicit = format[i..i + n].parse::<usize>().ok();
+            i += n + 1;
+        }
+        let mut relative = false;
+        while let Some(&b) = bytes.get(i) {
+            if !b"-#+ 0,(<".contains(&b) {
+                break;
+            }
+            relative |= b == b'<';
+            i += 1;
+        }
+        i += digits(i);
+        let mut precision = None;
+        if bytes.get(i) == Some(&b'.') {
+            let n = digits(i + 1);
+            precision = format[i + 1..i + 1 + n].parse::<i32>().ok();
+            i += n + 1;
+        }
+        let Some(&conversion) = bytes.get(i) else {
+            break;
+        };
+        i += 1;
+        if matches!(conversion, b'%' | b'n') {
+            continue;
+        }
+        if matches!(conversion, b't' | b'T') {
+            i += 1;
+        }
+        let argument = if relative {
+            previous
+        } else if let Some(index) = explicit {
+            Some(index)
+        } else {
+            next += 1;
+            Some(next - 1)
+        };
+        previous = argument;
+        conversions.push(FormatConversion {
+            argument,
+            fixed_precision: match (conversion, argument) {
+                (b'f', Some(index)) => Some((index, precision.unwrap_or(6))),
+                _ => None,
+            },
+        });
+    }
+    conversions
 }
 
 fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -536,9 +651,9 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("endswith", F::custom(endswith)),
         ("find_in_set", F::binary(expr_fn::find_in_set)),
         ("format_number", F::udf(FormatNumber::new())),
-        ("format_string", F::udf(FormatStringFunc::new())),
+        ("format_string", F::custom(format_string)),
         ("from_base32", F::udf(FromBase32::new())),
-        ("initcap", F::unary(expr_fn::initcap)),
+        ("initcap", F::udf(InitCap::new())),
         (
             "instr",
             F::custom(|input| match input.arguments.len() {
@@ -575,7 +690,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("octet_length", F::custom(octet_length)),
         ("overlay", F::var_arg(overlay)),
         ("position", F::custom(position)),
-        ("printf", F::udf(FormatStringFunc::new())),
+        ("printf", F::custom(format_string)),
         ("quote", F::udf(Quote::new())),
         ("randstr", F::udf(Randstr::new())),
         ("regexp_count", F::udf(RegexpCountFunc::new())),

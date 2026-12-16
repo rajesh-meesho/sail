@@ -107,7 +107,11 @@ pub(super) fn list_built_in_predicate_functions() -> Vec<(&'static str, ScalarFu
         //  we can remove that from the built-in functions,
         //  and instead resolve it to spec::Expr::InList in the proto converter.
         ("in", F::custom(is_in_list)), // Spark passes isin as in
-        ("isnan", F::unary(expr_fn::isnan)),
+        // Spark's `isnan` is false for NULL.
+        (
+            "isnan",
+            F::unary(|x| expr_fn::coalesce(vec![expr_fn::isnan(x), lit(false)])),
+        ),
         (
             "isnotnull",
             F::unary(|x| expr::Expr::IsNotNull(Box::new(x))),

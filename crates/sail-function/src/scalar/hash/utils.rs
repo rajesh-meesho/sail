@@ -166,21 +166,34 @@ macro_rules! hash_array_primitive_float {
 }
 
 macro_rules! hash_array_decimal {
-    ($array_type:ident, $column: ident, $hashes: ident, $hash_method: ident) => {
+    ($array_type:ident, $column: ident, $precision: expr, $hashes: ident, $hash_method: ident) => {
         let array = $column.as_any().downcast_ref::<$array_type>().unwrap();
-
-        if array.null_count() == 0 {
-            for (i, hash) in $hashes.iter_mut().enumerate() {
-                *hash = $hash_method(array.value(i).to_le_bytes(), *hash);
-            }
-        } else {
-            for (i, hash) in $hashes.iter_mut().enumerate() {
-                if !array.is_null(i) {
-                    *hash = $hash_method(array.value(i).to_le_bytes(), *hash);
-                }
+        for (i, hash) in $hashes.iter_mut().enumerate() {
+            if !array.is_null(i) {
+                *hash = hash_decimal128(array.value(i), $precision, *hash, |bytes, seed| {
+                    $hash_method(bytes, seed)
+                });
             }
         }
     };
+}
+
+/// Hashes a decimal as Spark does: the unscaled value as a long when the precision is at most
+/// 18, otherwise the bytes of Java's `BigInteger.toByteArray` for the unscaled value, which are
+/// the shortest big-endian two's complement form.
+fn hash_decimal128<F: Fn(&[u8], u32) -> u32>(value: i128, precision: u8, seed: u32, f: F) -> u32 {
+    if precision <= 18 {
+        return f(&(value as i64).to_le_bytes(), seed);
+    }
+    let bytes = value.to_be_bytes();
+    let mut start = 0;
+    while start < bytes.len() - 1
+        && ((bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
+    {
+        start += 1;
+    }
+    f(&bytes[start..], seed)
 }
 
 /// Hash the values in a dictionary array
@@ -331,8 +344,14 @@ macro_rules! create_hashes_internal {
                 DataType::FixedSizeBinary(_) => {
                     hash_array!(FixedSizeBinaryArray, col, $hashes_buffer, $hash_method);
                 }
-                DataType::Decimal128(_, _) => {
-                    hash_array_decimal!(Decimal128Array, col, $hashes_buffer, $hash_method);
+                DataType::Decimal128(precision, _) => {
+                    hash_array_decimal!(
+                        Decimal128Array,
+                        col,
+                        *precision,
+                        $hashes_buffer,
+                        $hash_method
+                    );
                 }
                 DataType::Dictionary(index_type, _) => match **index_type {
                     DataType::Int8 => {

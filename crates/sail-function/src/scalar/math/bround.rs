@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, as_primitive_array};
+use datafusion::arrow::array::{Array, AsArray, PrimitiveArray, as_primitive_array};
 use datafusion::arrow::compute::binary;
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type,
+    DataType, Decimal128Type, DecimalType, Field, FieldRef, Float32Type, Float64Type, Int32Type,
+    Int64Type,
 };
-use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -15,6 +16,7 @@ use datafusion_expr::{
 use crate::error::{
     invalid_arg_count_exec_err, unsupported_data_type_exec_err, unsupported_data_types_exec_err,
 };
+use crate::scalar::math::round_double::spark_round_f64;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct BRound {
@@ -68,10 +70,19 @@ impl ScalarUDFImpl for BRound {
         }
         let t = &arg_types[0];
         let data_type = match t {
-            DataType::Float64
-            | DataType::Float32
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _) => DataType::Float64,
+            DataType::Decimal128(precision, scale) => {
+                let digits = match args.scalar_arguments.get(1) {
+                    None => 0,
+                    Some(Some(ScalarValue::Int32(Some(digits)))) => *digits,
+                    Some(_) => {
+                        return exec_err!("spark_bround: the scale must be an INT literal");
+                    }
+                };
+                let (precision, scale) = spark_round_decimal_type(*precision, *scale, digits);
+                DataType::Decimal128(precision, scale)
+            }
+            DataType::Float32 => DataType::Float32,
+            DataType::Float64 | DataType::Decimal256(_, _) => DataType::Float64,
             DataType::Int32 => DataType::Int32,
             DataType::Int64 => DataType::Int64,
             _ => {
@@ -108,15 +119,38 @@ impl ScalarUDFImpl for BRound {
                 args.len(),
             ));
         };
-        if let (
-            ColumnarValue::Scalar(ScalarValue::Decimal128(Some(val), _, scale)),
-            ColumnarValue::Scalar(ScalarValue::Int32(Some(d))),
-        ) = (x, d)
-        {
-            let float_val = *val as f64 / 10f64.powi(*scale as i32);
-            let scale = 10f64.powi(*d);
-            let rounded = (float_val * scale).round() / scale;
-            return Ok(ColumnarValue::Scalar(ScalarValue::Float64(Some(rounded))));
+        if let DataType::Decimal128(precision, scale) = x.data_type() {
+            let ColumnarValue::Scalar(ScalarValue::Int32(Some(digits))) = d else {
+                return exec_err!("spark_bround: the scale must be an INT literal");
+            };
+            let (result_precision, result_scale) =
+                spark_round_decimal_type(precision, scale, *digits);
+            let maximum = Decimal128Type::MAX_FOR_EACH_PRECISION[usize::from(result_precision)];
+            let round = |value: i128| {
+                round_decimal_half_even(value, i32::from(scale), *digits)
+                    .filter(|v| (-maximum..=maximum).contains(v))
+            };
+            return match x {
+                ColumnarValue::Scalar(ScalarValue::Decimal128(value, _, _)) => {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Decimal128(
+                        value.and_then(round),
+                        result_precision,
+                        result_scale,
+                    )))
+                }
+                ColumnarValue::Array(array) => {
+                    let array = array.as_primitive::<Decimal128Type>();
+                    let result: PrimitiveArray<Decimal128Type> =
+                        array.iter().map(|v| v.and_then(round)).collect();
+                    Ok(ColumnarValue::Array(Arc::new(
+                        result.with_precision_and_scale(result_precision, result_scale)?,
+                    )))
+                }
+                ColumnarValue::Scalar(other) => internal_err!(
+                    "spark_bround: unexpected scalar {other:?} for {:?}",
+                    other.data_type()
+                ),
+            };
         }
 
         let len = match (x, d) {
@@ -174,13 +208,6 @@ impl ScalarUDFImpl for BRound {
                 })?;
                 Ok(ColumnarValue::Array(Arc::new(result)))
             }
-
-            // fallback
-            (DataType::Decimal128(_, _), DataType::Int32) => Err(unsupported_data_types_exec_err(
-                "spark_bround",
-                "vectorized Decimal128",
-                &[x_array.data_type().clone(), d_array.data_type().clone()],
-            )),
 
             (dt_x, dt_d) => Err(unsupported_data_types_exec_err(
                 "spark_bround",
@@ -249,6 +276,49 @@ impl ScalarUDFImpl for BRound {
     }
 }
 
+/// Spark's result type of rounding `DECIMAL(precision, scale)` to `digits` decimal places
+/// with `round` or `bround`. Rounding may carry into one more integral digit.
+pub fn spark_round_decimal_type(precision: u8, scale: i8, digits: i32) -> (u8, i8) {
+    let integral_digits = i32::from(precision) - i32::from(scale) + 1;
+    let (precision, scale) = if digits < 0 {
+        (integral_digits.max(1 - digits), 0)
+    } else {
+        let scale = i32::from(scale).min(digits);
+        (integral_digits + scale, scale)
+    };
+    // The scale is at most the input scale and the precision is capped at 38.
+    (precision.min(38) as u8, scale as i8)
+}
+
+/// Rounds an unscaled decimal value at `scale` to `digits` decimal places, half to even,
+/// and returns it at the scale given by [`bround_decimal_type`].
+fn round_decimal_half_even(value: i128, scale: i32, digits: i32) -> Option<i128> {
+    if digits >= scale {
+        return Some(value);
+    }
+    let Some(divisor) = u32::try_from(scale - digits)
+        .ok()
+        .and_then(|exponent| 10_i128.checked_pow(exponent))
+    else {
+        // The divisor exceeds any 38-digit value, so the value rounds to zero.
+        return Some(0);
+    };
+    let quotient = value / divisor;
+    let remainder = (value % divisor).abs();
+    let half = divisor - remainder;
+    let quotient = if remainder > half || (remainder == half && quotient % 2 != 0) {
+        quotient + value.signum()
+    } else {
+        quotient
+    };
+    if digits < 0 {
+        // A negative scale rounds to a multiple of `10^-digits` and the result has scale 0.
+        quotient.checked_mul(10_i128.checked_pow(u32::try_from(-digits).ok()?)?)
+    } else {
+        Some(quotient)
+    }
+}
+
 fn round_half_to_even_f64(value: f64) -> f64 {
     let rounded: f64 = value.trunc();
     let fraction: f64 = value - rounded;
@@ -284,16 +354,7 @@ fn round_half_to_even_f32(value: f32) -> f32 {
 }
 
 fn spark_bround_f64(x: f64, scale: i32) -> f64 {
-    let factor: f64 = 10f64.powi(scale);
-    let shifted: f64 = x * factor;
-
-    let rounded = if (shifted - shifted.round()).abs() == 0.5 {
-        round_half_to_even_f64(shifted)
-    } else {
-        shifted.round()
-    };
-
-    rounded / factor
+    spark_round_f64(x, scale, true)
 }
 
 #[cfg(test)]
@@ -364,5 +425,24 @@ mod tests {
         assert_eq!(spark_bround_f64(2.6, 0), 3.0);
         assert_eq!(spark_bround_f64(-2.4, 0), -2.0);
         assert_eq!(spark_bround_f64(-2.6, 0), -3.0);
+    }
+
+    #[test]
+    fn test_bround_decimal_half_even() {
+        // 2.5, 3.5, -2.5, 2.45 at scale 1 or 2, rounded to 0 or 1 places
+        assert_eq!(round_decimal_half_even(25, 1, 0), Some(2));
+        assert_eq!(round_decimal_half_even(35, 1, 0), Some(4));
+        assert_eq!(round_decimal_half_even(-25, 1, 0), Some(-2));
+        assert_eq!(round_decimal_half_even(-26, 1, 0), Some(-3));
+        assert_eq!(round_decimal_half_even(245, 2, 1), Some(24));
+        assert_eq!(round_decimal_half_even(255, 2, 1), Some(26));
+        // 1250 and 1350 rounded to hundreds
+        assert_eq!(round_decimal_half_even(1250, 0, -2), Some(1200));
+        assert_eq!(round_decimal_half_even(1350, 0, -2), Some(1400));
+        assert_eq!(round_decimal_half_even(25, 1, 3), Some(25));
+        assert_eq!(spark_round_decimal_type(2, 1, 0), (2, 0));
+        assert_eq!(spark_round_decimal_type(10, 2, 1), (10, 1));
+        assert_eq!(spark_round_decimal_type(10, 2, 5), (11, 2));
+        assert_eq!(spark_round_decimal_type(4, 0, -2), (5, 0));
     }
 }

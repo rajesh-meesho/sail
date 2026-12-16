@@ -55,6 +55,21 @@ macro_rules! define_to_string_udf {
             pub fn timezone(&self) -> Option<&Arc<str>> {
                 self.timezone.as_ref()
             }
+
+            /// Writes decimals as Java's `BigDecimal.toString`, as Spark's CAST to STRING does
+            /// with ANSI mode off.
+            pub fn with_java_decimal_notation(self, java_decimal_notation: bool) -> Self {
+                Self {
+                    options: self
+                        .options
+                        .with_java_decimal_notation(java_decimal_notation),
+                    ..self
+                }
+            }
+
+            pub fn java_decimal_notation(&self) -> bool {
+                self.options.java_decimal_notation()
+            }
         }
 
         impl ScalarUDFImpl for $udf {

@@ -186,7 +186,24 @@ impl Rewriter<'_> {
                 ))
             }
             Expr::Cast(Cast { expr: value, field }) => {
-                if self.converts
+                if let DataType::Timestamp(_, Some(_)) = field.data_type()
+                    && value.get_type(schema)? == DataType::Date32
+                {
+                    // Spark casts a DATE to TIMESTAMP at the start of the day in the session time
+                    // zone, as when type coercion compares a DATE with a TIMESTAMP. Arrow would
+                    // take the start of the day in UTC.
+                    let local = cast(*value, DataType::Timestamp(TimeUnit::Microsecond, None));
+                    let session = Arc::from(self.timezone);
+                    let instant = if self.converts {
+                        self.session_timestamp(local, &session)
+                    } else {
+                        cast(
+                            local,
+                            DataType::Timestamp(TimeUnit::Microsecond, Some(session)),
+                        )
+                    };
+                    Ok(Transformed::yes(cast(instant, field.data_type().clone())))
+                } else if self.converts
                     && let DataType::Timestamp(unit, Some(label)) = field.data_type()
                     && label.as_ref() == self.timezone
                     && matches!(value.get_type(schema)?, DataType::Timestamp(_, None))

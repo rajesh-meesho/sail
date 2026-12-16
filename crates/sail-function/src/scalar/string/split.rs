@@ -183,6 +183,30 @@ pub fn parse_regex(format: &str) -> Result<Regex> {
 }
 
 pub fn split_to_array(value: &str, format: &Regex, limit: i32) -> Result<Vec<Option<String>>> {
+    // Spark splits a string on an empty pattern into its characters, and with a positive limit
+    // smaller than the length the last item holds the rest of the string. An empty string
+    // gives one empty item.
+    if format.as_str().is_empty() {
+        if value.is_empty() {
+            return Ok(vec![Some(String::new())]);
+        }
+        let length = value.chars().count();
+        let items = match usize::try_from(limit) {
+            Ok(limit) if limit > 0 && limit < length => limit,
+            _ => length,
+        };
+        let mut values = Vec::with_capacity(items);
+        let mut rest = value;
+        for _ in 1..items {
+            let mut chars = rest.chars();
+            if let Some(c) = chars.next() {
+                values.push(Some(c.to_string()));
+            }
+            rest = chars.as_str();
+        }
+        values.push(Some(rest.to_string()));
+        return Ok(values);
+    }
     let values: Vec<&str> = if limit > 0 {
         format.splitn(value, limit as usize).collect::<Vec<&str>>()
     } else {
@@ -254,6 +278,23 @@ mod tests {
             (fourth.len(), fourth.value(0), fourth.value(1)),
             (2, "x", "y")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn split_on_empty_pattern_gives_characters() -> Result<()> {
+        let empty = parse_regex("")?;
+        let split = |value, limit| -> Result<Vec<String>> {
+            Ok(split_to_array(value, &empty, limit)?
+                .into_iter()
+                .flatten()
+                .collect())
+        };
+        assert_eq!(split("abc", -1)?, vec!["a", "b", "c"]);
+        assert_eq!(split("aé✓", 0)?, vec!["a", "é", "✓"]);
+        assert_eq!(split("abc", 2)?, vec!["a", "bc"]);
+        assert_eq!(split("abc", 5)?, vec!["a", "b", "c"]);
+        assert_eq!(split("", -1)?, vec![""]);
         Ok(())
     }
 }

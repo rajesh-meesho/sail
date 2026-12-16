@@ -16,8 +16,8 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, cast, expr, lit,
-    when,
+    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, WindowUDF, cast,
+    expr, lit, try_cast, when,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
@@ -52,9 +52,10 @@ use crate::function::aggregate::{
     coerce_string_sum_arguments, narrow_decimal_sum, widen_decimal_sum_arguments,
 };
 use crate::function::common::{
-    WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
+    WinFunction, WinFunctionBuilder, WinFunctionInput, coalesce_to_empty_array,
+    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    is_legacy_string_number_target, legacy_cast_string_to_number, normalize_distinct_floats,
     theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
@@ -737,6 +738,34 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     ))
 }
 
+/// `lead` or `lag`, whose string default for a numeric input is cast to the input type with
+/// Spark's non-ANSI cast, which gives NULL for a string that is not a number.
+fn lead_lag(f: fn() -> Arc<WindowUDF>) -> WinFunction {
+    let inner = WinFunctionBuilder::window(f);
+    Arc::new(move |mut input: WinFunctionInput| {
+        let schema = input.function_context.schema;
+        if !input.function_context.plan_config.ansi_mode
+            && let [value, _, default] = input.arguments.as_mut_slice()
+        {
+            let value_type = value.get_type(schema)?;
+            let default_type = default.get_type(schema)?;
+            if matches!(
+                default_type,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) && value_type.is_numeric()
+            {
+                let string = std::mem::replace(default, lit(ScalarValue::Null));
+                *default = if is_legacy_string_number_target(&value_type) {
+                    legacy_cast_string_to_number(string, &value_type)
+                } else {
+                    try_cast(string, value_type)
+                };
+            }
+        }
+        inner(input)
+    })
+}
+
 fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
     use crate::function::common::WinFunctionBuilder as F;
     vec![
@@ -744,8 +773,8 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
-        ("lag", F::window(lag_udwf)),
-        ("lead", F::window(lead_udwf)),
+        ("lag", lead_lag(lag_udwf)),
+        ("lead", lead_lag(lead_udwf)),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),
         ("rank", F::window(rank_udwf)),

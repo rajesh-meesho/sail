@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod from_json;
+mod get_json_object;
 mod json_as_text;
 mod json_length;
 mod json_object_keys;
@@ -9,6 +10,7 @@ mod to_json;
 mod utils;
 
 pub use from_json::FromJson;
+pub use get_json_object::GetJsonObject;
 pub use json_as_text::{JsonAsText, json_as_text_udf};
 pub use json_length::{JsonLength, json_length_udf};
 pub use json_object_keys::{JsonObjectKeys, json_object_keys_udf};

@@ -13,16 +13,26 @@ use sail_function::scalar::datetime::time::Time;
 
 use super::datetime::to_timestamp;
 use crate::error::PlanResult;
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    ScalarFunction, ScalarFunctionInput, is_legacy_string_number_target,
+    legacy_cast_string_to_number,
+};
 
-/// `int(x)` and the other integer conversion functions are casts in Spark.
-fn cast_to_integer(target: DataType) -> ScalarFunction {
+/// `int(x)`, `double(x)` and the other numeric conversion functions are casts in Spark.
+fn cast_to_number(target: DataType) -> ScalarFunction {
     Arc::new(move |input: ScalarFunctionInput| {
         let arg = input.arguments.one()?;
         let from = arg.get_type(input.function_context.schema)?;
-        if !input.function_context.plan_config.ansi_mode
-            && LegacyCastToInteger::applies(&from, &target)
-        {
+        if input.function_context.plan_config.ansi_mode {
+            return Ok(datafusion_expr::cast(arg, target.clone()));
+        }
+        if from.is_string() {
+            if is_legacy_string_number_target(&target) {
+                return Ok(legacy_cast_string_to_number(arg, &target));
+            }
+            return Ok(datafusion_expr::try_cast(arg, target.clone()));
+        }
+        if LegacyCastToInteger::applies(&from, &target) {
             Ok(ScalarUDF::new_from_impl(LegacyCastToInteger::new(target.clone())).call(vec![arg]))
         } else {
             Ok(datafusion_expr::cast(arg, target.clone()))
@@ -42,7 +52,9 @@ pub(crate) fn cast_to_date(input: ScalarFunctionInput) -> PlanResult<expr::Expr>
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) {
         Ok(expr::Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(ScalarUDF::from(Date::new(false))),
+            func: Arc::new(ScalarUDF::from(Date::new(
+                !input.function_context.plan_config.ansi_mode,
+            ))),
             args: vec![arg],
         }))
     } else {
@@ -119,19 +131,19 @@ pub(super) fn list_built_in_conversion_functions() -> Vec<(&'static str, ScalarF
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("bigint", cast_to_integer(DataType::Int64)),
+        ("bigint", cast_to_number(DataType::Int64)),
         ("binary", F::cast(DataType::Binary)),
         ("boolean", F::custom(cast_to_boolean)),
         ("cast", F::unknown("cast")),
         ("date", F::custom(cast_to_date)),
-        ("decimal", F::cast(DataType::Decimal128(10, 0))),
-        ("double", F::cast(DataType::Float64)),
-        ("float", F::cast(DataType::Float32)),
-        ("int", cast_to_integer(DataType::Int32)),
-        ("smallint", cast_to_integer(DataType::Int16)),
+        ("decimal", cast_to_number(DataType::Decimal128(10, 0))),
+        ("double", cast_to_number(DataType::Float64)),
+        ("float", cast_to_number(DataType::Float32)),
+        ("int", cast_to_number(DataType::Int32)),
+        ("smallint", cast_to_number(DataType::Int16)),
         ("string", F::custom(cast_to_string)),
         ("time", F::custom(cast_to_time)),
         ("timestamp", F::custom(cast_to_timestamp)),
-        ("tinyint", cast_to_integer(DataType::Int8)),
+        ("tinyint", cast_to_number(DataType::Int8)),
     ]
 }

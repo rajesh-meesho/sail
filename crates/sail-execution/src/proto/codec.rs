@@ -198,6 +198,7 @@ use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -235,7 +236,7 @@ use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
 use sail_function::scalar::geo::st_geomfromwkb::StGeomFromWKB;
 use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::json::{
-    FromJson, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
+    FromJson, GetJsonObject, JsonAsText, JsonLength, JsonObjectKeys, SchemaOfJson, ToJson,
 };
 use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
@@ -246,12 +247,14 @@ use sail_function::scalar::math::bin::Bin;
 use sail_function::scalar::math::bround::BRound;
 use sail_function::scalar::math::ceil_floor::{Ceil, Floor};
 use sail_function::scalar::math::conv::Conv;
+use sail_function::scalar::math::decimal_arithmetic::{DecimalArithmetic, DecimalOperator};
 use sail_function::scalar::math::div::Div;
 use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::math::pmod::Pmod;
 use sail_function::scalar::math::rand_poisson::RandPoisson;
 use sail_function::scalar::math::randn::Randn;
 use sail_function::scalar::math::random::Random;
+use sail_function::scalar::math::round_double::RoundDouble;
 use sail_function::scalar::math::signum::Signum;
 use sail_function::scalar::math::sqrt::Sqrt;
 use sail_function::scalar::math::try_add::TryAdd;
@@ -284,6 +287,7 @@ use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
 use sail_function::scalar::string::format_number::FormatNumber;
+use sail_function::scalar::string::initcap::InitCap;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
 use sail_function::scalar::string::length::{BitLength, OctetLength};
 use sail_function::scalar::string::levenshtein::Levenshtein;
@@ -4927,16 +4931,27 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 return Ok(Arc::new(udf));
             }
-            UdfKind::SparkToString(r#gen::SparkToStringUdf { timezone }) => {
+            UdfKind::SparkToString(r#gen::SparkToStringUdf {
+                timezone,
+                java_decimal_notation,
+            }) => {
                 let timezone = timezone.map(Arc::from);
                 let udf = match name {
-                    "spark_to_utf8" => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
-                    "spark_to_large_utf8" => {
-                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
-                    }
-                    "spark_to_utf8_view" => {
-                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
-                    }
+                    "spark_to_utf8" => ScalarUDF::from(
+                        ToUtf8::new()
+                            .with_timezone(timezone)
+                            .with_java_decimal_notation(java_decimal_notation),
+                    ),
+                    "spark_to_large_utf8" => ScalarUDF::from(
+                        ToLargeUtf8::new()
+                            .with_timezone(timezone)
+                            .with_java_decimal_notation(java_decimal_notation),
+                    ),
+                    "spark_to_utf8_view" => ScalarUDF::from(
+                        ToUtf8View::new()
+                            .with_timezone(timezone)
+                            .with_java_decimal_notation(java_decimal_notation),
+                    ),
                     _ => return plan_err!("unknown string conversion function: {name}"),
                 };
                 return Ok(Arc::new(udf));
@@ -4951,6 +4966,26 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let scale = i8::try_from(scale)
                     .map_err(|_| plan_datafusion_err!("invalid decimal scale: {scale}"))?;
                 let udf = FloatToDecimal::new(precision, scale, null_on_overflow);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkDecimalArithmetic(r#gen::SparkDecimalArithmeticUdf {
+                operator,
+                precision,
+                scale,
+                fail_on_overflow,
+            }) => {
+                let operator = match r#gen::SparkDecimalOperator::try_from(operator) {
+                    Ok(r#gen::SparkDecimalOperator::Add) => DecimalOperator::Add,
+                    Ok(r#gen::SparkDecimalOperator::Subtract) => DecimalOperator::Subtract,
+                    Ok(r#gen::SparkDecimalOperator::Multiply) => DecimalOperator::Multiply,
+                    Ok(r#gen::SparkDecimalOperator::Divide) => DecimalOperator::Divide,
+                    Err(_) => return plan_err!("invalid decimal operator: {operator}"),
+                };
+                let precision = u8::try_from(precision)
+                    .map_err(|_| plan_datafusion_err!("invalid decimal precision: {precision}"))?;
+                let scale = i8::try_from(scale)
+                    .map_err(|_| plan_datafusion_err!("invalid decimal scale: {scale}"))?;
+                let udf = DecimalArithmetic::new(operator, precision, scale, fail_on_overflow);
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkLegacyCastToInteger(r#gen::SparkLegacyCastToIntegerUdf { bit_width }) => {
@@ -5137,6 +5172,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(ArrayCompact::new()))),
             "spark_cast_string_to_int32" => Ok(Arc::new(ScalarUDF::from(CastStringToInt32::new()))),
+            CastStringToNumber::INT8
+            | CastStringToNumber::INT16
+            | CastStringToNumber::INT64
+            | CastStringToNumber::FLOAT32
+            | CastStringToNumber::FLOAT64 => match CastStringToNumber::from_name(name) {
+                Some(udf) => Ok(Arc::new(ScalarUDF::from(udf))),
+                None => plan_err!("could not decode {name}"),
+            },
             CastStringToBoolean::NAME => {
                 Ok(Arc::new(ScalarUDF::from(CastStringToBoolean::new(false))))
             }
@@ -5223,6 +5266,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(Concat::new())))
             }
             "spark_split" | "split" => Ok(Arc::new(ScalarUDF::from(Split::new()))),
+            "spark_get_json_object" => Ok(Arc::new(ScalarUDF::from(GetJsonObject::new()))),
+            "spark_initcap" => Ok(Arc::new(ScalarUDF::from(InitCap::new()))),
+            "spark_round_double" => Ok(Arc::new(ScalarUDF::from(RoundDouble::new()))),
             "regexp_extract" => Ok(Arc::new(ScalarUDF::from(RegexpExtract::new()))),
             "regexp_extract_all" => Ok(Arc::new(ScalarUDF::from(RegexpExtractAll::new()))),
             "sentences" => Ok(Arc::new(ScalarUDF::from(Sentences::new()))),
@@ -5388,6 +5434,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ArrayPosition>()
             || node_inner.is::<ArrayCompact>()
             || node_inner.is::<CastStringToInt32>()
+            || node_inner.is::<CastStringToNumber>()
             || node_inner.is::<CastStringToBoolean>()
             || node_inner.is::<HivePartitionValue>()
             || node_inner.is::<VectorCosineSimilarity>()
@@ -5492,6 +5539,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Sqrt>()
             || node_inner.is::<Sentences>()
             || node_inner.is::<Split>()
+            || node_inner.is::<GetJsonObject>()
+            || node_inner.is::<InitCap>()
+            || node_inner.is::<RoundDouble>()
             || node_inner.is::<ToBinary>()
             || node_inner.is::<WithMetadataFunc>()
             || node_inner.is::<TryAdd>()
@@ -5645,22 +5695,23 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("{e}"))?,
                 safe,
             })
-        } else if let Some(timezone) = node_inner
+        } else if let Some((timezone, java_decimal_notation)) = node_inner
             .downcast_ref::<ToUtf8>()
-            .map(ToUtf8::timezone)
+            .map(|f| (f.timezone(), f.java_decimal_notation()))
             .or_else(|| {
                 node_inner
                     .downcast_ref::<ToLargeUtf8>()
-                    .map(ToLargeUtf8::timezone)
+                    .map(|f| (f.timezone(), f.java_decimal_notation()))
             })
             .or_else(|| {
                 node_inner
                     .downcast_ref::<ToUtf8View>()
-                    .map(ToUtf8View::timezone)
+                    .map(|f| (f.timezone(), f.java_decimal_notation()))
             })
         {
             UdfKind::SparkToString(r#gen::SparkToStringUdf {
                 timezone: timezone.map(|x| x.to_string()),
+                java_decimal_notation,
             })
         } else if let Some(func) = node.inner().downcast_ref::<Sequence>() {
             let session_timezone = func.session_timezone().to_string();
@@ -5674,6 +5725,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 precision: u32::from(func.precision()),
                 scale: i32::from(func.scale()),
                 null_on_overflow: func.null_on_overflow(),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DecimalArithmetic>() {
+            let operator = match func.operator() {
+                DecimalOperator::Add => r#gen::SparkDecimalOperator::Add,
+                DecimalOperator::Subtract => r#gen::SparkDecimalOperator::Subtract,
+                DecimalOperator::Multiply => r#gen::SparkDecimalOperator::Multiply,
+                DecimalOperator::Divide => r#gen::SparkDecimalOperator::Divide,
+            };
+            UdfKind::SparkDecimalArithmetic(r#gen::SparkDecimalArithmeticUdf {
+                operator: operator as i32,
+                precision: u32::from(func.precision()),
+                scale: i32::from(func.scale()),
+                fail_on_overflow: func.fail_on_overflow(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<LegacyCastToInteger>() {
             let bit_width = match func.target() {
@@ -14013,6 +14077,70 @@ mod tests {
                 .downcast_ref::<DayTimeIntervalToCalendarInterval>()
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_decimal_arithmetic_preserves_options() -> Result<()> {
+        for operator in [
+            DecimalOperator::Add,
+            DecimalOperator::Subtract,
+            DecimalOperator::Multiply,
+            DecimalOperator::Divide,
+        ] {
+            let decoded = round_trip_udf(ScalarUDF::from(DecimalArithmetic::new(
+                operator, 38, 12, true,
+            )))?;
+            let decoded = downcast_udf::<DecimalArithmetic>(&decoded, "DecimalArithmetic")?;
+            assert_eq!(decoded.operator(), operator);
+            assert_eq!(decoded.precision(), 38);
+            assert_eq!(decoded.scale(), 12);
+            assert!(decoded.fail_on_overflow());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_spark_to_string_preserves_java_decimal_notation() -> Result<()> {
+        for java_decimal_notation in [false, true] {
+            let decoded = round_trip_udf(ScalarUDF::from(
+                ToUtf8::new().with_java_decimal_notation(java_decimal_notation),
+            ))?;
+            let decoded = downcast_udf::<ToUtf8>(&decoded, "SparkToUtf8")?;
+            assert_eq!(decoded.java_decimal_notation(), java_decimal_notation);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_cast_string_to_number_preserves_target() -> Result<()> {
+        for target in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+        ] {
+            let udf = ScalarUDF::from(
+                CastStringToNumber::try_new(&target)
+                    .ok_or_else(|| plan_datafusion_err!("unsupported target: {target}"))?,
+            );
+            let name = udf.name().to_string();
+            let decoded = round_trip_udf(udf)?;
+            downcast_udf::<CastStringToNumber>(&decoded, "CastStringToNumber")?;
+            assert_eq!(decoded.name(), name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_parameterless_spark_udfs() -> Result<()> {
+        let decoded = round_trip_udf(ScalarUDF::from(GetJsonObject::new()))?;
+        downcast_udf::<GetJsonObject>(&decoded, "GetJsonObject")?;
+        let decoded = round_trip_udf(ScalarUDF::from(InitCap::new()))?;
+        downcast_udf::<InitCap>(&decoded, "InitCap")?;
+        let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::new()))?;
+        downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
         Ok(())
     }
 

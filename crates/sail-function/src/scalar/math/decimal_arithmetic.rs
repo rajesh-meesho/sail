@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::Cell;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, DecimalType, Field, FieldRef, i256};
+use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
+use datafusion_functions::utils::make_scalar_function;
+
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
+
+const MAX_PRECISION: i32 = 38;
+const MINIMUM_ADJUSTED_SCALE: i32 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecimalOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl DecimalOperator {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DecimalOperator::Add => "spark_decimal_add",
+            DecimalOperator::Subtract => "spark_decimal_subtract",
+            DecimalOperator::Multiply => "spark_decimal_multiply",
+            DecimalOperator::Divide => "spark_decimal_divide",
+        }
+    }
+
+    /// The result type of the operation on `DECIMAL(p1, s1)` and `DECIMAL(p2, s2)`, following
+    /// Spark's `resultDecimalType` with `spark.sql.decimalOperations.allowPrecisionLoss` enabled.
+    pub fn result_type(&self, p1: u8, s1: i8, p2: u8, s2: i8) -> (u8, i8) {
+        let (p1, s1, p2, s2) = (i32::from(p1), i32::from(s1), i32::from(p2), i32::from(s2));
+        let (precision, scale) = match self {
+            DecimalOperator::Add | DecimalOperator::Subtract => {
+                let scale = s1.max(s2);
+                ((p1 - s1).max(p2 - s2) + scale + 1, scale)
+            }
+            DecimalOperator::Multiply => (p1 + p2 + 1, s1 + s2),
+            DecimalOperator::Divide => {
+                let scale = MINIMUM_ADJUSTED_SCALE.max(s1 + p2 + 1);
+                (p1 - s1 + s2 + scale, scale)
+            }
+        };
+        adjust_precision_scale(precision, scale)
+    }
+}
+
+/// Spark's `DecimalType.adjustPrecisionScale`: a type wider than 38 digits keeps its integral
+/// digits and gives up scale, but keeps at least 6 digits of scale where it had them.
+fn adjust_precision_scale(precision: i32, scale: i32) -> (u8, i8) {
+    let (precision, scale) = if precision <= MAX_PRECISION {
+        (precision, scale)
+    } else {
+        let integral_digits = precision - scale;
+        let minimum_scale = scale.min(MINIMUM_ADJUSTED_SCALE);
+        (
+            MAX_PRECISION,
+            (MAX_PRECISION - integral_digits).max(minimum_scale),
+        )
+    };
+    // Both values are within 0..=38 here for operands with a scale in 0..=38.
+    (precision as u8, scale as i8)
+}
+
+/// Decimal `+`, `-`, `*` and `/` the way Spark computes them.
+///
+/// The exact result is rounded half up to the scale of the result type given by
+/// [`DecimalOperator::result_type`]. A result that does not fit the result type is NULL, or an
+/// error when `fail_on_overflow` is set (ANSI mode). Division by zero is NULL, or an error when
+/// `fail_on_overflow` is set.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct DecimalArithmetic {
+    signature: Signature,
+    operator: DecimalOperator,
+    precision: u8,
+    scale: i8,
+    fail_on_overflow: bool,
+}
+
+impl DecimalArithmetic {
+    pub fn new(
+        operator: DecimalOperator,
+        precision: u8,
+        scale: i8,
+        fail_on_overflow: bool,
+    ) -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+            operator,
+            precision,
+            scale,
+            fail_on_overflow,
+        }
+    }
+
+    pub fn operator(&self) -> DecimalOperator {
+        self.operator
+    }
+
+    pub fn precision(&self) -> u8 {
+        self.precision
+    }
+
+    pub fn scale(&self) -> i8 {
+        self.scale
+    }
+
+    pub fn fail_on_overflow(&self) -> bool {
+        self.fail_on_overflow
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
+        let [left, right] = args else {
+            return Err(invalid_arg_count_exec_err(self.name(), (2, 2), args.len()));
+        };
+        let (s1, s2) = match (left.data_type(), right.data_type()) {
+            (DataType::Decimal128(_, s1), DataType::Decimal128(_, s2)) if *s1 >= 0 && *s2 >= 0 => {
+                (i32::from(*s1), i32::from(*s2))
+            }
+            (l, r) => {
+                return Err(unsupported_data_types_exec_err(
+                    self.name(),
+                    "DECIMAL with a non-negative scale",
+                    &[l.clone(), r.clone()],
+                ));
+            }
+        };
+        let Some(&maximum) =
+            Decimal128Type::MAX_FOR_EACH_PRECISION.get(usize::from(self.precision))
+        else {
+            return internal_err!("invalid decimal precision: {}", self.precision);
+        };
+        let scale = i32::from(self.scale);
+        let left = left.as_primitive::<Decimal128Type>();
+        let right = right.as_primitive::<Decimal128Type>();
+        let overflow = Cell::new(false);
+        let division_by_zero = Cell::new(false);
+        let compute = |a: i128, b: i128| -> Option<i128> {
+            let value = match self.operator {
+                DecimalOperator::Add => add(a, s1, b, s2, scale),
+                DecimalOperator::Subtract => add(a, s1, b.checked_neg()?, s2, scale),
+                DecimalOperator::Multiply => multiply(a, s1, b, s2, scale),
+                DecimalOperator::Divide => {
+                    if b == 0 {
+                        division_by_zero.set(true);
+                        return None;
+                    }
+                    divide(a, s1, b, s2, scale)
+                }
+            };
+            let value = value
+                .and_then(|v| v.to_i128())
+                .filter(|v| (-maximum..=maximum).contains(v));
+            if value.is_none() {
+                overflow.set(true);
+            }
+            value
+        };
+        let output: PrimitiveArray<Decimal128Type> = left
+            .iter()
+            .zip(right.iter())
+            .map(|(a, b)| compute(a?, b?))
+            .collect();
+        if division_by_zero.get() && self.fail_on_overflow {
+            return exec_err!(
+                "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error."
+            );
+        }
+        if overflow.get() && self.fail_on_overflow {
+            return exec_err!(
+                "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] The result of the decimal operation cannot be represented as Decimal({}, {}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+                self.precision,
+                self.scale
+            );
+        }
+        Ok(Arc::new(
+            output.with_precision_and_scale(self.precision, self.scale)?,
+        ))
+    }
+}
+
+impl ScalarUDFImpl for DecimalArithmetic {
+    fn name(&self) -> &str {
+        self.operator.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Decimal128(self.precision, self.scale),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        make_scalar_function(|args| self.evaluate(args), vec![])(&args.args)
+    }
+}
+
+/// `10^n` for `n` in `0..=76`, the range an `i256` holds.
+fn pow10(n: i32) -> Option<i256> {
+    u32::try_from(n)
+        .ok()
+        .filter(|n| *n <= 76)
+        .and_then(|n| i256::from_i128(10).checked_pow(n))
+}
+
+/// Divides `numerator` by `denominator`, rounding half away from zero.
+fn divide_half_up(numerator: i256, denominator: i256) -> Option<i256> {
+    let (quotient, remainder) = numerator.checked_div_rem(denominator)?;
+    let remainder = remainder.wrapping_abs();
+    let denominator_abs = denominator.wrapping_abs();
+    if remainder >= denominator_abs.wrapping_sub(remainder) {
+        if numerator.is_negative() != denominator.is_negative() {
+            quotient.checked_sub(i256::ONE)
+        } else {
+            quotient.checked_add(i256::ONE)
+        }
+    } else {
+        Some(quotient)
+    }
+}
+
+/// Changes the scale of an unscaled value, rounding half away from zero.
+fn rescale(value: i256, from: i32, to: i32) -> Option<i256> {
+    if to >= from {
+        value.checked_mul(pow10(to - from)?)
+    } else {
+        divide_half_up(value, pow10(from - to)?)
+    }
+}
+
+fn add(a: i128, s1: i32, b: i128, s2: i32, scale: i32) -> Option<i256> {
+    let common = s1.max(s2);
+    let a = rescale(i256::from_i128(a), s1, common)?;
+    let b = rescale(i256::from_i128(b), s2, common)?;
+    rescale(a.checked_add(b)?, common, scale)
+}
+
+fn multiply(a: i128, s1: i32, b: i128, s2: i32, scale: i32) -> Option<i256> {
+    let product = i256::from_i128(a).checked_mul(i256::from_i128(b))?;
+    rescale(product, s1 + s2, scale)
+}
+
+/// The unscaled quotient is `a * 10^(s2 + scale - s1) / b`. When the numerator does not fit in
+/// an `i256`, the quotient exceeds 38 digits, since `|b| < 10^38`, so `None` means overflow.
+fn divide(a: i128, s1: i32, b: i128, s2: i32, scale: i32) -> Option<i256> {
+    let shift = s2 + scale - s1;
+    let (numerator, denominator) = if shift >= 0 {
+        (
+            i256::from_i128(a).checked_mul(pow10(shift)?)?,
+            i256::from_i128(b),
+        )
+    } else {
+        (
+            i256::from_i128(a),
+            i256::from_i128(b).checked_mul(pow10(-shift)?)?,
+        )
+    };
+    divide_half_up(numerator, denominator)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::array::Decimal128Array;
+
+    use super::*;
+
+    fn decimal(values: &[Option<i128>], precision: u8, scale: i8) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values.to_vec())
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        )
+    }
+
+    fn evaluate(
+        operator: DecimalOperator,
+        (left, p1, s1): (&[Option<i128>], u8, i8),
+        (right, p2, s2): (&[Option<i128>], u8, i8),
+        fail_on_overflow: bool,
+    ) -> Result<(u8, i8, Vec<Option<i128>>)> {
+        let (precision, scale) = operator.result_type(p1, s1, p2, s2);
+        let udf = DecimalArithmetic::new(operator, precision, scale, fail_on_overflow);
+        let output = udf.evaluate(&[decimal(left, p1, s1), decimal(right, p2, s2)])?;
+        let output = output.as_primitive::<Decimal128Type>();
+        Ok((precision, scale, output.iter().collect()))
+    }
+
+    #[test]
+    fn test_result_types_match_spark() {
+        use DecimalOperator::*;
+        let cases = [
+            (Add, (38, 6, 38, 30), (38, 6)),
+            (Add, (10, 2, 10, 2), (11, 2)),
+            (Multiply, (38, 18, 38, 18), (38, 6)),
+            (Multiply, (18, 2, 1, 0), (20, 2)),
+            (Multiply, (10, 3, 10, 1), (21, 4)),
+            (Divide, (18, 2, 18, 2), (38, 20)),
+            (Divide, (38, 0, 38, 0), (38, 6)),
+            (Divide, (38, 10, 1, 0), (38, 10)),
+            (Divide, (10, 2, 1, 0), (14, 6)),
+            (Divide, (28, 2, 20, 0), (38, 12)),
+            (Divide, (18, 2, 1, 0), (22, 6)),
+        ];
+        for (operator, (p1, s1, p2, s2), expected) in cases {
+            assert_eq!(
+                operator.result_type(p1, s1, p2, s2),
+                expected,
+                "{operator:?} ({p1},{s1}) ({p2},{s2})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_division_rounds_half_up() -> Result<()> {
+        // 2.00 / 3, 1.50 / 7, -2.00 / 3, 1.00 / 8 at scale 6
+        let (_, scale, values) = evaluate(
+            DecimalOperator::Divide,
+            (&[Some(200), Some(150), Some(-200), Some(100)], 10, 2),
+            (&[Some(3), Some(7), Some(3), Some(8)], 1, 0),
+            false,
+        )?;
+        assert_eq!(scale, 6);
+        assert_eq!(
+            values,
+            vec![Some(666_667), Some(214_286), Some(-666_667), Some(125_000)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_division_by_zero_and_nulls_are_null() -> Result<()> {
+        let (_, _, values) = evaluate(
+            DecimalOperator::Divide,
+            (&[Some(100), None, Some(100)], 10, 2),
+            (&[Some(0), Some(1), None], 10, 2),
+            false,
+        )?;
+        assert_eq!(values, vec![None, None, None]);
+        let result = evaluate(
+            DecimalOperator::Divide,
+            (&[Some(100)], 10, 2),
+            (&[Some(0)], 10, 2),
+            true,
+        );
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_reduced_scale_rounds_half_up() -> Result<()> {
+        // 1.0000005 * 1 at DECIMAL(38,18) * DECIMAL(38,18) keeps 6 digits of scale.
+        let one = 10_i128.pow(18);
+        let (_, scale, values) = evaluate(
+            DecimalOperator::Multiply,
+            (
+                &[
+                    Some(1_000_000_500_000_000_000),
+                    Some(-1_000_000_500_000_000_000),
+                ],
+                38,
+                18,
+            ),
+            (&[Some(one), Some(one)], 38, 18),
+            false,
+        )?;
+        assert_eq!(scale, 6);
+        assert_eq!(values, vec![Some(1_000_001), Some(-1_000_001)]);
+        // 1 + 1 at DECIMAL(38,6) + DECIMAL(38,30) is 2.000000.
+        let (_, scale, values) = evaluate(
+            DecimalOperator::Add,
+            (&[Some(1_000_000)], 38, 6),
+            (&[Some(10_i128.pow(30))], 38, 30),
+            false,
+        )?;
+        assert_eq!(scale, 6);
+        assert_eq!(values, vec![Some(2_000_000)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_subtract() -> Result<()> {
+        let (_, scale, values) = evaluate(
+            DecimalOperator::Subtract,
+            (&[Some(150), Some(-5)], 5, 2),
+            (&[Some(25), Some(1)], 3, 1),
+            false,
+        )?;
+        assert_eq!(scale, 2);
+        assert_eq!(values, vec![Some(-100), Some(-15)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_overflow_is_null_or_error() -> Result<()> {
+        let max = 10_i128.pow(38) - 1;
+        let (_, _, values) = evaluate(
+            DecimalOperator::Add,
+            (&[Some(max), Some(1)], 38, 0),
+            (&[Some(max), Some(1)], 38, 0),
+            false,
+        )?;
+        assert_eq!(values, vec![None, Some(2)]);
+        let result = evaluate(
+            DecimalOperator::Add,
+            (&[Some(max)], 38, 0),
+            (&[Some(max)], 38, 0),
+            true,
+        );
+        assert!(result.is_err());
+        // The numerator of this division does not fit in an i256.
+        let (_, _, values) = evaluate(
+            DecimalOperator::Divide,
+            (&[Some(max)], 38, 0),
+            (&[Some(1)], 38, 38),
+            false,
+        )?;
+        assert_eq!(values, vec![None]);
+        Ok(())
+    }
+}

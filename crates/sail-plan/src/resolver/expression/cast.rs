@@ -13,7 +13,6 @@ use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
-use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -30,6 +29,7 @@ use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::{is_legacy_string_number_target, legacy_cast_string_to_number};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::predicate::spark_interval_metadata_for_expression;
@@ -191,7 +191,12 @@ impl PlanResolver<'_> {
         };
         let override_string_cast = matches!(
             expr_type,
-            DataType::Date32
+            DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+                | DataType::Date32
                 | DataType::Date64
                 | DataType::Time32(_)
                 | DataType::Time64(_)
@@ -257,10 +262,10 @@ impl PlanResolver<'_> {
                 ScalarUDF::new_from_impl(CastStringToBoolean::new(is_try || !self.config.ansi_mode))
                     .call(vec![expr])
             }
-            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
-                if !self.config.ansi_mode =>
+            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, to, false)
+                if !self.config.ansi_mode && is_legacy_string_number_target(&to) =>
             {
-                ScalarUDF::new_from_impl(CastStringToInt32::new()).call(vec![expr])
+                legacy_cast_string_to_number(expr, &to)
             }
             (from, DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), _)
                 if from.is_numeric() =>
@@ -339,15 +344,21 @@ impl PlanResolver<'_> {
             )?))
             .call(vec![expr]),
             (_, DataType::Utf8, _) if override_string_cast => ScalarUDF::new_from_impl(
-                ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+                ToUtf8::new()
+                    .with_timezone(Some(Arc::clone(&self.config.session_timezone)))
+                    .with_java_decimal_notation(!self.config.ansi_mode),
             )
             .call(spark_string_cast_arguments(expr, schema)?),
             (_, DataType::LargeUtf8, _) if override_string_cast => ScalarUDF::new_from_impl(
-                ToLargeUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+                ToLargeUtf8::new()
+                    .with_timezone(Some(Arc::clone(&self.config.session_timezone)))
+                    .with_java_decimal_notation(!self.config.ansi_mode),
             )
             .call(spark_string_cast_arguments(expr, schema)?),
             (_, DataType::Utf8View, _) if override_string_cast => ScalarUDF::new_from_impl(
-                ToUtf8View::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+                ToUtf8View::new()
+                    .with_timezone(Some(Arc::clone(&self.config.session_timezone)))
+                    .with_java_decimal_notation(!self.config.ansi_mode),
             )
             .call(spark_string_cast_arguments(expr, schema)?),
             (from, to, _)

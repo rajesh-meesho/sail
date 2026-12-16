@@ -17,6 +17,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
@@ -26,6 +27,8 @@ use sail_logical_optimizer::type_coercion::{
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
+use crate::function::common::{is_legacy_string_number_target, legacy_cast_string_to_number};
+use crate::function::datetime_utils::cast_to_session_timestamp;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -412,6 +415,40 @@ pub(super) fn coerce_comparison_predicate(
                 expr_type = targets[0].clone();
                 list_types = targets[1..].to_vec();
                 data_types = targets;
+            }
+
+            // With ANSI mode off, Spark's common type of strings and numbers in an IN list is
+            // STRING, so the numbers are compared as their string form.
+            if !config.ansi_mode
+                && data_types.iter().any(is_string_type)
+                && data_types.iter().any(|t| t.is_numeric())
+                && data_types
+                    .iter()
+                    .all(|t| is_string_type(t) || t.is_numeric() || t == &DataType::Null)
+            {
+                let expr = stringify_non_ansi_expression(
+                    *expr,
+                    &expr_type,
+                    schema,
+                    &config.session_timezone,
+                )?;
+                let list = list
+                    .into_iter()
+                    .zip(&list_types)
+                    .map(|(value, data_type)| {
+                        stringify_non_ansi_expression(
+                            value,
+                            data_type,
+                            schema,
+                            &config.session_timezone,
+                        )
+                    })
+                    .collect::<DataFusionResult<Vec<_>>>()?;
+                return Ok(expr::Expr::InList(InList::new(
+                    Box::new(expr),
+                    list,
+                    negated,
+                )));
             }
 
             let Some(coercion) = find_timestamp_string_in_coercion(
@@ -909,12 +946,83 @@ fn coerce_comparison_pair(
         }
     }
 
+    // With ANSI mode off, Spark checks a BOOLEAN for equality with a number by casting the BOOLEAN
+    // to the number's type.
+    if !config.ansi_mode
+        && matches!(
+            operator,
+            Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom
+        )
+    {
+        if left_type == DataType::Boolean && right_type.is_numeric() {
+            return Ok((cast(left, right_type), right));
+        }
+        if left_type.is_numeric() && right_type == DataType::Boolean {
+            return Ok((left, cast(right, left_type)));
+        }
+    }
+
     // Spark compares a BOOLEAN with a string by casting the string to BOOLEAN.
     if left_type == DataType::Boolean && is_string_type(&right_type) {
         return Ok((left, cast_string_to_boolean(right, config.ansi_mode)));
     }
     if is_string_type(&left_type) && right_type == DataType::Boolean {
         return Ok((cast_string_to_boolean(left, config.ansi_mode), right));
+    }
+
+    // Spark compares a DECIMAL with a FLOAT or DOUBLE as DOUBLE.
+    let is_decimal =
+        |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..));
+    let is_float = |t: &DataType| matches!(t, DataType::Float32 | DataType::Float64);
+    if (is_decimal(&left_type) && is_float(&right_type))
+        || (is_float(&left_type) && is_decimal(&right_type))
+    {
+        return Ok((
+            cast_comparison_operand(left, &left_type, &DataType::Float64),
+            cast_comparison_operand(right, &right_type, &DataType::Float64),
+        ));
+    }
+
+    // With ANSI mode off, Spark compares a string with a DECIMAL as DOUBLE, and with another
+    // number as that number's type. A string that is not such a number casts to NULL.
+    if !config.ansi_mode {
+        let numeric_target = |other: &DataType| match other {
+            DataType::Decimal128(..) | DataType::Decimal256(..) => Some(DataType::Float64),
+            t if is_legacy_string_number_target(t) => Some(t.clone()),
+            _ => None,
+        };
+        if is_string_type(&left_type)
+            && let Some(target) = numeric_target(&right_type)
+        {
+            return Ok((
+                legacy_cast_string_to_number(left, &target),
+                cast_comparison_operand(right, &right_type, &target),
+            ));
+        }
+        if is_string_type(&right_type)
+            && let Some(target) = numeric_target(&left_type)
+        {
+            return Ok((
+                cast_comparison_operand(left, &left_type, &target),
+                legacy_cast_string_to_number(right, &target),
+            ));
+        }
+    }
+
+    // Spark compares a DATE with a TIMESTAMP at the start of the day in the session time zone.
+    if matches!(left_type, DataType::Date32 | DataType::Date64)
+        && matches!(right_type, DataType::Timestamp(_, Some(_)))
+    {
+        let left = date_to_session_timestamp(left, &config.session_timezone);
+        let right = cast_to_session_timestamp(right, &right_type, &config.session_timezone);
+        return Ok((left, right));
+    }
+    if matches!(left_type, DataType::Timestamp(_, Some(_)))
+        && matches!(right_type, DataType::Date32 | DataType::Date64)
+    {
+        let left = cast_to_session_timestamp(left, &left_type, &config.session_timezone);
+        let right = date_to_session_timestamp(right, &config.session_timezone);
+        return Ok((left, right));
     }
 
     if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
@@ -930,6 +1038,14 @@ fn coerce_comparison_pair(
         return Ok((left, right));
     }
     Ok((left, right))
+}
+
+fn date_to_session_timestamp(expression: expr::Expr, session_timezone: &Arc<str>) -> expr::Expr {
+    cast_timestamp_ntz_to_ltz(
+        cast(expression, DataType::Timestamp(TimeUnit::Microsecond, None)),
+        session_timezone,
+        false,
+    )
 }
 
 fn cast_string_to_boolean(expression: expr::Expr, ansi_mode: bool) -> expr::Expr {
@@ -961,7 +1077,7 @@ fn stringify_non_ansi_expression(
         return Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression, lit(metadata)]));
     }
     let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
-    Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression]))
+    Ok(ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(true)).call(vec![expression]))
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(

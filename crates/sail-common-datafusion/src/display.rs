@@ -83,6 +83,8 @@ pub struct FormatOptions<'a> {
     duration_format: DurationFormat,
     /// Time zone for timestamp with timezone arrays, instead of the array's own time zone
     timezone: Option<&'a str>,
+    /// Whether decimals use Java's `BigDecimal.toString` notation instead of plain notation
+    java_decimal_notation: bool,
 }
 
 impl Default for FormatOptions<'_> {
@@ -103,6 +105,7 @@ impl<'a> FormatOptions<'a> {
             time_format: TimeFormat::Spark,
             duration_format: DurationFormat::Spark,
             timezone: None,
+            java_decimal_notation: false,
         }
     }
 
@@ -170,6 +173,19 @@ impl<'a> FormatOptions<'a> {
     /// such as Spark's session time zone
     pub const fn with_timezone(self, timezone: Option<&'a str>) -> Self {
         Self { timezone, ..self }
+    }
+
+    pub const fn java_decimal_notation(&self) -> bool {
+        self.java_decimal_notation
+    }
+
+    /// Formats decimals as Java's `BigDecimal.toString`, which Spark's CAST to STRING uses with
+    /// ANSI mode off, such as `1.00E-8`, instead of in plain notation
+    pub const fn with_java_decimal_notation(self, java_decimal_notation: bool) -> Self {
+        Self {
+            java_decimal_notation,
+            ..self
+        }
     }
 }
 
@@ -499,6 +515,49 @@ macro_rules! primitive_display {
     };
 }
 
+/// Formats an unscaled decimal value at `scale` as Java's `BigDecimal.toString`, which Spark uses
+/// to cast a DECIMAL to STRING: plain notation, or scientific notation when the exponent of the
+/// first digit is below -6, such as `1.00E-8`.
+pub fn spark_decimal_to_string(unscaled: &str, scale: i8) -> String {
+    let (sign, digits) = match unscaled.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", unscaled),
+    };
+    let scale = i64::from(scale);
+    let adjusted = digits.len() as i64 - 1 - scale;
+    let mut text = String::from(sign);
+    if scale >= 0 && adjusted >= -6 {
+        let scale = scale as usize;
+        if scale == 0 {
+            text.push_str(digits);
+        } else if digits.len() > scale {
+            let (integer, fraction) = digits.split_at(digits.len() - scale);
+            text.push_str(integer);
+            text.push('.');
+            text.push_str(fraction);
+        } else {
+            text.push_str("0.");
+            text.push_str(&"0".repeat(scale - digits.len()));
+            text.push_str(digits);
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        text.push_str(first);
+        if !rest.is_empty() {
+            text.push('.');
+            text.push_str(rest);
+        }
+        if adjusted != 0 {
+            text.push('E');
+            if adjusted > 0 {
+                text.push('+');
+            }
+            text.push_str(&adjusted.to_string());
+        }
+    }
+    text
+}
+
 /// Formats a `f64` with the notation used by Java `Double.toString` and Spark casts.
 pub fn spark_f64_to_string(value: f64) -> String {
     crate::java_float::format_f64(value)
@@ -539,14 +598,19 @@ impl DisplayIndex for &PrimitiveArray<Float16Type> {
 macro_rules! decimal_display {
     ($($t:ty),+) => {
         $(impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = (u8, i8);
+            type State = (u8, i8, bool);
 
-            fn prepare(&self, _options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-                Ok((self.precision(), self.scale()))
+            fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+                Ok((self.precision(), self.scale(), options.java_decimal_notation))
             }
 
             fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                write!(f, "{}", <$t>::format_decimal(self.values()[idx], s.0, s.1))?;
+                let value = self.values()[idx];
+                if s.2 {
+                    write!(f, "{}", spark_decimal_to_string(&value.to_string(), s.1))?;
+                } else {
+                    write!(f, "{}", <$t>::format_decimal(value, s.0, s.1))?;
+                }
                 Ok(())
             }
         })+

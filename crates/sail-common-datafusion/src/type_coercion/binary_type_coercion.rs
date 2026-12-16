@@ -979,6 +979,9 @@ pub fn set_operation_coercion(
                 timezone.as_ref().map(|_| session_timezone.into()),
             ))
         }
+        // Spark's common type of a DECIMAL and a FLOAT or DOUBLE is DOUBLE.
+        (Decimal128(..) | Decimal256(..), Float32 | Float64)
+        | (Float32 | Float64, Decimal128(..) | Decimal256(..)) => Some(Float64),
         _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
             set_operation_coercion(left, right, ansi_mode, session_timezone)
         }),

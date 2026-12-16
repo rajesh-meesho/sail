@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
-use datafusion_expr::{ScalarUDF, expr};
+use datafusion_expr::{ExprSchemable, ScalarUDF, ScalarUDFImpl, cast, expr};
 use datafusion_spark::function::hash::expr_fn as hash_fn;
 use datafusion_spark::function::hash::xxhash64::SparkXxhash64;
 use datafusion_spark::function::math::hex::SparkHex;
@@ -37,16 +38,45 @@ fn sha2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(LowerFunc::new()).call(vec![hex]))
 }
 
+/// A hash function whose untyped NULL arguments are typed as INT, since the hashers do not accept
+/// the NULL type. Spark skips a NULL argument of any type, so the hash is unchanged.
+fn hash_skipping_null_type(
+    udf: impl ScalarUDFImpl + 'static,
+) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static {
+    let udf = Arc::new(ScalarUDF::new_from_impl(udf));
+    move |input: ScalarFunctionInput| {
+        let schema = input.function_context.schema;
+        let arguments = input
+            .arguments
+            .into_iter()
+            .map(|arg| {
+                Ok(if arg.get_type(schema)? == DataType::Null {
+                    cast(arg, DataType::Int32)
+                } else {
+                    arg
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(udf.call(arguments))
+    }
+}
+
 pub(super) fn list_built_in_hash_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
         ("crc32", F::unary(hash_fn::crc32)),
-        ("hash", F::udf(Murmur3Hash::new())),
+        (
+            "hash",
+            F::custom(hash_skipping_null_type(Murmur3Hash::new())),
+        ),
         ("md5", F::unary(expr_fn::md5)),
         ("sha", F::unary(hash_fn::sha1)),
         ("sha1", F::unary(hash_fn::sha1)),
         ("sha2", F::custom(sha2)),
-        ("xxhash64", F::udf(SparkXxhash64::new())),
+        (
+            "xxhash64",
+            F::custom(hash_skipping_null_type(SparkXxhash64::new())),
+        ),
     ]
 }

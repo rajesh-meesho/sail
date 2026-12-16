@@ -196,6 +196,12 @@ impl PlanResolver<'_> {
                     (left, right)
                 };
                 let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+                let (left, right) = if left.schema().fields().len() == right.schema().fields().len()
+                {
+                    self.coerce_set_operation_types(left, right)?
+                } else {
+                    (left, right)
+                };
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -230,53 +236,7 @@ impl PlanResolver<'_> {
                 }
                 let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
 
-                let timezone = self.config.session_timezone_label();
-                let types = left
-                    .schema()
-                    .fields()
-                    .iter()
-                    .zip(right.schema().fields())
-                    .map(|(left, right)| {
-                        set_operation_coercion(
-                            left.data_type(),
-                            right.data_type(),
-                            self.config.ansi_mode,
-                            &timezone,
-                        )
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "incompatible set operation types: {} and {}",
-                                left.data_type(),
-                                right.data_type()
-                            ))
-                        })
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
-                    let exprs = plan
-                        .schema()
-                        .columns()
-                        .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
-                            let value = Expr::Column(column.clone());
-                            let source_type = value.get_type(plan.schema())?;
-                            let value = self
-                                .rewrite_set_operation_temporal_cast(
-                                    &value,
-                                    &source_type,
-                                    data_type,
-                                    0,
-                                )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
-                            Ok(value.alias_qualified(column.relation, column.name))
-                        })
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
-                };
-                let left = coerce(left)?;
-                let right = coerce(right)?;
+                let (left, right) = self.coerce_set_operation_types(left, right)?;
 
                 let mut join_keys = left
                     .schema()
@@ -485,6 +445,64 @@ impl PlanResolver<'_> {
             _ => return Ok(None),
         };
         Ok(Some(rewritten))
+    }
+
+    /// Casts the columns of both sides of a set operation to Spark's common types.
+    fn coerce_set_operation_types(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+    ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
+        let timezone = self.config.session_timezone_label();
+        let types = left
+            .schema()
+            .fields()
+            .iter()
+            .zip(right.schema().fields())
+            .map(|(left, right)| {
+                set_operation_coercion(
+                    left.data_type(),
+                    right.data_type(),
+                    self.config.ansi_mode,
+                    &timezone,
+                )
+                .ok_or_else(|| {
+                    PlanError::analysis(format!(
+                        "incompatible set operation types: {} and {}",
+                        left.data_type(),
+                        right.data_type()
+                    ))
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
+            if plan
+                .schema()
+                .fields()
+                .iter()
+                .zip(&types)
+                .all(|(field, data_type)| field.data_type() == data_type)
+            {
+                return Ok(plan);
+            }
+            let exprs = plan
+                .schema()
+                .columns()
+                .into_iter()
+                .zip(&types)
+                .map(|(column, data_type)| {
+                    let value = Expr::Column(column.clone());
+                    let source_type = value.get_type(plan.schema())?;
+                    let value = self
+                        .rewrite_set_operation_temporal_cast(&value, &source_type, data_type, 0)?
+                        .unwrap_or(value)
+                        .cast_to(data_type, plan.schema())?;
+                    Ok(value.alias_qualified(column.relation, column.name))
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
+        };
+        Ok((coerce(left)?, coerce(right)?))
     }
 
     /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.
