@@ -8,7 +8,7 @@ use datafusion::arrow::array::{
     IntervalYearMonthArray, PrimitiveArray,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalUnit, IntervalYearMonthType,
+    DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalUnit, IntervalYearMonthType, i256,
 };
 use datafusion_common::arrow::datatypes::Float64Type;
 use datafusion_common::{DataFusionError, ScalarValue, downcast_value, internal_err, plan_err};
@@ -48,6 +48,9 @@ impl Debug for TryAvg {
 #[derive(Debug, Clone)]
 struct TryAvgAccumulator {
     dtype: DataType,
+    /// The type of the running sum: `DECIMAL(p + 10, s)` for a `DECIMAL(p, s)` input, as in
+    /// Spark, and the result type otherwise.
+    sum_type: DataType,
     sum_i64: Option<i64>,
     sum_f64: Option<f64>,
     sum_dec128: Option<i128>,
@@ -57,9 +60,15 @@ struct TryAvgAccumulator {
 }
 
 impl TryAvgAccumulator {
+    #[cfg(test)]
     fn new(dtype: DataType) -> Self {
+        Self::with_sum_type(dtype.clone(), dtype)
+    }
+
+    fn with_sum_type(dtype: DataType, sum_type: DataType) -> Self {
         Self {
             dtype,
+            sum_type,
             sum_i64: None,
             sum_f64: None,
             sum_dec128: None,
@@ -208,24 +217,14 @@ impl TryAvgAccumulator {
                 }
             }
             DataType::Decimal128(p, s) => {
-                if let Some(total) = self.sum_dec128 {
-                    let denom = self.count as i128;
-                    if denom == 0 {
-                        return ScalarValue::Decimal128(None, *p, *s);
-                    }
-
-                    if let Some(q) = total.checked_div(denom) {
-                        if exceeds_decimal128_precision(q, *p) {
-                            ScalarValue::Decimal128(None, *p, *s)
-                        } else {
-                            ScalarValue::Decimal128(Some(q), *p, *s)
-                        }
-                    } else {
-                        ScalarValue::Decimal128(None, *p, *s)
-                    }
-                } else {
-                    ScalarValue::Decimal128(None, *p, *s)
-                }
+                let DataType::Decimal128(_, sum_scale) = self.sum_type else {
+                    return ScalarValue::Decimal128(None, *p, *s);
+                };
+                let value = self
+                    .sum_dec128
+                    .and_then(|total| decimal_average(total, sum_scale, self.count, *s))
+                    .filter(|q| !exceeds_decimal128_precision(*q, *p));
+                ScalarValue::Decimal128(value, *p, *s)
             }
             DataType::Interval(IntervalUnit::YearMonth) => {
                 if let Some(total) = self.sum_ym_i64 {
@@ -279,7 +278,10 @@ impl Accumulator for TryAvgAccumulator {
                     ));
                 }
             }
-            DataType::Decimal128(p, s) => {
+            DataType::Decimal128(..) => {
+                let DataType::Decimal128(p, s) = self.sum_type else {
+                    return internal_err!("try_avg: expected a decimal sum type");
+                };
                 let array = values[0].as_primitive::<Decimal128Type>();
                 self.update_dec128(array, p, s);
             }
@@ -308,7 +310,12 @@ impl Accumulator for TryAvgAccumulator {
     fn state(&mut self) -> Result<Vec<ScalarValue>, DataFusionError> {
         let sum_scalar = match &self.dtype {
             DataType::Float64 => ScalarValue::Float64(self.sum_f64),
-            DataType::Decimal128(p, s) => ScalarValue::Decimal128(self.sum_dec128, *p, *s),
+            DataType::Decimal128(..) => {
+                let DataType::Decimal128(p, s) = self.sum_type else {
+                    return internal_err!("try_avg: expected a decimal sum type");
+                };
+                ScalarValue::Decimal128(self.sum_dec128, p, s)
+            }
             DataType::Interval(IntervalUnit::YearMonth) => match self.sum_ym_i64 {
                 Some(v) => ScalarValue::IntervalYearMonth(Some(v as i32)),
                 None => ScalarValue::IntervalYearMonth(None),
@@ -318,7 +325,7 @@ impl Accumulator for TryAvgAccumulator {
 
         Ok(vec![
             if self.failed {
-                self.null_of_dtype()
+                ScalarValue::try_from(&self.sum_type)?
             } else {
                 sum_scalar
             },
@@ -364,7 +371,10 @@ impl Accumulator for TryAvgAccumulator {
 
         // 3) merge sums
         match self.dtype {
-            DataType::Decimal128(p, _s) => {
+            DataType::Decimal128(..) => {
+                let DataType::Decimal128(p, _) = self.sum_type else {
+                    return internal_err!("try_avg: expected a decimal sum type");
+                };
                 let array = downcast_value!(states[0], Decimal128Array);
                 for value in array.iter().flatten() {
                     let next = match self.sum_dec128 {
@@ -435,6 +445,29 @@ impl Accumulator for TryAvgAccumulator {
     }
 }
 
+/// Divides a decimal sum at `sum_scale` by `count`, giving the result at `scale` rounded half up,
+/// as Spark's decimal division does.
+fn decimal_average(total: i128, sum_scale: i8, count: i64, scale: i8) -> Option<i128> {
+    if count <= 0 {
+        return None;
+    }
+    let shift = u32::try_from(i32::from(scale) - i32::from(sum_scale)).ok()?;
+    let numerator = i256::from_i128(total).checked_mul(i256::from_i128(10).checked_pow(shift)?)?;
+    let count = i256::from_i128(i128::from(count));
+    let quotient = numerator.checked_div(count)?;
+    let remainder = numerator.checked_rem(count)?;
+    let quotient = if remainder.wrapping_abs().wrapping_mul(i256::from_i128(2)) >= count {
+        if numerator < i256::ZERO {
+            quotient.checked_sub(i256::ONE)?
+        } else {
+            quotient.checked_add(i256::ONE)?
+        }
+    } else {
+        quotient
+    };
+    quotient.to_i128()
+}
+
 fn pow10_i128(p: u8) -> Option<i128> {
     let mut v: i128 = 1;
     for _ in 0..p {
@@ -449,6 +482,15 @@ fn exceeds_decimal128_precision(sum: i128, p: u8) -> bool {
         sum > max || sum < -max
     } else {
         true
+    }
+}
+
+/// The type of the running sum for an input field: `DECIMAL(p + 10, s)` for `DECIMAL(p, s)`,
+/// bounded at 38, and the result type for other inputs.
+fn sum_type(input_fields: &[FieldRef], result_type: &DataType) -> DataType {
+    match input_fields.first().map(|f| f.data_type()) {
+        Some(DataType::Decimal128(p, s)) => DataType::Decimal128((p + 10).min(38), *s),
+        _ => result_type.clone(),
     }
 }
 
@@ -476,10 +518,8 @@ impl AggregateUDFImpl for TryAvg {
         };
         let result_type = match arg.data_type() {
             Null => Float64,
-            Decimal128(p, s) => {
-                let p2 = std::cmp::min(p + 10, 38);
-                Decimal128(p2, *s)
-            }
+            // Spark's average of `DECIMAL(p, s)` is `DECIMAL(p + 4, s + 4)`, bounded at 38.
+            Decimal128(p, s) => Decimal128((p + 4).min(38), (s + 4).min(38)),
             Interval(IntervalUnit::YearMonth) => Interval(IntervalUnit::YearMonth),
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Float64,
             Float16 | Float32 | Float64 => Float64,
@@ -496,11 +536,12 @@ impl AggregateUDFImpl for TryAvg {
         acc_args: AccumulatorArgs,
     ) -> datafusion::common::Result<Box<dyn Accumulator>> {
         let dtype = acc_args.return_field.data_type().clone();
-        Ok(Box::new(TryAvgAccumulator::new(dtype)))
+        let sum_type = sum_type(acc_args.expr_fields, &dtype);
+        Ok(Box::new(TryAvgAccumulator::with_sum_type(dtype, sum_type)))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
-        let sum_dt = args.return_field.data_type().clone();
+        let sum_dt = sum_type(args.input_fields, args.return_field.data_type());
         Ok(vec![
             Field::new(format_state_name(args.name, "sum"), sum_dt.clone(), true).into(),
             Field::new(
@@ -790,7 +831,7 @@ mod tests {
         assert_eq!(
             f.return_field(&[arg_field(DataType::Decimal128(10, 2))])?
                 .data_type(),
-            &DataType::Decimal128(20, 2)
+            &DataType::Decimal128(14, 6)
         );
         Ok(())
     }
@@ -832,38 +873,71 @@ mod tests {
 
     #[test]
     fn decimal_10_2_sum_and_schema_widened() -> datafusion::common::Result<()> {
-        // input: DECIMAL(10,2)  -> return DECIMAL(20,2)
+        // input: DECIMAL(10,2) -> sum DECIMAL(20,2), return DECIMAL(14,6)
         let f = TryAvg::new();
         assert_eq!(
             f.return_field(&[arg_field(DataType::Decimal128(10, 2))])?
                 .data_type(),
-            &DataType::Decimal128(20, 2),
-            "Spark needs precision+10"
+            &DataType::Decimal128(14, 6)
         );
 
-        let mut acc = TryAvgAccumulator::new(DataType::Decimal128(20, 2));
+        let mut acc = TryAvgAccumulator::with_sum_type(
+            DataType::Decimal128(14, 6),
+            DataType::Decimal128(20, 2),
+        );
         acc.update_batch(&[dec128(10, 2, vec![Some(123), Some(477)])?])?;
-        // sum=600,count=2 => avg=300
-        assert_eq!(acc.evaluate()?, ScalarValue::Decimal128(Some(300), 20, 2));
+        // sum=6.00,count=2 => avg=3.000000
+        assert_eq!(
+            acc.evaluate()?,
+            ScalarValue::Decimal128(Some(3_000_000), 14, 6)
+        );
         Ok(())
     }
 
     #[test]
     fn decimal_5_0_widened_avg() -> datafusion::common::Result<()> {
-        // input: DECIMAL(5,0) -> return DECIMAL(15,0)
-        // vals [90000,20000] => sum=110000,count=2 => avg=55000
+        // input: DECIMAL(5,0) -> sum DECIMAL(15,0), return DECIMAL(9,4)
+        // vals [90000,20000] => sum=110000,count=2 => avg=55000.0000
         let f = TryAvg::new();
         assert_eq!(
             f.return_field(&[arg_field(DataType::Decimal128(5, 0))])?
                 .data_type(),
-            &DataType::Decimal128(15, 0)
+            &DataType::Decimal128(9, 4)
         );
 
-        let mut acc = TryAvgAccumulator::new(DataType::Decimal128(15, 0));
+        let mut acc = TryAvgAccumulator::with_sum_type(
+            DataType::Decimal128(9, 4),
+            DataType::Decimal128(15, 0),
+        );
         acc.update_batch(&[dec128(5, 0, vec![Some(90_000), Some(20_000)])?])?;
         assert_eq!(
             acc.evaluate()?,
-            ScalarValue::Decimal128(Some(55_000), 15, 0)
+            ScalarValue::Decimal128(Some(550_000_000), 9, 4)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_average_rounds_half_up_at_the_result_scale() -> datafusion::common::Result<()> {
+        let average = |values: Vec<Option<i128>>| -> datafusion::common::Result<ScalarValue> {
+            let mut acc = TryAvgAccumulator::with_sum_type(
+                DataType::Decimal128(14, 6),
+                DataType::Decimal128(20, 2),
+            );
+            acc.update_batch(&[dec128(10, 2, values)?])?;
+            acc.evaluate()
+        };
+        assert_eq!(
+            average(vec![Some(200), Some(0), Some(0)])?,
+            ScalarValue::Decimal128(Some(666_667), 14, 6)
+        );
+        assert_eq!(
+            average(vec![Some(-200), Some(0), Some(0)])?,
+            ScalarValue::Decimal128(Some(-666_667), 14, 6)
+        );
+        assert_eq!(
+            average(vec![Some(125), Some(126)])?,
+            ScalarValue::Decimal128(Some(1_255_000), 14, 6)
         );
         Ok(())
     }
@@ -874,7 +948,7 @@ mod tests {
         assert_eq!(
             f.return_field(&[arg_field(DataType::Decimal128(38, 0))])?
                 .data_type(),
-            &DataType::Decimal128(38, 0)
+            &DataType::Decimal128(38, 4)
         );
         let ten_pow_38_minus_1 = {
             let p10 = super::pow10_i128(38)

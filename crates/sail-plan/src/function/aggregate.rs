@@ -56,8 +56,8 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
     get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, legacy_cast_string_to_number,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -1063,6 +1063,57 @@ fn theta_union_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
 /// This is used to create a hashmap that the resolver uses to look up
 /// aggregate functions by name.
 fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
+    list_aggregate_functions()
+        .into_iter()
+        .map(|(name, f)| {
+            if STRING_AS_DOUBLE_AGGREGATES.contains(&name) {
+                (name, string_argument_as_double(f))
+            } else {
+                (name, f)
+            }
+        })
+        .collect()
+}
+
+/// Aggregate functions whose string argument Spark casts to DOUBLE.
+const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
+    "avg",
+    "kurtosis",
+    "mean",
+    "skewness",
+    "std",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "sum",
+    "var_pop",
+    "var_samp",
+    "variance",
+];
+
+/// With ANSI mode off, passes a string argument of `f` as a legacy cast to DOUBLE, which is NULL
+/// for text that is not a number.
+fn string_argument_as_double(f: AggFunction) -> AggFunction {
+    Arc::new(move |mut input: AggFunctionInput| {
+        if !input.function_context.plan_config.ansi_mode {
+            let schema = input.function_context.schema;
+            input.arguments = input
+                .arguments
+                .into_iter()
+                .map(|arg| {
+                    Ok(if arg.get_type(schema)?.is_string() {
+                        legacy_cast_string_to_number(arg, &DataType::Float64)
+                    } else {
+                        arg
+                    })
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+        }
+        f(input)
+    })
+}
+
+fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
     use crate::function::common::AggFunctionBuilder as F;
 
     vec![

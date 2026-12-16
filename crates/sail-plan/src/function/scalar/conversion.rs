@@ -102,15 +102,27 @@ fn cast_to_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let data_type = value.get_type(input.function_context.schema)?;
     if matches!(
         data_type,
-        DataType::Timestamp(_, _)
+        DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+            | DataType::Timestamp(_, _)
             | DataType::List(_)
             | DataType::LargeList(_)
             | DataType::FixedSizeList(_, _)
             | DataType::Struct(_)
             | DataType::Map(_, _)
     ) {
-        let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
-        Ok(ScalarUDF::from(ToUtf8::new().with_timezone(Some(timezone))).call(vec![value]))
+        // `string(x)` is `CAST(x AS STRING)` in Spark, so it writes values as that cast does.
+        let config = &input.function_context.plan_config;
+        let timezone = Arc::clone(&config.session_timezone);
+        Ok(ScalarUDF::from(
+            ToUtf8::new()
+                .with_timezone(Some(timezone))
+                .with_java_decimal_notation(!config.ansi_mode),
+        )
+        .call(vec![value]))
     } else {
         Ok(datafusion_expr::cast(value, DataType::Utf8))
     }

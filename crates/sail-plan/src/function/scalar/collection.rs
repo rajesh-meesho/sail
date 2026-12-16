@@ -160,6 +160,7 @@ fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         | DataType::LargeList(_)
         | DataType::LargeListView(_) => Ok(cast(expr_fn::array_length(value), DataType::Int32)),
         DataType::Map(..) => Ok(cast(expr_fn::cardinality(value), DataType::Int32)),
+        DataType::Null => Ok(lit(ScalarValue::Int32(None))),
         wrong_type => Err(PlanError::InvalidArgument(format!(
             "size expects List or Map as argument, got {wrong_type:?}"
         ))),

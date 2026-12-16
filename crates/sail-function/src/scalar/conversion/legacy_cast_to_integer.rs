@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type,
 };
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, exec_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -20,7 +21,9 @@ use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 /// An integer keeps its low-order bits, so `300` as TINYINT is `44`. A FLOAT or DOUBLE is
 /// rounded toward zero and saturates at the range of INT, or of BIGINT for a BIGINT target, and
 /// NaN is `0`. For a TINYINT or SMALLINT target the INT result then keeps its low-order bits.
-/// Rust's `as` conversions follow the same rules.
+/// Rust's `as` conversions follow the same rules. A DECIMAL is rounded toward zero to a BIGINT
+/// that keeps the low-order 64 bits, as Spark's `Decimal.toLong` does, and then converted as a
+/// BIGINT.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LegacyCastToInteger {
     signature: Signature,
@@ -33,24 +36,14 @@ impl LegacyCastToInteger {
     pub fn applies(from: &DataType, to: &DataType) -> bool {
         is_integer(to)
             && (matches!(from, DataType::Float32 | DataType::Float64)
+                || matches!(from, DataType::Decimal128(_, scale) if *scale >= 0)
                 || (is_integer(from) && from.primitive_width() > to.primitive_width()))
     }
 
     /// `target` is one of `Int8`, `Int16`, `Int32` and `Int64`.
     pub fn new(target: DataType) -> Self {
         Self {
-            signature: Signature::uniform(
-                1,
-                vec![
-                    DataType::Int8,
-                    DataType::Int16,
-                    DataType::Int32,
-                    DataType::Int64,
-                    DataType::Float32,
-                    DataType::Float64,
-                ],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
             target,
         }
     }
@@ -97,6 +90,12 @@ fn cast_to<T: ArrowPrimitiveType>(
             .as_primitive::<Float32Type>()
             .unary(|v| from_float(f64::from(v))),
         DataType::Float64 => array.as_primitive::<Float64Type>().unary(&from_float),
+        DataType::Decimal128(_, scale) if *scale >= 0 => {
+            let divisor = 10i128.pow(*scale as u32);
+            array
+                .as_primitive::<Decimal128Type>()
+                .unary(|v| from_integer((v / divisor) as i64))
+        }
         other => {
             return Err(unsupported_data_type_exec_err(
                 "spark_legacy_cast_to_integer",
@@ -134,6 +133,26 @@ impl ScalarUDFImpl for LegacyCastToInteger {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         make_scalar_function(|args| self.cast(args), vec![])(&args.args)
     }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        match arg_types {
+            [
+                data_type @ (DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64),
+            ] => Ok(vec![data_type.clone()]),
+            [data_type @ DataType::Decimal128(_, scale)] if *scale >= 0 => {
+                Ok(vec![data_type.clone()])
+            }
+            _ => plan_err!(
+                "{} expects one integer, FLOAT, DOUBLE or DECIMAL argument, got {arg_types:?}",
+                self.name()
+            ),
+        }
+    }
 }
 
 fn is_integer(data_type: &DataType) -> bool {
@@ -151,6 +170,40 @@ mod tests {
 
     fn cast(target: DataType, array: ArrayRef) -> Result<ArrayRef> {
         LegacyCastToInteger::new(target).cast(&[array])
+    }
+
+    #[test]
+    fn decimal_to_integer_follows_spark() -> Result<()> {
+        use datafusion::arrow::array::Decimal128Array;
+        let input: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![
+                12_345_678_901_234_567_890_123_456_780_123_456_789,
+                123_456_789_012_345_678,
+                -35,
+                99_999_999_999_999_999_999_999_999_999_999_999_999,
+            ])
+            .with_precision_and_scale(38, 10)?,
+        );
+        let output = cast(DataType::Int64, Arc::clone(&input))?;
+        assert_eq!(
+            output.as_primitive::<Int64Type>().values().to_vec(),
+            vec![
+                7_888_470_988_696_384_334,
+                12_345_678,
+                0,
+                4_477_988_020_393_345_023
+            ]
+        );
+        let input: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![123_456_789_012_345_678, -35_000])
+                .with_precision_and_scale(20, 4)?,
+        );
+        let output = cast(DataType::Int32, input)?;
+        assert_eq!(
+            output.as_primitive::<Int32Type>().values().to_vec(),
+            vec![1_942_892_530, -3]
+        );
+        Ok(())
     }
 
     #[test]

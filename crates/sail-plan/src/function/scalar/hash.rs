@@ -10,6 +10,7 @@ use datafusion_spark::function::hash::expr_fn as hash_fn;
 use datafusion_spark::function::hash::xxhash64::SparkXxhash64;
 use datafusion_spark::function::math::hex::SparkHex;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::hash::decimal_hash_bytes::SparkDecimalHashBytes;
 use sail_function::scalar::hash::murmur3_hash::Murmur3Hash;
 use sail_function::scalar::string::lower::LowerFunc;
 
@@ -40,8 +41,12 @@ fn sha2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 /// A hash function whose untyped NULL arguments are typed as INT, since the hashers do not accept
 /// the NULL type. Spark skips a NULL argument of any type, so the hash is unchanged.
+///
+/// With `decimal_as_bytes`, a top-level DECIMAL argument whose precision is above 18 is passed as
+/// the bytes Spark hashes for it, for a hasher that does not hash such decimals as Spark does.
 fn hash_skipping_null_type(
     udf: impl ScalarUDFImpl + 'static,
+    decimal_as_bytes: bool,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static {
     let udf = Arc::new(ScalarUDF::new_from_impl(udf));
     move |input: ScalarFunctionInput| {
@@ -50,10 +55,12 @@ fn hash_skipping_null_type(
             .arguments
             .into_iter()
             .map(|arg| {
-                Ok(if arg.get_type(schema)? == DataType::Null {
-                    cast(arg, DataType::Int32)
-                } else {
-                    arg
+                Ok(match arg.get_type(schema)? {
+                    DataType::Null => cast(arg, DataType::Int32),
+                    DataType::Decimal128(precision, _) if decimal_as_bytes && precision > 18 => {
+                        ScalarUDF::from(SparkDecimalHashBytes::new()).call(vec![arg])
+                    }
+                    _ => arg,
                 })
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -68,7 +75,7 @@ pub(super) fn list_built_in_hash_functions() -> Vec<(&'static str, ScalarFunctio
         ("crc32", F::unary(hash_fn::crc32)),
         (
             "hash",
-            F::custom(hash_skipping_null_type(Murmur3Hash::new())),
+            F::custom(hash_skipping_null_type(Murmur3Hash::new(), false)),
         ),
         ("md5", F::unary(expr_fn::md5)),
         ("sha", F::unary(hash_fn::sha1)),
@@ -76,7 +83,7 @@ pub(super) fn list_built_in_hash_functions() -> Vec<(&'static str, ScalarFunctio
         ("sha2", F::custom(sha2)),
         (
             "xxhash64",
-            F::custom(hash_skipping_null_type(SparkXxhash64::new())),
+            F::custom(hash_skipping_null_type(SparkXxhash64::new(), true)),
         ),
     ]
 }
