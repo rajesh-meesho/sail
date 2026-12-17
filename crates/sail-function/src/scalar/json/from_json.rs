@@ -478,8 +478,13 @@ fn append_to_builder(
                 Value::Number(n) => {
                     builder.append_option(parse_decimal_to_i128(n.text(), *precision, *scale));
                 }
+                // As in Spark with the default locale, a string drops its grouping commas.
                 Value::String(s) => {
-                    builder.append_option(parse_decimal_to_i128(s, *precision, *scale));
+                    builder.append_option(parse_decimal_to_i128(
+                        &s.replace(',', ""),
+                        *precision,
+                        *scale,
+                    ));
                 }
                 _ => builder.append_null(),
             };
@@ -772,16 +777,15 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
 // SPDX-SnippetEnd
 
 /// The unscaled value of a decimal number as a DECIMAL with the given precision and scale,
-/// rounded half up as Spark does. Returns `None` for text that is not a number and for a value
-/// the precision cannot hold.
+/// rounded half up as Spark does. Returns `None` for text that is not a number, including text
+/// with spaces, and for a value the precision cannot hold.
 fn parse_decimal_to_i128(input: &str, precision: u8, scale: i8) -> Option<i128> {
-    let s = input.trim();
-    let (negative, rest) = if let Some(rest) = s.strip_prefix('-') {
+    let (negative, rest) = if let Some(rest) = input.strip_prefix('-') {
         (true, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
+    } else if let Some(rest) = input.strip_prefix('+') {
         (false, rest)
     } else {
-        (false, s)
+        (false, input)
     };
     let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
@@ -1067,7 +1071,12 @@ mod tests {
     #[test]
     fn test_parse_decimal_rounds_half_up_and_is_null_when_it_does_not_fit() {
         let forty_digits = format!("0.{}", "3".repeat(40));
-        let cases: [(&str, u8, i8, Option<i128>); 16] = [
+        let cases: [(&str, u8, i8, Option<i128>); 21] = [
+            (" 1 ", 10, 2, None),
+            ("+2.5", 10, 2, Some(250)),
+            (".5", 10, 2, Some(50)),
+            ("5.", 10, 2, Some(500)),
+            ("", 10, 2, None),
             (&forty_digits, 10, 2, Some(33)),
             ("0.335", 10, 2, Some(34)),
             ("-0.335", 10, 2, Some(-34)),
