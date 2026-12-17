@@ -474,12 +474,13 @@ fn format_timestamp_values<'v, 'f>(
     tz: Option<&Arc<str>>,
     cache: &mut HashMap<String, DateTimeFormat>,
 ) -> Result<StringArray> {
+    let zone = parse_zone(tz)?;
     values
         .zip(formats)
         .map(|(value, format)| match (value, format) {
             (Some(value), Some(format)) => {
                 let format = get_or_parse_format(cache, format)?;
-                format_timestamp_value(value, time_unit, tz, format).map(Some)
+                format_timestamp_in_zone(value, time_unit, zone.as_ref(), format).map(Some)
             }
             _ => Ok(None),
         })
@@ -502,6 +503,24 @@ pub(crate) fn format_timestamp_value(
     tz: Option<&Arc<str>>,
     format: &DateTimeFormat,
 ) -> Result<String> {
+    let zone = parse_zone(tz)?;
+    format_timestamp_in_zone(value, time_unit, zone.as_ref(), format)
+}
+
+/// A time zone name with its parsed zone, parsed once for all the values of an array.
+type ZoneArg<'a> = (&'a str, SparkZone);
+
+fn parse_zone(tz: Option<&Arc<str>>) -> Result<Option<ZoneArg<'_>>> {
+    tz.map(|name| Ok((name.as_ref(), SparkZone::parse(name)?)))
+        .transpose()
+}
+
+fn format_timestamp_in_zone(
+    value: i64,
+    time_unit: &TimeUnit,
+    zone: Option<&ZoneArg<'_>>,
+    format: &DateTimeFormat,
+) -> Result<String> {
     let naive_datetime = match time_unit {
         TimeUnit::Microsecond => {
             as_datetime::<datafusion::arrow::datatypes::TimestampMicrosecondType>(value)
@@ -521,10 +540,10 @@ pub(crate) fn format_timestamp_value(
         )
     })?;
 
-    match tz {
-        Some(tz_str) => {
-            let offset = match SparkZone::parse(tz_str)? {
-                SparkZone::Fixed(offset) => offset,
+    match zone {
+        Some((tz_str, zone)) => {
+            let offset = match zone {
+                SparkZone::Fixed(offset) => *offset,
                 SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
             };
             // The wall-clock time can be out of Chrono's range near its limits.
@@ -639,11 +658,14 @@ fn format_timestamp_array_microsecond(
             )
         })?;
 
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Microsecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_in_zone(value, &TimeUnit::Microsecond, zone.as_ref(), format)
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -664,11 +686,14 @@ fn format_timestamp_array_millisecond(
             )
         })?;
 
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Millisecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_in_zone(value, &TimeUnit::Millisecond, zone.as_ref(), format)
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -687,11 +712,14 @@ fn format_timestamp_array_second(
             exec_datafusion_err!("spark_date_format: failed to downcast to TimestampSecondArray")
         })?;
 
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Second, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_in_zone(value, &TimeUnit::Second, zone.as_ref(), format)
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -712,11 +740,14 @@ fn format_timestamp_array_nanosecond(
             )
         })?;
 
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
-            opt.map(|value| format_timestamp_value(value, &TimeUnit::Nanosecond, tz, format))
-                .transpose()
+            opt.map(|value| {
+                format_timestamp_in_zone(value, &TimeUnit::Nanosecond, zone.as_ref(), format)
+            })
+            .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
 
