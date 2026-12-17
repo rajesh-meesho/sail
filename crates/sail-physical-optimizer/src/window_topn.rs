@@ -103,6 +103,7 @@ use crate::PhysicalOptimizerRule;
 /// - `rn < K` → fetch = K - 1
 /// - `K >= rn` (flipped) → fetch = K
 /// - `K > rn` (flipped) → fetch = K - 1
+/// - `rn = 1` or `1 = rn` → fetch = 1
 ///
 /// `rn` may also be wrapped in an integer cast that cannot change the result,
 /// such as Sail's `CAST(rn AS Int32) <= K` (see [`ranking_column`]).
@@ -129,7 +130,9 @@ use crate::PhysicalOptimizerRule;
 ///   such as `PARTITION BY pk ORDER BY pk`; for `RANK` / `DENSE_RANK`
 ///   such orderings also make every row tie at rank 1 (degenerate).
 /// - The filter predicate compares the window output column to an integer
-///   literal using `<=`, `<`, `>=`, or `>`
+///   literal using `<=`, `<`, `>=`, or `>`, or tests it for equality with 1
+/// - A filter that also selects columns is replaced by a `ProjectionExec`
+///   of the same columns
 ///
 /// [`PartitionedTopKExec`]: datafusion_physical_plan::sorts::partitioned_topk::PartitionedTopKExec
 #[derive(Default, Clone, Debug)]
@@ -149,11 +152,6 @@ impl WindowTopN {
     fn try_transform(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
         // Step 1: Match FilterExec at the top
         let filter = plan.downcast_ref::<FilterExec>()?;
-
-        // Don't handle filters with projections
-        if filter.projection().is_some() {
-            return None;
-        }
 
         // The rewrite replaces the `FilterExec` entirely, so anything it
         // carries beyond the predicate has to be reproduced or declined.
@@ -307,6 +305,23 @@ impl WindowTopN {
             result = replace_children_if_necessary(node, vec![result]).ok()?;
         }
 
+        // Step 9: A filter that also selects columns is replaced by a
+        // projection of those columns, named as the filter outputs them.
+        if let Some(projection) = filter.projection() {
+            let input_schema = result.schema();
+            let output_schema = filter.schema();
+            let exprs = projection
+                .iter()
+                .zip(output_schema.fields())
+                .map(|(&index, field)| {
+                    let column: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(input_schema.field(index).name(), index));
+                    (column, field.name().clone())
+                })
+                .collect::<Vec<_>>();
+            result = Arc::new(ProjectionExec::try_new(exprs, result).ok()?);
+        }
+
         Some(result)
     }
 }
@@ -355,6 +370,10 @@ impl PhysicalOptimizerRule for WindowTopN {
 /// | `Column(idx) < Literal(N)` | `(idx, N-1)` |
 /// | `Literal(N) >= Column(idx)` | `(idx, N)` |
 /// | `Literal(N) > Column(idx)` | `(idx, N-1)` |
+/// | `Column(idx) = Literal(1)` or `Literal(1) = Column(idx)` | `(idx, 1)` |
+///
+/// Equality is accepted only with 1: ranking values start at 1, so `= 1`
+/// keeps the same rows as `<= 1`.
 ///
 /// `Column(idx)` may also be a cast of it accepted by [`ranking_column`].
 ///
@@ -363,7 +382,8 @@ impl PhysicalOptimizerRule for WindowTopN {
 /// - `rn <= 5` → `Some((2, 5))` (assuming rn is column index 2)
 /// - `rn < 3` → `Some((2, 2))`
 /// - `10 >= rn` → `Some((2, 10))`
-/// - `rn = 1` → `None` (equality not supported)
+/// - `rn = 1` → `Some((2, 1))`
+/// - `rn = 2` → `None`
 /// - `val <= 5` → `Some((1, 5))` (caller must verify it's a window column)
 fn extract_window_limit(
     predicate: &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
@@ -381,6 +401,7 @@ fn extract_window_limit(
         return match *op {
             Operator::LtEq => Some((col.index(), n)),
             Operator::Lt => Some((col.index(), n - 1)),
+            Operator::Eq if n == 1 => Some((col.index(), 1)),
             _ => None,
         };
     }
@@ -393,6 +414,7 @@ fn extract_window_limit(
         return match *op {
             Operator::GtEq => Some((col.index(), n)),
             Operator::Gt => Some((col.index(), n - 1)),
+            Operator::Eq if n == 1 => Some((col.index(), 1)),
             _ => None,
         };
     }
@@ -539,6 +561,7 @@ mod tests {
     use arrow::compute::{CastOptions, concat_batches};
     use arrow::datatypes::{Field, Schema};
     use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::filter::FilterExecBuilder;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::windows::create_window_expr;
     use datafusion::physical_plan::{InputOrderMode, collect, displayable};
@@ -758,11 +781,16 @@ mod tests {
                 Operator::LtEq,
                 Arc::new(Literal::new(ScalarValue::Decimal128(Some(2), 20, 0))),
             ),
-            // Unsupported comparisons: `= 2`, `< 1`
+            // Unsupported comparisons: `= 2`, `2 = rank`, `< 1`
             compare(
                 cast(rank(), int32.clone(), false),
                 Operator::Eq,
                 literal(2, &int32)?,
+            ),
+            compare(
+                literal(2, &int32)?,
+                Operator::Eq,
+                cast(rank(), int32.clone(), false),
             ),
             compare(
                 cast(rank(), int32.clone(), false),
@@ -900,6 +928,62 @@ mod tests {
             )?;
             assert_eq!(execute(original).await?, expected, "{name}");
             assert_eq!(execute(optimized).await?, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    /// `<fn> = 1`, in both orders and through a filter that also selects
+    /// columns, keeps the same rows as the unoptimized plan for every
+    /// ranking function, ties included.
+    #[tokio::test]
+    async fn test_window_topn_equal_to_one_execution() -> Result<()> {
+        let int32 = DataType::Int32;
+        let pk = vec![1, 0, 1, 0, 0, 1, 1, 0, 0, 1];
+        let v = vec![5, 2, 7, 1, 3, 6, 5, 2, 1, 5];
+        for fun in [row_number_udwf(), rank_udwf(), dense_rank_udwf()] {
+            let predicates = [
+                compare(
+                    cast(rank(), int32.clone(), false),
+                    Operator::Eq,
+                    literal(1, &int32)?,
+                ),
+                compare(
+                    literal(1, &int32)?,
+                    Operator::Eq,
+                    cast(rank(), int32.clone(), false),
+                ),
+            ];
+            for predicate in predicates {
+                for projection in [None, Some(vec![1, 0])] {
+                    let original = window_plan(
+                        Arc::clone(&fun),
+                        pk.clone(),
+                        v.clone(),
+                        Arc::clone(&predicate),
+                    )?;
+                    let original: Arc<dyn ExecutionPlan> = match &projection {
+                        Some(projection) => {
+                            let filter =
+                                original.downcast_ref::<FilterExec>().ok_or_else(|| {
+                                    datafusion_common::internal_datafusion_err!("not a filter")
+                                })?;
+                            Arc::new(
+                                FilterExecBuilder::from(filter)
+                                    .apply_projection(Some(projection.clone()))?
+                                    .build()?,
+                            )
+                        }
+                        None => original,
+                    };
+                    let optimized = optimize_plan(&original)?;
+                    let display = displayable(optimized.as_ref()).indent(true).to_string();
+                    assert!(!display.contains("FilterExec"), "{display}");
+                    assert!(display.contains("fetch=1"), "{display}");
+                    let expected = execute(original).await?;
+                    assert!(expected.num_rows() > 0);
+                    assert_eq!(execute(optimized).await?, expected, "{display}");
+                }
+            }
         }
         Ok(())
     }
