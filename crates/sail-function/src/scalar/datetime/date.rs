@@ -81,6 +81,9 @@ impl Date {
     }
 
     pub fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
+        if let Some(days) = iso_date_prefix_to_date32(value) {
+            return Ok(Some(days));
+        }
         match parse_date(value).and_then(|date| Ok(Date32Type::from_naive_date(date.try_into()?))) {
             Ok(v) => Ok(Some(v)),
             Err(_e) if is_try => Ok(None),
@@ -289,5 +292,74 @@ fn get_or_parse_format<'a>(
     match cache.entry(pattern.to_string()) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => Ok(entry.insert(DateTimeFormat::for_parsing(pattern)?)),
+    }
+}
+
+/// Reads a valid date written as `yyyy-MM-dd`, alone or followed by a space or `T` and any
+/// text, which the date grammar reads the same way. Returns `None` for any other text, which is
+/// left to the grammar.
+fn iso_date_prefix_to_date32(value: &str) -> Option<i32> {
+    let bytes = value.as_bytes();
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1, rest @ ..] = bytes else {
+        return None;
+    };
+    if !matches!(rest.first(), None | Some(b' ' | b'T')) {
+        return None;
+    }
+    let digit = |b: &u8| b.is_ascii_digit().then(|| u32::from(b - b'0'));
+    let year = digit(y0)? * 1000 + digit(y1)? * 100 + digit(y2)? * 10 + digit(y3)?;
+    let month = digit(m0)? * 10 + digit(m1)?;
+    let day = digit(d0)? * 10 + digit(d1)?;
+    let date = chrono::NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)?;
+    Some(Date32Type::from_naive_date(date))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_iso_date_prefix_matches_the_date_grammar() -> Result<()> {
+        let inputs = [
+            "2024-03-10",
+            "2024-03-10 10:00:00",
+            "2024-03-10T10:00:00Z",
+            "2024-03-10 ",
+            "0000-01-01",
+            "9999-12-31",
+            "2024-02-29",
+            "2023-02-29",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-03-00",
+            "2024-3-10",
+            "2024-03-1",
+            " 2024-03-10",
+            "2024-03-10x",
+            "2024-03-10\t",
+            "+2024-03-10",
+            "-2024-03-10",
+            "20240-03-10",
+            "2024/03/10",
+            "2024",
+            "2024-03",
+            "",
+            "2024-03-10 xyz",
+            "2024-03-10Tabc",
+            "2024-03-10T",
+        ];
+        for input in inputs {
+            let grammar = parse_date(input)
+                .ok()
+                .and_then(|date| chrono::NaiveDate::try_from(date).ok())
+                .map(Date32Type::from_naive_date);
+            let fast = iso_date_prefix_to_date32(input);
+            if fast.is_some() {
+                assert_eq!(fast, grammar, "{input:?}");
+            }
+            assert_eq!(Date::string_to_date32(input, true)?, grammar, "{input:?}");
+        }
+        assert!(iso_date_prefix_to_date32("2024-03-10 10:00:00").is_some());
+        Ok(())
     }
 }

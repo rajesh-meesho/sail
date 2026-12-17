@@ -1939,7 +1939,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ),
         (
             "weekofyear",
-            F::custom(|input| Ok(cast(date_to_char(input, "%V")?, DataType::Int32))),
+            F::custom(|input| session_date_part(input, "WEEK")),
         ),
         ("window", F::custom(window)),
         ("window_time", F::custom(window_time)),
