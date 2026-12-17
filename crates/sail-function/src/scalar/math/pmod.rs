@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion_common::{Result, internal_err};
+use datafusion::arrow::array::{Array, AsArray, BooleanArray, Scalar};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::kernels::zip::zip;
+use datafusion::arrow::datatypes::{DataType, FieldRef, Float64Type};
+use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -65,6 +68,107 @@ impl ScalarUDFImpl for Pmod {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        spark_pmod(&args.args, self.ansi_mode, args.return_type())
+        let result = spark_pmod(&args.args, self.ansi_mode, args.return_type())?;
+        match args.return_type() {
+            DataType::Float32 | DataType::Float64 => keep_negative_zero(&args.args, result),
+            _ => Ok(result),
+        }
+    }
+}
+
+/// Spark returns `a % n` itself when it is not negative, so a remainder of `-0.0` stays
+/// `-0.0`. The native function adds `0.0` to such a remainder, which gives `0.0`.
+fn keep_negative_zero(args: &[ColumnarValue], result: ColumnarValue) -> Result<ColumnarValue> {
+    let ColumnarValue::Array(result) = result else {
+        return Ok(result);
+    };
+    let [a, n] = ColumnarValue::values_to_arrays(args)?
+        .try_into()
+        .map_err(|_| datafusion_common::internal_datafusion_err!("pmod expects two arguments"))?;
+    if a.len() != result.len() || n.len() != result.len() {
+        return Ok(ColumnarValue::Array(result));
+    }
+    // `%` of the float inputs is exact in DOUBLE, so its sign and zeroness are the same.
+    let a = cast(&a, &DataType::Float64)?;
+    let n = cast(&n, &DataType::Float64)?;
+    let (a, n) = (
+        a.as_primitive::<Float64Type>(),
+        n.as_primitive::<Float64Type>(),
+    );
+    let negative_zero: BooleanArray = (0..result.len())
+        .map(|i| {
+            let remainder = a.value(i) % n.value(i);
+            Some(a.is_valid(i) && n.is_valid(i) && remainder == 0.0 && remainder.is_sign_negative())
+        })
+        .collect();
+    if negative_zero.true_count() == 0 {
+        return Ok(ColumnarValue::Array(result));
+    }
+    let zero = match result.data_type() {
+        DataType::Float32 => ScalarValue::Float32(Some(-0.0)),
+        _ => ScalarValue::Float64(Some(-0.0)),
+    };
+    let zero = Scalar::new(zero.to_array()?);
+    Ok(ColumnarValue::Array(zip(&negative_zero, &zero, &result)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{ArrayRef, Float32Array, Float64Array};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion_common::config::ConfigOptions;
+
+    use super::*;
+
+    fn pmod(a: ArrayRef, n: ArrayRef) -> Result<ArrayRef> {
+        let data_type = a.data_type().clone();
+        let args = ScalarFunctionArgs {
+            number_rows: a.len(),
+            arg_fields: vec![
+                Arc::new(Field::new("a", data_type.clone(), true)),
+                Arc::new(Field::new("n", data_type.clone(), true)),
+            ],
+            args: vec![ColumnarValue::Array(a), ColumnarValue::Array(n)],
+            return_field: Arc::new(Field::new("r", data_type, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        };
+        Pmod::new(false).invoke_with_args(args)?.into_array(0)
+    }
+
+    /// Spark: `r = a % n; if (r < 0) (r + n) % n else r`.
+    fn expected(a: f64, n: f64) -> f64 {
+        let r = a % n;
+        if r < 0.0 { (r + n) % n } else { r }
+    }
+
+    #[test]
+    fn test_pmod_keeps_the_sign_of_a_zero_remainder() -> Result<()> {
+        let a = [-4.0, 4.0, -0.0, 0.0, -4.5, 4.5, -1e-300, -6.0, 7.0, -7.0];
+        let n = [2.0, -2.0, 3.0, -3.0, 2.0, -2.0, 2.0, -3.0, 0.0, 2.5];
+        let result = pmod(
+            Arc::new(Float64Array::from(a.to_vec())),
+            Arc::new(Float64Array::from(n.to_vec())),
+        )?;
+        let result = result.as_primitive::<Float64Type>();
+        for (i, (a, n)) in a.iter().zip(&n).enumerate() {
+            if *n == 0.0 {
+                assert!(result.is_null(i));
+            } else {
+                assert_eq!(
+                    result.value(i).to_bits(),
+                    expected(*a, *n).to_bits(),
+                    "{a} pmod {n}"
+                );
+            }
+        }
+
+        let result = pmod(
+            Arc::new(Float32Array::from(vec![-4.0_f32, 4.5])),
+            Arc::new(Float32Array::from(vec![2.0_f32, 2.0])),
+        )?;
+        let result = result.as_primitive::<datafusion::arrow::datatypes::Float32Type>();
+        assert_eq!(result.value(0).to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(result.value(1), 0.5);
+        Ok(())
     }
 }

@@ -69,16 +69,29 @@ lazy_static! {
 fn avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     let (args, null_treatment) =
         get_arguments_and_null_treatment(input.arguments, input.ignore_nulls)?;
-    if args
+    let arg_type = args
         .first()
         .map(|arg| arg.get_type(input.function_context.schema))
-        .transpose()?
-        == Some(DataType::Null)
-    {
+        .transpose()?;
+    if arg_type == Some(DataType::Null) {
         return Ok(lit(ScalarValue::Null));
     }
+    // With ANSI off, Spark's average of a DECIMAL is NULL when its sum or result overflows,
+    // where the native average errors. For `p <= 28` the native sum type `DECIMAL(p + 10, s)`
+    // and result type `DECIMAL(p + 4, s + 4)` are not bounded at 38 digits, so only a wider
+    // DECIMAL uses the NULL-on-overflow average, which does not support DISTINCT.
+    let func = match arg_type {
+        Some(DataType::Decimal128(precision, _) | DataType::Decimal256(precision, _))
+            if precision > 28
+                && !input.distinct
+                && !input.function_context.plan_config.ansi_mode =>
+        {
+            Arc::new(AggregateUDF::from(TryAvg::new()))
+        }
+        _ => average::avg_udaf(),
+    };
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: average::avg_udaf(),
+        func,
         params: AggregateFunctionParams {
             args,
             distinct: input.distinct,
@@ -1187,7 +1200,7 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("listagg", F::custom(listagg)),
         ("max", F::custom(max_value)),
         ("max_by", F::custom(max_by)),
-        ("mean", F::default(average::avg_udaf)),
+        ("mean", F::custom(avg)),
         ("measure", F::unknown("measure")),
         ("median", F::custom(median)),
         ("min", F::custom(min_value)),

@@ -18,6 +18,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::resolver::spark_interval_metadata_for_expression;
 
 /// Spark concatenates arrays with different element types by casting them to the common
 /// element type that the `array` function gives the same values. Element types that the
@@ -54,13 +55,23 @@ fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 | DataType::Float32
                 | DataType::Float64
                 | DataType::Decimal128(..)
-                | DataType::Decimal256(..) => {
-                    ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(java_decimal_notation))
-                        .call(vec![arg])
+                | DataType::Decimal256(..) => Ok(ScalarUDF::from(
+                    ToUtf8::new().with_java_decimal_notation(java_decimal_notation),
+                )
+                .call(vec![arg])),
+                // An interval is written as its literal, such as `INTERVAL '3' DAY`.
+                DataType::Duration(_) | DataType::Interval(_) => {
+                    match spark_interval_metadata_for_expression(&arg, function_context.schema)? {
+                        Some(interval) => {
+                            let interval = lit(interval.to_json()?);
+                            Ok(ScalarUDF::from(ToUtf8::new()).call(vec![arg, interval]))
+                        }
+                        None => Ok(arg),
+                    }
                 }
-                _ => arg,
+                _ => Ok(arg),
             })
-            .collect();
+            .collect::<PlanResult<Vec<_>>>()?;
         return Ok(call(arguments));
     };
     let item_types = items

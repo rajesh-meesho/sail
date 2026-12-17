@@ -132,14 +132,70 @@ pub(super) fn is_interval(data_type: &DataType) -> bool {
     )
 }
 
+/// Casts DATE values to TIMESTAMP if other values are timestamps without string values.
+///
+/// Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
+/// zone labels the other values, but the common type of DATE and TIMESTAMP in type coercion
+/// does not keep the time zone. The other values are cast to TIMESTAMP in the session time zone
+/// as well, so that the common type is TIMESTAMP in the session time zone. DATE values nested in
+/// arrays, maps and structs are cast by [`coerce_timestamp_ntz_values`].
+pub(crate) fn coerce_date_timestamp_values(
+    values: Vec<expr::Expr>,
+    schema: &DFSchema,
+    session_timezone: &Arc<str>,
+) -> PlanResult<Vec<expr::Expr>> {
+    let data_types = values
+        .iter()
+        .map(|value| value.get_type(schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let is_date = |t: &DataType| matches!(t, DataType::Date32 | DataType::Date64);
+    let is_string =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    if data_types.iter().any(is_string) || !data_types.iter().any(is_date) {
+        return Ok(values);
+    }
+    let local = if data_types
+        .iter()
+        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
+    {
+        true
+    } else if data_types
+        .iter()
+        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
+    {
+        false
+    } else {
+        return Ok(values);
+    };
+    Ok(values
+        .into_iter()
+        .zip(data_types)
+        .map(|(value, data_type)| {
+            let (value, data_type) = if is_date(&data_type) {
+                let data_type = DataType::Timestamp(TimeUnit::Microsecond, None);
+                (cast(value, data_type.clone()), data_type)
+            } else {
+                (value, data_type)
+            };
+            if local {
+                cast_to_session_timestamp(value, &data_type, session_timezone)
+            } else {
+                value
+            }
+        })
+        .collect())
+}
+
 /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP values is TIMESTAMP, which Sail labels with
 /// the session time zone. DataFusion would read TIMESTAMP_NTZ values as UTC and keep the TIMESTAMP
 /// values' own zone label, which other functions read them in.
+/// DATE values are first cast as [`coerce_date_timestamp_values`] casts them.
 pub(crate) fn coerce_timestamp_ntz_values(
     values: Vec<expr::Expr>,
     schema: &DFSchema,
     session_timezone: &Arc<str>,
 ) -> PlanResult<Vec<expr::Expr>> {
+    let values = coerce_date_timestamp_values(values, schema, session_timezone)?;
     let types = values
         .iter()
         .map(|value| value.get_type(schema))
@@ -274,6 +330,14 @@ fn common_timestamp_type(
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, Some(_))) => {
             Some((session_timestamp_type(session_timezone), false))
         }
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_)))
+        | (DataType::Timestamp(_, Some(_)), DataType::Date32 | DataType::Date64) => {
+            Some((session_timestamp_type(session_timezone), true))
+        }
+        (DataType::Date32 | DataType::Date64, timestamp @ DataType::Timestamp(_, None))
+        | (timestamp @ DataType::Timestamp(_, None), DataType::Date32 | DataType::Date64) => {
+            Some((timestamp.clone(), true))
+        }
         (DataType::List(left), DataType::List(right)) => {
             field(left, right).map(|(field, mixed)| (DataType::List(field), mixed))
         }
@@ -349,11 +413,7 @@ fn cast_session_timestamps(
                 .filter_map(|(j, other)| (j != i).then_some(other))
                 .collect::<Vec<_>>();
             let target = with_session_timestamps(data_type, &others, session_timezone);
-            if &target == data_type {
-                value
-            } else {
-                cast(value, target)
-            }
+            cast_to_common_timestamp_type(value, data_type, &target, session_timezone)
         })
         .collect()
 }
@@ -363,7 +423,9 @@ fn cast_session_timestamps(
 fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
     match (left, right) {
         (DataType::Timestamp(_, None), DataType::Timestamp(_, Some(_)))
-        | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => true,
+        | (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None))
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, _))
+        | (DataType::Timestamp(_, _), DataType::Date32 | DataType::Date64) => true,
         (
             DataType::List(left) | DataType::LargeList(left),
             DataType::List(right) | DataType::LargeList(right),
@@ -420,6 +482,20 @@ fn with_session_timestamps(
         {
             session_timestamp_type(session_timezone)
         }
+        DataType::Date32 | DataType::Date64
+            if others
+                .iter()
+                .any(|other| matches!(other, DataType::Timestamp(_, Some(_)))) =>
+        {
+            session_timestamp_type(session_timezone)
+        }
+        DataType::Date32 | DataType::Date64
+            if others
+                .iter()
+                .any(|other| matches!(other, DataType::Timestamp(_, None))) =>
+        {
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        }
         DataType::List(inner) => DataType::List(field(inner, &elements(others))),
         DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others))),
         DataType::Map(inner, sorted) => DataType::Map(field(inner, &elements(others)), *sorted),
@@ -446,17 +522,81 @@ fn with_session_timestamps(
     }
 }
 
-/// Casts a value to its common type with TIMESTAMP_NTZ and TIMESTAMP values.
+/// Casts a value to its common type with DATE, TIMESTAMP_NTZ and TIMESTAMP values. A DATE cast to
+/// TIMESTAMP is the start of its day in the session time zone.
 pub(crate) fn cast_to_common_timestamp_type(
     value: expr::Expr,
     data_type: &DataType,
     target: &DataType,
     session_timezone: &Arc<str>,
 ) -> expr::Expr {
-    match data_type {
-        DataType::Timestamp(_, _) => cast_to_session_timestamp(value, data_type, session_timezone),
+    match (data_type, target) {
         _ if data_type == target => value,
-        _ => cast(value, target.clone()),
+        (DataType::Timestamp(_, _), _) => {
+            cast_to_session_timestamp(value, data_type, session_timezone)
+        }
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => {
+            cast_timestamp_ntz_to_ltz(
+                cast(value, DataType::Timestamp(TimeUnit::Microsecond, None)),
+                session_timezone,
+                false,
+            )
+        }
+        _ => {
+            // Arrow casts a nested DATE to TIMESTAMP at midnight UTC, and a nested TIMESTAMP_NTZ
+            // to TIMESTAMP at its wall-clock time in the target time zone, so a nested DATE goes
+            // through TIMESTAMP_NTZ.
+            let staged = with_dates_as_timestamp_ntz(data_type, target);
+            let value = if &staged == data_type {
+                value
+            } else {
+                cast(value, staged.clone())
+            };
+            if &staged == target {
+                value
+            } else {
+                cast(value, target.clone())
+            }
+        }
+    }
+}
+
+/// The type with TIMESTAMP_NTZ in each DATE position where the target has a TIMESTAMP type.
+fn with_dates_as_timestamp_ntz(data_type: &DataType, target: &DataType) -> DataType {
+    let field = |field: &FieldRef, target: &FieldRef| {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(with_dates_as_timestamp_ntz(
+                    field.data_type(),
+                    target.data_type(),
+                )),
+        )
+    };
+    match (data_type, target) {
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, _)) => {
+            DataType::Timestamp(TimeUnit::Microsecond, None)
+        }
+        (DataType::List(inner), DataType::List(other) | DataType::LargeList(other)) => {
+            DataType::List(field(inner, other))
+        }
+        (DataType::LargeList(inner), DataType::List(other) | DataType::LargeList(other)) => {
+            DataType::LargeList(field(inner, other))
+        }
+        (DataType::Map(inner, sorted), DataType::Map(other, _)) => {
+            DataType::Map(field(inner, other), *sorted)
+        }
+        (DataType::Struct(fields), DataType::Struct(others)) if fields.len() == others.len() => {
+            DataType::Struct(
+                fields
+                    .iter()
+                    .zip(others.iter())
+                    .map(|(inner, other)| field(inner, other))
+                    .collect(),
+            )
+        }
+        _ => data_type.clone(),
     }
 }
 

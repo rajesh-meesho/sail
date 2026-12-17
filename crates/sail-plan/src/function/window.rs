@@ -114,16 +114,29 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         function_context: _,
     } = input;
     let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    if args
+    let arg_type = args
         .first()
         .map(|arg| arg.get_type(input.function_context.schema))
-        .transpose()?
-        == Some(DataType::Null)
-    {
+        .transpose()?;
+    if arg_type == Some(DataType::Null) {
         return Ok(lit(ScalarValue::Null));
     }
+    // As in the `avg` aggregate, a DECIMAL wider than 28 digits uses the NULL-on-overflow
+    // average with ANSI off. That average cannot remove rows, so only a frame that starts
+    // at UNBOUNDED PRECEDING, which never removes them, uses it.
+    let func = match arg_type {
+        Some(DataType::Decimal128(precision, _) | DataType::Decimal256(precision, _))
+            if precision > 28
+                && !distinct
+                && window_frame.start_bound.is_unbounded()
+                && !input.function_context.plan_config.ansi_mode =>
+        {
+            Arc::new(AggregateUDF::from(TryAvg::new()))
+        }
+        _ => average::avg_udaf(),
+    };
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(average::avg_udaf()),
+        fun: WindowFunctionDefinition::AggregateUDF(func),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -845,7 +858,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
             "max_by",
             F::aggregate(|| Arc::new(AggregateUDF::from(MaxBy::new()))),
         ),
-        ("mean", F::aggregate(average::avg_udaf)),
+        ("mean", F::custom(avg)),
         ("median", F::custom(median)),
         (
             "min",

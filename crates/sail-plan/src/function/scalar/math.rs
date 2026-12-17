@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit, i256};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, i256};
 use datafusion::arrow::error::ArrowError;
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
@@ -11,6 +12,7 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -467,12 +469,25 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             return Ok(expr);
         }
         Ok(match (left_type, right_type) {
-            // Spark gives the days between two dates as a day-time interval.
-            (Ok(DataType::Date32), Ok(DataType::Date32)) => cast(
-                (cast(left, DataType::Int64) - cast(right, DataType::Int64))
-                    * lit(86_400_000_000_i64),
-                DataType::Duration(TimeUnit::Microsecond),
-            ),
+            // Spark gives the days between two dates as an `INTERVAL DAY`.
+            (Ok(DataType::Date32), Ok(DataType::Date32)) => {
+                let micros = (cast(left, DataType::Int64) - cast(right, DataType::Int64))
+                    * lit(86_400_000_000_i64);
+                let nullable = micros.nullable(function_context.schema.as_ref())?;
+                let interval = spec::SparkIntervalMetadata::DayTime {
+                    start_field: spec::DayTimeIntervalField::Day,
+                    end_field: spec::DayTimeIntervalField::Day,
+                };
+                let field = Field::new("", DataType::Duration(TimeUnit::Microsecond), nullable)
+                    .with_metadata(HashMap::from([(
+                        spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                        interval.to_json()?,
+                    )]));
+                Expr::Cast(expr::Cast::new_from_field(
+                    Box::new(micros),
+                    Arc::new(field),
+                ))
+            }
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
             }

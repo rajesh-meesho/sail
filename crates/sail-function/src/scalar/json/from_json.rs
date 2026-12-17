@@ -17,8 +17,8 @@ use sail_common::spec::{self, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME
 use sail_common_datafusion::utils::datetime::{
     SparkZone, arrow_timezone_label, localize_with_fallback,
 };
-use serde_json::Value;
 
+use super::json_value::{JsonValue as Value, parse_json_value};
 use crate::scalar::datetime::date::Date;
 use crate::scalar::datetime::timestamp::TimestampParser;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
@@ -238,11 +238,11 @@ fn parse_rows(
             append_to_builder(&mut builder, &Value::Null, options)?;
         } else {
             let json_str = rows.value(i);
-            match serde_json::from_str::<serde_json::Value>(json_str) {
-                Ok(value) if is_top_level_match(&builder, &value) => {
+            match parse_json_value(json_str) {
+                Some(value) if is_top_level_match(&builder, &value) => {
                     append_to_builder(&mut builder, &value, options)?;
                 }
-                Ok(value) if is_arr_and_obj_match(&builder, &value) => {
+                Some(value) if is_arr_and_obj_match(&builder, &value) => {
                     let arr_wrapped_struct = Value::Array(vec![value]);
                     append_to_builder(&mut builder, &arr_wrapped_struct, options)?;
                 }
@@ -475,8 +475,10 @@ fn append_to_builder(
             scale,
         } => {
             match value {
+                // A DECIMAL cannot hold `NaN` or an infinity.
+                Value::Number(n) if n.is_non_finite() => builder.append_null(),
                 Value::Number(n) => {
-                    let decimal128 = parse_decimal_to_i128(&n.to_string(), *precision, *scale)?;
+                    let decimal128 = parse_decimal_to_i128(n.text(), *precision, *scale)?;
                     builder.append_value(decimal128);
                 }
                 Value::String(s) => {
