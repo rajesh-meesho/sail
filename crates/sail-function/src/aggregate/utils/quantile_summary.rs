@@ -309,12 +309,24 @@ impl QuantileSummary {
 mod tests {
     use super::*;
 
+    /// The values as text that tells NaN payloads and signs apart.
+    fn exact_text(values: &[ScalarValue]) -> Vec<String> {
+        values
+            .iter()
+            .map(|v| match v {
+                ScalarValue::Float64(Some(f)) => format!("f64 {:016x}", f.to_bits()),
+                ScalarValue::Float32(Some(f)) => format!("f32 {:08x}", f.to_bits()),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
     fn assert_same_order(values: Vec<ScalarValue>) {
         let mut expected = values.clone();
         expected.sort_by(compare);
         let mut actual = values;
         sort_values(&mut actual);
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        assert_eq!(exact_text(&actual), exact_text(&expected));
     }
 
     #[test]
