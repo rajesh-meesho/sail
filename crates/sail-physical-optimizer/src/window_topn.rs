@@ -43,13 +43,15 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion::functions_window::rank::{dense_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, InputOrderMode};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Result, ScalarValue};
@@ -122,8 +124,9 @@ use crate::PhysicalOptimizerRule;
 ///   sibling that reads pruned rows (e.g. `LEAD`, or an aggregate whose
 ///   frame is not strictly backward-looking) would be computed over the
 ///   pruned input and give wrong results.
-/// - The window function has a `PARTITION BY` clause (global top-K is
-///   already handled by `SortExec` with `fetch`)
+/// - The window function has a `PARTITION BY` clause. Without one, a
+///   `ROW_NUMBER` filter keeps its window, and the window's input is sorted
+///   with a fetch of K instead
 /// - At least one `ORDER BY` key survives past the `PARTITION BY` prefix
 ///   (so the operator has a non-empty ORDER BY). This rejects both a
 ///   missing `ORDER BY` and one fully covered by the partition prefix
@@ -226,10 +229,50 @@ impl WindowTopN {
         let partition_by = window_exprs[window_expr_idx].partition_by();
         let partition_prefix_len = partition_by.len();
 
-        // Without PARTITION BY, this is just a global top-K which
-        // SortExec with fetch already handles efficiently.
+        // Without PARTITION BY, the window reads one stream in its ORDER BY
+        // order, and `ROW_NUMBER` of each of the first K rows does not depend
+        // on the rows after them. The rewrite gives the window an input sorted
+        // with a fetch of K, which keeps exactly those rows: a top-K sort per
+        // input partition merged with the same fetch, or a single top-K sort
+        // for a single partition. The filter stays, so a later rule that drops
+        // the fetch costs speed only, never rows. `RANK` and `DENSE_RANK` are
+        // excluded: rows past the K-th can still rank at most K when they tie
+        // with it.
         if partition_prefix_len == 0 {
-            return None;
+            if fn_kind != WindowFnKind::RowNumber
+                || window_exec_typed.input_order_mode != InputOrderMode::Sorted
+            {
+                return None;
+            }
+            let input = window_exec_typed.input();
+            // An input that already keeps at most K rows was rewritten before.
+            if input.fetch().is_some_and(|fetch| fetch <= limit_n) {
+                return None;
+            }
+            let ordering = LexOrdering::new(window_exprs[window_expr_idx].order_by().to_vec())?;
+            let input = match input.downcast_ref::<SortExec>() {
+                Some(sort) if sort.fetch().is_none() && sort.expr() == &ordering => {
+                    Arc::clone(sort.input())
+                }
+                _ => Arc::clone(input),
+            };
+            let sort: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1
+            {
+                let sort = SortExec::new(ordering.clone(), input)
+                    .with_fetch(Some(limit_n))
+                    .with_preserve_partitioning(true);
+                Arc::new(
+                    SortPreservingMergeExec::new(ordering, Arc::new(sort))
+                        .with_fetch(Some(limit_n)),
+                )
+            } else {
+                Arc::new(SortExec::new(ordering, input).with_fetch(Some(limit_n)))
+            };
+            let mut result = replace_children_if_necessary(window_exec, vec![sort]).ok()?;
+            for node in intermediates.into_iter().rev() {
+                result = replace_children_if_necessary(node, vec![result]).ok()?;
+            }
+            return replace_children_if_necessary(Arc::clone(plan), vec![result]).ok();
         }
 
         // Step 6: Build PartitionedTopKExec from the window's partition/order keys
@@ -990,6 +1033,133 @@ mod tests {
                     assert_eq!(execute(optimized).await?, expected, "{display}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// `FilterExec(<column 1> <= k)` over `<funs>() OVER (ORDER BY v)` with no
+    /// `PARTITION BY`, so the first function's output is column 1. The
+    /// window reads `v` in `partitions` partitions, unsorted as the plan
+    /// stands before `EnsureRequirements` runs, or already sorted by `v` when
+    /// `sorted` is set. `projection` is the filter's own column selection.
+    fn global_window_plan(
+        funs: &[Arc<WindowUDF>],
+        v: &[i32],
+        partitions: usize,
+        sorted: bool,
+        k: i64,
+        projection: Option<Vec<usize>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let batches = v
+            .chunks(v.len().div_ceil(partitions))
+            .map(|chunk| {
+                let array = Arc::new(Int32Array::from(chunk.to_vec()));
+                Ok(vec![RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![array],
+                )?])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let source = MemorySourceConfig::try_new_exec(&batches, Arc::clone(&schema), None)?;
+        let v = PhysicalSortExpr::new_default(Arc::new(Column::new("v", 0)));
+        let input: Arc<dyn ExecutionPlan> = if sorted {
+            let ordering = LexOrdering::new(vec![v.clone()])
+                .ok_or_else(|| datafusion_common::internal_datafusion_err!("empty ordering"))?;
+            Arc::new(SortExec::new(ordering, source))
+        } else {
+            source
+        };
+        let window_exprs = funs
+            .iter()
+            .enumerate()
+            .map(|(i, fun)| {
+                create_window_expr(
+                    &WindowFunctionDefinition::WindowUDF(Arc::clone(fun)),
+                    format!("w{i}"),
+                    &[],
+                    &[],
+                    std::slice::from_ref(&v),
+                    Arc::new(WindowFrame::new(Some(true))),
+                    Arc::clone(&schema),
+                    false,
+                    false,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let window = Arc::new(BoundedWindowAggExec::try_new(
+            window_exprs,
+            input,
+            InputOrderMode::Sorted,
+            true,
+        )?);
+        let int32 = DataType::Int32;
+        let predicate = compare(
+            cast(Arc::new(Column::new("w0", 1)), int32.clone(), false),
+            Operator::LtEq,
+            literal(k, &int32)?,
+        );
+        let filter = FilterExec::try_new(predicate, window)?;
+        Ok(match projection {
+            Some(projection) => Arc::new(
+                FilterExecBuilder::from(&filter)
+                    .apply_projection(Some(projection))?
+                    .build()?,
+            ),
+            None => Arc::new(filter),
+        })
+    }
+
+    /// Without `PARTITION BY`, `ROW_NUMBER() <= K` gives the window an input
+    /// sorted with a fetch of K and keeps the same rows, with or without
+    /// `EnsureRequirements` running afterwards.
+    #[tokio::test]
+    async fn test_window_topn_global_row_number() -> Result<()> {
+        use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+
+        // The fourth and fifth smallest values differ, so the top four rows
+        // are the same whichever tied rows each plan keeps.
+        let v = [5, 2, 7, 1, 3, 6, 5, 2, 1, 5];
+        let config = ConfigOptions::default();
+        let ensure = |plan| EnsureRequirements::new().optimize(plan, &config);
+        let siblings = [row_number_udwf(), rank_udwf(), dense_rank_udwf()];
+        // Window functions, whether the input is already sorted, and the
+        // filter's projection.
+        type Case<'a> = (&'a [Arc<WindowUDF>], bool, Option<Vec<usize>>);
+        let cases: [Case; 4] = [
+            (&siblings[..1], false, None),
+            (&siblings, false, None),
+            (&siblings[..1], true, None),
+            (&siblings, false, Some(vec![3, 0])),
+        ];
+        for (funs, sorted, projection) in cases {
+            for partitions in [1, 2] {
+                let original =
+                    global_window_plan(funs, &v, partitions, sorted, 4, projection.clone())?;
+                let optimized = optimize_plan(&original)?;
+                let display = displayable(optimized.as_ref()).indent(true).to_string();
+                assert_eq!(display.matches("SortExec").count(), 1, "{display}");
+                assert!(display.contains("SortExec: TopK(fetch=4)"), "{display}");
+                assert_eq!(optimize_plan(&optimized)?.schema(), optimized.schema());
+                assert_eq!(optimize(Arc::clone(&optimized))?, display, "applied twice");
+
+                let expected = execute(ensure(original)?).await?;
+                assert_eq!(expected.num_rows(), 4);
+                assert_eq!(
+                    execute(Arc::clone(&optimized)).await?,
+                    expected,
+                    "{display}"
+                );
+                assert_eq!(execute(ensure(optimized)?).await?, expected, "{display}");
+            }
+        }
+
+        // Rows tied with the K-th row also rank at most K.
+        for fun in [rank_udwf(), dense_rank_udwf()] {
+            let original = global_window_plan(&[fun], &v, 1, false, 3, None)?;
+            let display = optimize(original)?;
+            assert!(!display.contains("SortExec"), "{display}");
         }
         Ok(())
     }
