@@ -21,6 +21,8 @@ mod schema;
 mod state;
 mod tree;
 
+pub(crate) use expression::{coerce_equality_operands, spark_interval_metadata_for_expression};
+
 pub struct PlanResolver<'a> {
     ctx: &'a SessionContext,
     config: Arc<PlanConfig>,

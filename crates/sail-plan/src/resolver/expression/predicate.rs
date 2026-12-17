@@ -28,7 +28,9 @@ use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::function::common::{is_legacy_string_number_target, legacy_cast_string_to_number};
-use crate::function::datetime_utils::cast_to_session_timestamp;
+use crate::function::datetime_utils::{
+    cast_to_common_timestamp_type, cast_to_session_timestamp, session_timestamp_targets,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -549,8 +551,8 @@ fn recursive_list_in_as_comparisons(
 
 /// Spark ANSI computes arithmetic and conditionals over integral and FLOAT values as DOUBLE,
 /// where native coercion keeps FLOAT.
-// TODO: Spark also widens map(), map_concat(), concat() of arrays, set operations, nested
-//  array and struct leaves, and FLOAT with DECIMAL to DOUBLE.
+// TODO: Spark also widens map(), map_concat(), concat() of arrays, set operations, and nested
+//  array and struct leaves.
 pub(super) fn coerce_ansi_float_widening(
     expression: expr::Expr,
     schema: &DFSchemaRef,
@@ -559,6 +561,43 @@ pub(super) fn coerce_ansi_float_widening(
     if !config.ansi_mode {
         return Ok(expression);
     }
+    let integral = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        )
+    };
+    widen_operands_to_double(expression, schema, |types| {
+        types.iter().any(|t| matches!(t, DataType::Float32))
+            && types.iter().any(integral)
+            && types.iter().all(|t| {
+                t.is_null() || integral(t) || matches!(t, DataType::Float32 | DataType::Float64)
+            })
+    })
+}
+
+/// Spark computes arithmetic and conditionals over DECIMAL and FLOAT or DOUBLE values as
+/// DOUBLE in both ANSI modes, where native coercion gives FLOAT or a DECIMAL.
+pub(super) fn coerce_decimal_float_widening(
+    expression: expr::Expr,
+    schema: &DFSchemaRef,
+) -> DataFusionResult<expr::Expr> {
+    widen_operands_to_double(expression, schema, |types| {
+        types.iter().any(|t| t.is_floating())
+            && types
+                .iter()
+                .any(|t| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..)))
+            && types.iter().all(|t| t.is_null() || t.is_numeric())
+    })
+}
+
+/// Casts the operands of arithmetic and the values of conditionals and other functions that
+/// unify their arguments to DOUBLE when `widens` holds for the operand types.
+fn widen_operands_to_double(
+    expression: expr::Expr,
+    schema: &DFSchemaRef,
+    widens: impl Fn(&[DataType]) -> bool,
+) -> DataFusionResult<expr::Expr> {
     let widen = |values: Vec<expr::Expr>| -> DataFusionResult<Vec<expr::Expr>> {
         // Leave operands that are not typed yet, such as `grouping_id()`, to native coercion.
         let Ok(types) = values
@@ -568,18 +607,7 @@ pub(super) fn coerce_ansi_float_widening(
         else {
             return Ok(values);
         };
-        let integral = |t: &DataType| {
-            matches!(
-                t,
-                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-            )
-        };
-        let widened = types.iter().any(|t| matches!(t, DataType::Float32))
-            && types.iter().any(integral)
-            && types.iter().all(|t| {
-                t.is_null() || integral(t) || matches!(t, DataType::Float32 | DataType::Float64)
-            });
-        Ok(if widened {
+        Ok(if widens(&types) {
             values
                 .into_iter()
                 .zip(&types)
@@ -593,7 +621,11 @@ pub(super) fn coerce_ansi_float_widening(
         expr::Expr::BinaryExpr(BinaryExpr { left, op, right })
             if matches!(
                 op,
-                Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Modulo
+                Operator::Plus
+                    | Operator::Minus
+                    | Operator::Multiply
+                    | Operator::Divide
+                    | Operator::Modulo
             ) =>
         {
             let mut operands = widen(vec![*left, *right])?.into_iter();
@@ -896,6 +928,16 @@ fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataTyp
     }
 }
 
+/// Casts two values for an equality check with Spark's comparison rules.
+pub(crate) fn coerce_equality_operands(
+    left: expr::Expr,
+    right: expr::Expr,
+    schema: &DFSchemaRef,
+    config: &PlanConfig,
+) -> DataFusionResult<(expr::Expr, expr::Expr)> {
+    coerce_comparison_pair(left, right, Operator::Eq, schema, config)
+}
+
 fn coerce_comparison_pair(
     left: expr::Expr,
     right: expr::Expr,
@@ -1022,6 +1064,28 @@ fn coerce_comparison_pair(
         let right = date_to_session_timestamp(right, &config.session_timezone);
         return Ok((left, right));
     }
+    // Nested values compare their DATE, TIMESTAMP_NTZ and TIMESTAMP values in a common type.
+    let is_nested = |t: &DataType| {
+        matches!(
+            t,
+            DataType::List(_) | DataType::LargeList(_) | DataType::Struct(_) | DataType::Map(_, _)
+        )
+    };
+    if is_nested(&left_type)
+        && is_nested(&right_type)
+        && let Some((left_target, right_target)) =
+            session_timestamp_targets(&left_type, &right_type, &config.session_timezone)
+    {
+        return Ok((
+            cast_to_common_timestamp_type(left, &left_type, &left_target, &config.session_timezone),
+            cast_to_common_timestamp_type(
+                right,
+                &right_type,
+                &right_target,
+                &config.session_timezone,
+            ),
+        ));
+    }
 
     if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
         && is_string_type(&right_type)
@@ -1078,11 +1142,11 @@ fn stringify_non_ansi_expression(
     Ok(ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(true)).call(vec![expression]))
 }
 
-pub(in crate::resolver) fn spark_interval_metadata_for_expression(
+pub(crate) fn spark_interval_metadata_for_expression(
     expression: &expr::Expr,
-    schema: &DFSchemaRef,
+    schema: &DFSchema,
 ) -> DataFusionResult<Option<spec::SparkIntervalMetadata>> {
-    let field = expression.to_field(schema.as_ref())?.1;
+    let field = expression.to_field(schema)?.1;
     if !matches!(
         field.data_type(),
         DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
@@ -1093,7 +1157,7 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     let interval_type = field.data_type().clone();
     let mut combined = None::<spec::SparkIntervalMetadata>;
     expression.apply(|candidate| {
-        let field = candidate.to_field(schema.as_ref())?.1;
+        let field = candidate.to_field(schema)?.1;
         if field.data_type() != &interval_type {
             return Ok(TreeNodeRecursion::Jump);
         }

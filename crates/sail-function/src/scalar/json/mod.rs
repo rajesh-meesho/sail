@@ -5,6 +5,7 @@ mod get_json_object;
 mod json_as_text;
 mod json_length;
 mod json_object_keys;
+mod json_value;
 pub(crate) mod schema_of_json;
 mod to_json;
 mod utils;

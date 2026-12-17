@@ -15,9 +15,11 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
+use crate::function::datetime_utils;
 use crate::function::datetime_utils::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
+use crate::resolver::coerce_equality_operands;
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -124,7 +126,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
     // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
-    // Other values compare as they are, without a time zone.
+    // Other values compare with Spark's comparison rules, such as a BOOLEAN with a STRING.
     let (left_value, right_value) =
         coerce_date_timestamp_values(vec![left.clone(), right], &function_context)?.two()?;
     let left_value_type = left_value.get_type(schema)?;
@@ -134,6 +136,12 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             cast_to_session_timestamp(right_value, &right_value_type, timezone),
         )
     } else {
+        let (left_value, right_value) = coerce_equality_operands(
+            left_value,
+            right_value,
+            schema,
+            function_context.plan_config,
+        )?;
         left_value.eq(right_value)
     };
     Ok(when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)?)
@@ -152,55 +160,15 @@ fn nvl(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     })
 }
 
-/// Casts DATE values to TIMESTAMP if other values are timestamps without string values.
-///
-/// Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
-/// zone labels the other values, but the common type of DATE and TIMESTAMP in type coercion
-/// does not keep the time zone. The other values are cast to TIMESTAMP in the session time zone
-/// as well, so that the common type is TIMESTAMP in the session time zone.
-// TODO: Cast DATE values nested in arrays, maps, and structs as well.
 fn coerce_date_timestamp_values(
     values: Vec<expr::Expr>,
     function_context: &FunctionContextInput<'_>,
 ) -> PlanResult<Vec<expr::Expr>> {
-    let data_types = values
-        .iter()
-        .map(|value| value.get_type(function_context.schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    if data_types.iter().any(is_string_type) || !data_types.iter().any(is_date_type) {
-        return Ok(values);
-    }
-    let local = if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        true
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        false
-    } else {
-        return Ok(values);
-    };
-    let timezone = &function_context.plan_config.session_timezone;
-    Ok(values
-        .into_iter()
-        .zip(data_types)
-        .map(|(value, data_type)| {
-            let (value, data_type) = if is_date_type(&data_type) {
-                let data_type = DataType::Timestamp(TimeUnit::Microsecond, None);
-                (cast(value, data_type.clone()), data_type)
-            } else {
-                (value, data_type)
-            };
-            if local {
-                cast_to_session_timestamp(value, &data_type, timezone)
-            } else {
-                value
-            }
-        })
-        .collect())
+    datetime_utils::coerce_date_timestamp_values(
+        values,
+        function_context.schema,
+        &function_context.plan_config.session_timezone,
+    )
 }
 
 fn coerce_string_temporal_values(
