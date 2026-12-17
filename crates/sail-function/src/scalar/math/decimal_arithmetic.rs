@@ -431,6 +431,13 @@ mod tests {
             0,
             1,
             -1,
+            2,
+            -2,
+            5,
+            -5,
+            8,
+            -8,
+            15,
             12_345,
             -99_999,
             i128::from(i64::MAX),
@@ -439,39 +446,46 @@ mod tests {
             -(10i128.pow(37) - 1),
             i128::MAX / 3,
         ];
-        for (s1, s2) in [(0, 0), (2, 0), (2, 4), (10, 3), (0, 18)] {
-            for operator in [
-                DecimalOperator::Add,
-                DecimalOperator::Subtract,
-                DecimalOperator::Multiply,
-                DecimalOperator::Divide,
-            ] {
-                let scale = match operator {
-                    DecimalOperator::Multiply => s1 + s2,
-                    DecimalOperator::Divide => 6,
-                    _ => s1.max(s2),
-                };
-                let fast = FastPath::new(operator, s1, s2, scale);
-                for &a in &values {
-                    for &b in &values {
-                        let exact = match operator {
-                            DecimalOperator::Add => add(a, s1, b, s2, scale),
-                            DecimalOperator::Subtract => add(a, s1, -b, s2, scale),
-                            DecimalOperator::Multiply => multiply(a, s1, b, s2, scale),
-                            DecimalOperator::Divide if b == 0 => continue,
-                            DecimalOperator::Divide => divide(a, s1, b, s2, scale),
-                        };
-                        if let Some(value) = fast.compute(a, b) {
-                            assert_eq!(
-                                Some(i256::from_i128(value)),
-                                exact,
-                                "{operator:?} {a} (scale {s1}) and {b} (scale {s2})"
-                            );
-                        }
+        let mut cases = vec![];
+        for (s1, s2) in [(0, 0), (2, 0), (2, 4), (10, 3), (12, 0), (0, 18)] {
+            cases.push((DecimalOperator::Add, s1, s2, s1.max(s2)));
+            cases.push((DecimalOperator::Subtract, s1, s2, s1.max(s2)));
+            cases.push((DecimalOperator::Multiply, s1, s2, s1 + s2));
+            cases.push((DecimalOperator::Divide, s1, s2, 0));
+            cases.push((DecimalOperator::Divide, s1, s2, 6));
+        }
+        for (operator, s1, s2, scale) in cases {
+            let fast = FastPath::new(operator, s1, s2, scale);
+            for &a in &values {
+                for &b in &values {
+                    let exact = match operator {
+                        DecimalOperator::Add => add(a, s1, b, s2, scale),
+                        DecimalOperator::Subtract => add(a, s1, -b, s2, scale),
+                        DecimalOperator::Multiply => multiply(a, s1, b, s2, scale),
+                        DecimalOperator::Divide if b == 0 => continue,
+                        DecimalOperator::Divide => divide(a, s1, b, s2, scale),
+                    };
+                    if let Some(value) = fast.compute(a, b) {
+                        assert_eq!(
+                            Some(i256::from_i128(value)),
+                            exact,
+                            "{operator:?} {a} (scale {s1}) and {b} (scale {s2})"
+                        );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_fast_path_divides_ties_half_up() {
+        let fast = FastPath::new(DecimalOperator::Divide, 0, 0, 0);
+        assert_eq!(fast.compute(5, 2), Some(3));
+        assert_eq!(fast.compute(-5, 2), Some(-3));
+        assert_eq!(fast.compute(5, -2), Some(-3));
+        assert_eq!(fast.compute(-5, -2), Some(3));
+        assert_eq!(fast.compute(7, 4), Some(2));
+        assert_eq!(fast.compute(-7, 4), Some(-2));
     }
 
     #[test]

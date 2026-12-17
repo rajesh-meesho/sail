@@ -305,6 +305,12 @@ impl WindowTopN {
             result = replace_children_if_necessary(node, vec![result]).ok()?;
         }
 
+        // The rewritten plan stands in for the filter's input, so the
+        // filter's projection indices and the nodes above refer to it.
+        if result.schema().fields() != filter.input().schema().fields() {
+            return None;
+        }
+
         // Step 9: A filter that also selects columns is replaced by a
         // projection of those columns, named as the filter outputs them.
         if let Some(projection) = filter.projection() {

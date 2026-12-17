@@ -75,9 +75,16 @@ fn try_numeric_arithmetic(
         DecimalOperator::Divide => left / right,
     };
     if left_type.is_floating() || right_type.is_floating() {
+        // FLOAT with FLOAT or an integer stays FLOAT; DOUBLE or DECIMAL makes it DOUBLE.
+        let single = |t: &DataType| *t == DataType::Float32 || t.is_integer();
+        let float_type = if single(left_type) && single(right_type) {
+            DataType::Float32
+        } else {
+            DataType::Float64
+        };
         return Some(binary(
-            cast(left.clone(), DataType::Float64),
-            cast(right.clone(), DataType::Float64),
+            cast(left.clone(), float_type.clone()),
+            cast(right.clone(), float_type),
         ));
     }
     let width = |data_type: &DataType| match data_type {
@@ -126,20 +133,57 @@ fn try_numeric_arithmetic(
 }
 
 /// `try_divide` with a DECIMAL operand divides with Spark's decimal rules, giving NULL for a zero
-/// divisor or an overflow.
+/// divisor or an overflow. Other numbers, except an INT or BIGINT pair, are divided as DOUBLE,
+/// with NULL for a zero divisor of either sign.
 fn try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (left, right) = input.arguments.two()?;
     let schema = input.function_context.schema;
     let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
-    Ok(spark_decimal_arithmetic(
+    if let Some(expr) = spark_decimal_arithmetic(
         DecimalOperator::Divide,
         &left,
         &left_type,
         &right,
         &right_type,
         false,
-    )
-    .unwrap_or_else(|| ScalarUDF::from(TryDiv::new()).call(vec![left, right])))
+    ) {
+        return Ok(expr);
+    }
+    let int_pair = matches!(left_type, DataType::Int32 | DataType::Int64)
+        && matches!(right_type, DataType::Int32 | DataType::Int64);
+    if left_type.is_numeric() && right_type.is_numeric() && !int_pair {
+        let right = cast(right, DataType::Float64);
+        return Ok(cast(left, DataType::Float64)
+            / expr_fn::nullif(right, lit(ScalarValue::Float64(Some(0.0)))));
+    }
+    Ok(ScalarUDF::from(TryDiv::new()).call(vec![left, right]))
+}
+
+/// `conv` reads a FLOAT, DOUBLE or DECIMAL number as the text of Spark's cast to STRING, which
+/// uses E notation for some values.
+fn conv(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let (number, from_base, to_base) = arguments.three()?;
+    let number = match number.get_type(function_context.schema)? {
+        DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => {
+            let config = &function_context.plan_config;
+            ScalarUDF::from(
+                ToUtf8::new()
+                    .with_timezone(Some(Arc::clone(&config.session_timezone)))
+                    .with_java_decimal_notation(!config.ansi_mode),
+            )
+            .call(vec![number])
+        }
+        _ => number,
+    };
+    Ok(ScalarUDF::from(Conv::new()).call(vec![number, from_base, to_base]))
 }
 
 fn try_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -1266,7 +1310,7 @@ fn list_math_functions() -> Vec<(&'static str, ScalarFunction)> {
         ("cbrt", F::unary(double(expr_fn::cbrt))),
         ("ceil", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("ceiling", F::custom(|arg| ceil_floor(arg, "ceil"))),
-        ("conv", F::udf(Conv::new())),
+        ("conv", F::custom(conv)),
         ("cos", F::unary(double(expr_fn::cos))),
         ("cosh", F::unary(double(expr_fn::cosh))),
         ("cot", F::unary(double(expr_fn::cot))),

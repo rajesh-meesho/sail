@@ -1078,6 +1078,9 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
 /// Aggregate functions whose string argument Spark casts to DOUBLE.
 const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
     "avg",
+    "corr",
+    "covar_pop",
+    "covar_samp",
     "kurtosis",
     "mean",
     "skewness",

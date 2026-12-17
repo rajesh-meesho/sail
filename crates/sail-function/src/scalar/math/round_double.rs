@@ -192,6 +192,38 @@ fn round_away_from_ties(value: f64, scale: i32) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// Doubles a few ulps either side of each tie `(n + 0.5) / 10^scale`, the
+    /// region where the fast path must hand over to the digit path.
+    #[test]
+    fn fast_path_matches_java_digits_next_to_ties() {
+        let mut answered = 0;
+        for scale in 0..6 {
+            let factor = 10f64.powi(scale);
+            for n in [0_i64, 1, 2, 7, 12, 99, 267, 1_004, 123_456, 9_999_999] {
+                let tie = (n as f64 + 0.5) / factor;
+                for sign in [1.0, -1.0] {
+                    let tie = tie * sign;
+                    let bits = tie.to_bits();
+                    for step in 1..=16_u64 {
+                        for value in [f64::from_bits(bits + step), f64::from_bits(bits - step)] {
+                            for half_even in [false, true] {
+                                if let Some(fast) = round_away_from_ties(value, scale) {
+                                    assert_eq!(
+                                        fast.to_bits(),
+                                        round_java_digits(value, scale, half_even).to_bits(),
+                                        "round({value:?}, {scale}), half_even = {half_even}"
+                                    );
+                                    answered += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(answered > 0);
+    }
+
     #[test]
     fn fast_path_matches_rounding_java_digits() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
