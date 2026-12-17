@@ -171,6 +171,41 @@ fn coerce_date_timestamp_values(
     )
 }
 
+/// With ANSI mode off, the common type of a STRING and a numeric or datetime type is STRING, so
+/// when the values include a STRING, the numeric and datetime values are cast to strings as Spark
+/// casts them. Other values are returned unchanged.
+pub(crate) fn cast_string_mix_to_spark_strings(
+    arguments: Vec<expr::Expr>,
+    function_context: &FunctionContextInput<'_>,
+) -> PlanResult<Vec<expr::Expr>> {
+    if function_context.plan_config.ansi_mode {
+        return Ok(arguments);
+    }
+    let data_types = arguments
+        .iter()
+        .map(|arg| arg.get_type(function_context.schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !data_types.iter().any(is_string_type) {
+        return Ok(arguments);
+    }
+    Ok(arguments
+        .into_iter()
+        .zip(data_types)
+        .map(|(arg, data_type)| {
+            if is_temporal_type(&data_type) || data_type.is_numeric() {
+                ScalarUDF::from(
+                    ToUtf8::new()
+                        .with_timezone(Some(function_context.plan_config.session_timezone.clone()))
+                        .with_java_decimal_notation(true),
+                )
+                .call(vec![arg])
+            } else {
+                arg
+            }
+        })
+        .collect())
+}
+
 fn coerce_string_temporal_values(
     arguments: Vec<expr::Expr>,
     function_context: &FunctionContextInput<'_>,
@@ -183,26 +218,7 @@ fn coerce_string_temporal_values(
     let temporal_type =
         common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
     let arguments = if has_string && !function_context.plan_config.ansi_mode {
-        // With ANSI mode off, the common type of a STRING and a numeric or datetime type is
-        // STRING, and the values are cast to strings as Spark casts them.
-        arguments
-            .into_iter()
-            .zip(data_types)
-            .map(|(arg, data_type)| {
-                if is_temporal_type(&data_type) || data_type.is_numeric() {
-                    ScalarUDF::from(
-                        ToUtf8::new()
-                            .with_timezone(Some(
-                                function_context.plan_config.session_timezone.clone(),
-                            ))
-                            .with_java_decimal_notation(true),
-                    )
-                    .call(vec![arg])
-                } else {
-                    arg
-                }
-            })
-            .collect()
+        cast_string_mix_to_spark_strings(arguments, function_context)?
     } else if has_string {
         if let Some(temporal_type) = temporal_type {
             arguments

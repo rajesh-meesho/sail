@@ -482,19 +482,32 @@ fn with_session_timestamps(
         {
             session_timestamp_type(session_timezone)
         }
+        // A DATE stays a DATE when another value in its position is neither a DATE nor a
+        // TIMESTAMP, such as a STRING, since the common type is then not a TIMESTAMP.
         DataType::Date32 | DataType::Date64
+            if others.iter().all(|other| {
+                matches!(
+                    other,
+                    DataType::Date32
+                        | DataType::Date64
+                        | DataType::Timestamp(_, _)
+                        | DataType::Null
+                )
+            }) =>
+        {
             if others
                 .iter()
-                .any(|other| matches!(other, DataType::Timestamp(_, Some(_)))) =>
-        {
-            session_timestamp_type(session_timezone)
-        }
-        DataType::Date32 | DataType::Date64
-            if others
+                .any(|other| matches!(other, DataType::Timestamp(_, Some(_))))
+            {
+                session_timestamp_type(session_timezone)
+            } else if others
                 .iter()
-                .any(|other| matches!(other, DataType::Timestamp(_, None))) =>
-        {
-            DataType::Timestamp(TimeUnit::Microsecond, None)
+                .any(|other| matches!(other, DataType::Timestamp(_, None)))
+            {
+                DataType::Timestamp(TimeUnit::Microsecond, None)
+            } else {
+                data_type.clone()
+            }
         }
         DataType::List(inner) => DataType::List(field(inner, &elements(others))),
         DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others))),
@@ -542,61 +555,8 @@ pub(crate) fn cast_to_common_timestamp_type(
                 false,
             )
         }
-        _ => {
-            // Arrow casts a nested DATE to TIMESTAMP at midnight UTC, and a nested TIMESTAMP_NTZ
-            // to TIMESTAMP at its wall-clock time in the target time zone, so a nested DATE goes
-            // through TIMESTAMP_NTZ.
-            let staged = with_dates_as_timestamp_ntz(data_type, target);
-            let value = if &staged == data_type {
-                value
-            } else {
-                cast(value, staged.clone())
-            };
-            if &staged == target {
-                value
-            } else {
-                cast(value, target.clone())
-            }
-        }
-    }
-}
-
-/// The type with TIMESTAMP_NTZ in each DATE position where the target has a TIMESTAMP type.
-fn with_dates_as_timestamp_ntz(data_type: &DataType, target: &DataType) -> DataType {
-    let field = |field: &FieldRef, target: &FieldRef| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(with_dates_as_timestamp_ntz(
-                    field.data_type(),
-                    target.data_type(),
-                )),
-        )
-    };
-    match (data_type, target) {
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, _)) => {
-            DataType::Timestamp(TimeUnit::Microsecond, None)
-        }
-        (DataType::List(inner), DataType::List(other) | DataType::LargeList(other)) => {
-            DataType::List(field(inner, other))
-        }
-        (DataType::LargeList(inner), DataType::List(other) | DataType::LargeList(other)) => {
-            DataType::LargeList(field(inner, other))
-        }
-        (DataType::Map(inner, sorted), DataType::Map(other, _)) => {
-            DataType::Map(field(inner, other), *sorted)
-        }
-        (DataType::Struct(fields), DataType::Struct(others)) if fields.len() == others.len() => {
-            DataType::Struct(
-                fields
-                    .iter()
-                    .zip(others.iter())
-                    .map(|(inner, other)| field(inner, other))
-                    .collect(),
-            )
-        }
-        _ => data_type.clone(),
+        // Arrow casts a nested DATE to TIMESTAMP at the start of its day in the target time zone.
+        _ => cast(value, target.clone()),
     }
 }
 

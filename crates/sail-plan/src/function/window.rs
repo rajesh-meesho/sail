@@ -125,7 +125,7 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     // average with ANSI off. That average cannot remove rows, so only a frame that starts
     // at UNBOUNDED PRECEDING, which never removes them, uses it.
     let func = match arg_type {
-        Some(DataType::Decimal128(precision, _) | DataType::Decimal256(precision, _))
+        Some(DataType::Decimal128(precision, _))
             if precision > 28
                 && !distinct
                 && window_frame.start_bound.is_unbounded()

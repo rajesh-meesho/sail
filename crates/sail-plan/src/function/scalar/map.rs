@@ -17,6 +17,7 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
 };
+use crate::function::scalar::conditional::cast_string_mix_to_spark_strings;
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -41,7 +42,10 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             coerce_ansi_map_strings(values, schema)?,
         )
     } else {
-        (keys, values)
+        (
+            cast_string_mix_to_spark_strings(keys, &input.function_context)?,
+            cast_string_mix_to_spark_strings(values, &input.function_context)?,
+        )
     };
     let timezone = &input.function_context.plan_config.session_timezone;
     let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
