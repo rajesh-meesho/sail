@@ -481,14 +481,13 @@ fn format_timestamp_values<'v, 'f>(
     tz: Option<&Arc<str>>,
     cache: &mut HashMap<String, DateTimeFormat>,
 ) -> Result<StringArray> {
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    let zone = parse_zone(tz)?;
     values
         .zip(formats)
         .map(|(value, format)| match (value, format) {
             (Some(value), Some(format)) => {
                 let format = get_or_parse_format(cache, format)?;
-                format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
-                    .map(Some)
+                format_timestamp_in_zone(value, time_unit, zone.as_ref(), format).map(Some)
             }
             _ => Ok(None),
         })
@@ -514,15 +513,22 @@ pub(crate) fn format_timestamp_value(
     tz: Option<&Arc<str>>,
     format: &DateTimeFormat,
 ) -> Result<String> {
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
+    let zone = parse_zone(tz)?;
+    format_timestamp_in_zone(value, time_unit, zone.as_ref(), format)
 }
 
-fn format_timestamp_value_with_zone(
+/// A time zone name with its parsed zone, parsed once for all the values of an array.
+type ZoneArg<'a> = (&'a str, SparkZone);
+
+fn parse_zone(tz: Option<&Arc<str>>) -> Result<Option<ZoneArg<'_>>> {
+    tz.map(|name| Ok((name.as_ref(), SparkZone::parse(name)?)))
+        .transpose()
+}
+
+fn format_timestamp_in_zone(
     value: i64,
     time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    parsed_zone: Option<&SparkZone>,
+    zone: Option<&ZoneArg<'_>>,
     format: &DateTimeFormat,
 ) -> Result<String> {
     let naive_datetime = match time_unit {
@@ -544,8 +550,8 @@ fn format_timestamp_value_with_zone(
         )
     })?;
 
-    match (tz, parsed_zone) {
-        (Some(tz_str), Some(zone)) => {
+    match zone {
+        Some((tz_str, zone)) => {
             let offset = match zone {
                 SparkZone::Fixed(offset) => *offset,
                 SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
@@ -662,18 +668,12 @@ fn format_timestamp_array_microsecond(
             )
         })?;
 
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
             opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Microsecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
+                format_timestamp_in_zone(value, &TimeUnit::Microsecond, zone.as_ref(), format)
             })
             .transpose()
         })
@@ -696,18 +696,12 @@ fn format_timestamp_array_millisecond(
             )
         })?;
 
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
             opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Millisecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
+                format_timestamp_in_zone(value, &TimeUnit::Millisecond, zone.as_ref(), format)
             })
             .transpose()
         })
@@ -728,18 +722,12 @@ fn format_timestamp_array_second(
             exec_datafusion_err!("spark_date_format: failed to downcast to TimestampSecondArray")
         })?;
 
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
             opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Second,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
+                format_timestamp_in_zone(value, &TimeUnit::Second, zone.as_ref(), format)
             })
             .transpose()
         })
@@ -762,18 +750,12 @@ fn format_timestamp_array_nanosecond(
             )
         })?;
 
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
+    let zone = parse_zone(tz)?;
     let result: Vec<Option<String>> = ts_array
         .iter()
         .map(|opt| {
             opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Nanosecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
+                format_timestamp_in_zone(value, &TimeUnit::Nanosecond, zone.as_ref(), format)
             })
             .transpose()
         })

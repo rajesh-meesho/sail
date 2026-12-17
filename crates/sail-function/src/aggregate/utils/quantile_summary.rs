@@ -46,6 +46,69 @@ fn compare(a: &ScalarValue, b: &ScalarValue) -> Ordering {
     }
 }
 
+/// An integer key that orders numeric values as [`compare`] does: NaN after every other value,
+/// and `-0.0` equal to `0.0`. Keys of different variants are never compared, since a summary
+/// holds values of one type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Integer(i128),
+    Float(u64),
+}
+
+fn float_key(value: f64) -> SortKey {
+    if value.is_nan() {
+        return SortKey::Float(u64::MAX);
+    }
+    // Adding 0.0 turns -0.0 into 0.0. Flipping the sign bit of a positive value, or every bit of
+    // a negative one, orders the bits as the values.
+    let bits = (value + 0.0).to_bits();
+    let bits = if bits >> 63 == 0 {
+        bits | (1 << 63)
+    } else {
+        !bits
+    };
+    SortKey::Float(bits)
+}
+
+fn sort_key(value: &ScalarValue) -> Option<SortKey> {
+    let key = match value {
+        ScalarValue::Int8(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::Int16(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::Int32(Some(v)) | ScalarValue::Date32(Some(v)) => {
+            SortKey::Integer(i128::from(*v))
+        }
+        ScalarValue::Int64(Some(v))
+        | ScalarValue::Date64(Some(v))
+        | ScalarValue::TimestampSecond(Some(v), _)
+        | ScalarValue::TimestampMillisecond(Some(v), _)
+        | ScalarValue::TimestampMicrosecond(Some(v), _)
+        | ScalarValue::TimestampNanosecond(Some(v), _) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::UInt8(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::UInt16(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::UInt32(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::UInt64(Some(v)) => SortKey::Integer(i128::from(*v)),
+        ScalarValue::Decimal128(Some(v), _, _) => SortKey::Integer(*v),
+        ScalarValue::Float16(Some(v)) => float_key(f64::from(*v)),
+        ScalarValue::Float32(Some(v)) => float_key(f64::from(*v)),
+        ScalarValue::Float64(Some(v)) => float_key(*v),
+        _ => return None,
+    };
+    Some(key)
+}
+
+/// Sorts values of one type as `sort_by(compare)` does, comparing precomputed keys when every
+/// value has one. Both sorts keep equal values in their input order.
+fn sort_values(values: &mut [ScalarValue]) {
+    let homogeneous = values
+        .first()
+        .is_some_and(|first| values.iter().all(|v| v.data_type() == first.data_type()));
+    if homogeneous && values.iter().all(|v| sort_key(v).is_some()) {
+        values.sort_by_cached_key(sort_key);
+    } else {
+        values.sort_by(compare);
+    }
+}
+
 impl QuantileSummary {
     pub fn new(accuracy: usize) -> Self {
         Self {
@@ -65,7 +128,7 @@ impl QuantileSummary {
 
     pub fn compress(&mut self) {
         if !self.head.is_empty() {
-            self.head.sort_by(compare);
+            sort_values(&mut self.head);
             let mut samples = std::mem::take(&mut self.sampled).into_iter().peekable();
             let mut merged = Vec::with_capacity(samples.len() + self.head.len());
             let head_len = self.head.len();
@@ -239,5 +302,71 @@ impl QuantileSummary {
         size_of_val(self)
             + self.head.capacity() * size_of_val(&ScalarValue::Null)
             + self.sampled.capacity() * std::mem::size_of::<Sample>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_same_order(values: Vec<ScalarValue>) {
+        let mut expected = values.clone();
+        expected.sort_by(compare);
+        let mut actual = values;
+        sort_values(&mut actual);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn sort_values_orders_as_compare() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            f64::NAN,
+            -f64::NAN,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+        ];
+        let doubles = (0..2_000)
+            .map(|i| {
+                let r = next();
+                let value = if i % 5 == 0 {
+                    specials[(r % specials.len() as u64) as usize]
+                } else if i % 5 == 1 {
+                    (r % 7) as f64 - 3.0
+                } else {
+                    f64::from_bits(r)
+                };
+                ScalarValue::Float64(Some(value))
+            })
+            .collect::<Vec<_>>();
+        assert_same_order(doubles);
+        let floats = (0..2_000)
+            .map(|_| ScalarValue::Float32(Some(f32::from_bits(next() as u32))))
+            .collect();
+        assert_same_order(floats);
+        let longs = (0..2_000)
+            .map(|_| ScalarValue::Int64(Some((next() % 50) as i64 - 25)))
+            .collect();
+        assert_same_order(longs);
+        let decimals = (0..2_000)
+            .map(|_| ScalarValue::Decimal128(Some(i128::from(next() as i64)), 20, 2))
+            .collect();
+        assert_same_order(decimals);
+        let unsigned = (0..2_000)
+            .map(|_| ScalarValue::UInt64(Some(next())))
+            .collect();
+        assert_same_order(unsigned);
     }
 }
