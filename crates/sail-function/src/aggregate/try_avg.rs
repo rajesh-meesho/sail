@@ -329,11 +329,7 @@ impl Accumulator for TryAvgAccumulator {
             } else {
                 sum_scalar
             },
-            if self.failed {
-                ScalarValue::Int64(None)
-            } else {
-                ScalarValue::Int64(Some(self.count))
-            },
+            ScalarValue::Int64(Some(if self.failed { 0 } else { self.count })),
             ScalarValue::Boolean(Some(self.failed)),
         ])
     }
