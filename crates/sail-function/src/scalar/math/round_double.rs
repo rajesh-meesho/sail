@@ -91,6 +91,11 @@ pub fn spark_round_f64(value: f64, scale: i32, half_even: bool) -> f64 {
         // A decimal zero has no sign.
         return 0.0;
     }
+    round_away_from_ties(value, scale).unwrap_or_else(|| round_java_digits(value, scale, half_even))
+}
+
+/// Rounds the decimal digits of `Double.toString` for a finite nonzero `value`.
+fn round_java_digits(value: f64, scale: i32, half_even: bool) -> f64 {
     let text = spark_f64_to_string(value);
     let (negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -139,9 +144,89 @@ pub fn spark_round_f64(value: f64, scale: i32, half_even: bool) -> f64 {
         .unwrap_or(value)
 }
 
+/// Rounds `value` at `scale` decimal places when `value * 10^scale` is not near a tie.
+///
+/// `Double.toString` gives a decimal within half an ulp of `value`, so it rounds as the exact
+/// binary value does unless a tie lies within that half ulp. Away from ties the result is the
+/// nearest integer to the exact `value * 10^scale`, divided by `10^scale`, which is correctly
+/// rounded because both operands are exact doubles. Returns `None` near a tie, and outside the
+/// ranges where these operations are exact.
+fn round_away_from_ties(value: f64, scale: i32) -> Option<f64> {
+    const POWERS_OF_TEN: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let factor = *POWERS_OF_TEN.get(usize::try_from(scale).ok()?)?;
+    let magnitude = value.abs();
+    if !magnitude.is_normal() {
+        return None;
+    }
+    let product = magnitude * factor;
+    // Bounds the integer part well inside the 53-bit significand.
+    if product >= (1u64 << 50) as f64 {
+        return None;
+    }
+    // `product + error` is the exact `magnitude * factor`.
+    let error = magnitude.mul_add(factor, -product);
+    let integer = product.floor();
+    let fraction = (product - integer) + error;
+    let ulp = f64::from_bits(magnitude.to_bits() + 1) - magnitude;
+    // `Double.toString` moves the value by at most half an ulp, and computing `fraction` adds an
+    // error below `f64::EPSILON`. The margin is twice their sum, in units of the last kept digit.
+    let margin = 2.0 * ulp * factor + f64::EPSILON;
+    if (fraction - 0.5).abs() <= margin || margin >= 0.25 {
+        return None;
+    }
+    let rounded = if fraction > 0.5 {
+        integer + 1.0
+    } else {
+        integer
+    };
+    if rounded == 0.0 {
+        // A decimal zero has no sign.
+        return Some(0.0);
+    }
+    Some((rounded / factor).copysign(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_path_matches_rounding_java_digits() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut checked = 0;
+        for i in 0..100_000_u64 {
+            let r = next();
+            let value = match i % 4 {
+                // Values with a few decimal places, including exact ties such as 2.675.
+                0 => (r % 1_000_000) as f64 / 1000.0,
+                1 => ((r % 37) as f64 / 100.0) * ((r >> 8) % 9 + 1) as f64,
+                2 => (r % 100_000) as f64 / 7.0,
+                _ => f64::from_bits(0x3e00_0000_0000_0000 + (r % 0x0a00_0000_0000_0000)),
+            };
+            let value = if r & 1 == 1 { -value } else { value };
+            for scale in 0..6 {
+                if let Some(fast) = round_away_from_ties(value, scale) {
+                    for half_even in [false, true] {
+                        assert_eq!(
+                            fast.to_bits(),
+                            round_java_digits(value, scale, half_even).to_bits(),
+                            "round({value:?}, {scale}), half_even = {half_even}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 500_000, "{checked}");
+    }
 
     #[test]
     fn test_round_half_up_matches_spark() {
