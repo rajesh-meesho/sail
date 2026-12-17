@@ -134,7 +134,7 @@ fn try_numeric_arithmetic(
 
 /// `try_divide` with a DECIMAL operand divides with Spark's decimal rules, giving NULL for a zero
 /// divisor or an overflow. Other numbers, except an INT or BIGINT pair, are divided as DOUBLE,
-/// with NULL for a zero divisor of either sign.
+/// with NULL for a zero divisor of either sign, as for `/` with ANSI mode off.
 fn try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (left, right) = input.arguments.two()?;
     let schema = input.function_context.schema;
@@ -152,9 +152,13 @@ fn try_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let int_pair = matches!(left_type, DataType::Int32 | DataType::Int64)
         && matches!(right_type, DataType::Int32 | DataType::Int64);
     if left_type.is_numeric() && right_type.is_numeric() && !int_pair {
-        let right = cast(right, DataType::Float64);
-        return Ok(cast(left, DataType::Float64)
-            / expr_fn::nullif(right, lit(ScalarValue::Float64(Some(0.0)))));
+        let right = make_safe_divisor(
+            cast(right, DataType::Float64),
+            &DataType::Float64,
+            false,
+            "",
+        );
+        return Ok(cast(left, DataType::Float64) / right);
     }
     Ok(ScalarUDF::from(TryDiv::new()).call(vec![left, right]))
 }
