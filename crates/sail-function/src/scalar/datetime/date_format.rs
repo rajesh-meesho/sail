@@ -19,10 +19,10 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
+use sail_common_datafusion::utils::datetime::SparkZone;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_sql_analyzer::parser::parse_timestamp;
 
+use crate::scalar::datetime::timestamp::TimestampParser;
 use crate::scalar::datetime::utils::format::{
     DateTimeFormat, DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
 };
@@ -159,7 +159,10 @@ impl ScalarUDFImpl for DateFormat {
                     ScalarValue::Utf8(Some(value))
                     | ScalarValue::LargeUtf8(Some(value))
                     | ScalarValue::Utf8View(Some(value)) => {
-                        let micros = parse_timestamp_string(&value, &self.session_timezone)?;
+                        let parser = TimestampParser::Ltz {
+                            default_timezone: self.session_timezone.to_string(),
+                        };
+                        let micros = parse_timestamp_string(&parser, &value);
                         match micros {
                             Some(micros) => format_timestamp_value(
                                 micros,
@@ -224,28 +227,10 @@ fn null_string_array(len: usize) -> ColumnarValue {
     ])))
 }
 
-/// Parse a timestamp string to microseconds since epoch.
-fn parse_timestamp_string(value: &str, timezone: &str) -> Result<Option<i64>> {
-    let parsed = parse_timestamp(value).and_then(|x| x.into_naive());
-    let (datetime, parsed_timezone) = match parsed {
-        Ok(v) => v,
-        Err(_e) => return Ok(None),
-    };
-    // Use the timezone from the parsed string if present, otherwise use the provided timezone
-    let zone = if parsed_timezone.is_empty() {
-        timezone
-    } else {
-        parsed_timezone
-    };
-    let localized = match SparkZone::parse(zone) {
-        Ok(SparkZone::Fixed(zone)) => localize_with_fallback(&zone, &datetime),
-        Ok(SparkZone::Named(zone)) => localize_with_fallback(&zone, &datetime),
-        Err(_) => return Ok(None),
-    };
-    let Ok(datetime) = localized else {
-        return Ok(None);
-    };
-    Ok(Some(datetime.timestamp_micros()))
+/// Reads a string as a TIMESTAMP in microseconds since the epoch, as Spark casts the string
+/// argument of `date_format`. Text that is not a timestamp gives `None`.
+fn parse_timestamp_string(parser: &TimestampParser, value: &str) -> Option<i64> {
+    parser.parse_unformatted(value).ok()
 }
 
 /// Parse a string array to a TimestampMicrosecondArray.
@@ -254,13 +239,16 @@ fn parse_string_array_to_timestamp(
     timezone: &str,
 ) -> Result<TimestampMicrosecondArray> {
     let mut builder = TimestampMicrosecondArray::builder(array.len());
+    let parser = TimestampParser::Ltz {
+        default_timezone: timezone.to_string(),
+    };
 
     match array.data_type() {
         DataType::Utf8 => {
             let string_array = as_string_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(&parser, v) {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
@@ -272,7 +260,7 @@ fn parse_string_array_to_timestamp(
             let string_array = as_large_string_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(&parser, v) {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
@@ -284,7 +272,7 @@ fn parse_string_array_to_timestamp(
             let string_array = as_string_view_array(array)?;
             for value in string_array.iter() {
                 match value {
-                    Some(v) => match parse_timestamp_string(v, timezone)? {
+                    Some(v) => match parse_timestamp_string(&parser, v) {
                         Some(micros) => builder.append_value(micros),
                         None => builder.append_null(),
                     },
