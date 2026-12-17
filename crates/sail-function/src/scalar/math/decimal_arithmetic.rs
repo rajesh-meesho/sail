@@ -3,7 +3,8 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBufferBuilder, PrimitiveArray};
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, DecimalType, Field, FieldRef, i256};
 use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
@@ -143,7 +144,15 @@ impl DecimalArithmetic {
         let right = right.as_primitive::<Decimal128Type>();
         let overflow = Cell::new(false);
         let division_by_zero = Cell::new(false);
+        // When no rounding is needed, the result is computed in `i128` and only an overflow
+        // there falls back to the exact `i256` computation below.
+        let fast = FastPath::new(self.operator, s1, s2, scale);
         let compute = |a: i128, b: i128| -> Option<i128> {
+            if let Some(value) = fast.compute(a, b)
+                && (-maximum..=maximum).contains(&value)
+            {
+                return Some(value);
+            }
             let value = match self.operator {
                 DecimalOperator::Add => add(a, s1, b, s2, scale),
                 DecimalOperator::Subtract => add(a, s1, b.checked_neg()?, s2, scale),
@@ -164,11 +173,22 @@ impl DecimalArithmetic {
             }
             value
         };
-        let output: PrimitiveArray<Decimal128Type> = left
-            .iter()
-            .zip(right.iter())
-            .map(|(a, b)| compute(a?, b?))
-            .collect();
+        let input_nulls = NullBuffer::union(left.nulls(), right.nulls());
+        let mut values = Vec::with_capacity(left.len());
+        let mut validity = BooleanBufferBuilder::new(left.len());
+        for (i, (a, b)) in left.values().iter().zip(right.values().iter()).enumerate() {
+            let value = if input_nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+                None
+            } else {
+                compute(*a, *b)
+            };
+            values.push(value.unwrap_or_default());
+            validity.append(value.is_some());
+        }
+        let output = PrimitiveArray::<Decimal128Type>::new(
+            values.into(),
+            Some(NullBuffer::new(validity.finish())),
+        );
         if division_by_zero.get() && self.fail_on_overflow {
             return exec_err!(
                 "[DIVIDE_BY_ZERO] Division by zero. Use `try_divide` to tolerate divisor being 0 and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error."
@@ -212,6 +232,105 @@ impl ScalarUDFImpl for DecimalArithmetic {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         make_scalar_function(|args| self.evaluate(args), vec![])(&args.args)
+    }
+}
+
+/// An `i128` computation of a sum, difference or product that needs no rounding: the result scale
+/// is the larger operand scale for `+` and `-`, or the sum of the operand scales for `*`. A
+/// quotient is computed in `i128` when the scaled operands fit, rounded as [`divide`] rounds.
+#[derive(Clone, Copy)]
+enum FastPath {
+    Add {
+        left_factor: i128,
+        right_factor: i128,
+    },
+    Subtract {
+        left_factor: i128,
+        right_factor: i128,
+    },
+    Multiply,
+    Divide {
+        left_factor: i128,
+        right_factor: i128,
+    },
+    None,
+}
+
+impl FastPath {
+    fn new(operator: DecimalOperator, s1: i32, s2: i32, scale: i32) -> Self {
+        let factor = |n: i32| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));
+        match operator {
+            DecimalOperator::Add | DecimalOperator::Subtract if scale == s1.max(s2) => {
+                match (factor(scale - s1), factor(scale - s2)) {
+                    (Some(left_factor), Some(right_factor)) => {
+                        if operator == DecimalOperator::Add {
+                            FastPath::Add {
+                                left_factor,
+                                right_factor,
+                            }
+                        } else {
+                            FastPath::Subtract {
+                                left_factor,
+                                right_factor,
+                            }
+                        }
+                    }
+                    _ => FastPath::None,
+                }
+            }
+            DecimalOperator::Multiply if scale == s1 + s2 => FastPath::Multiply,
+            DecimalOperator::Divide => {
+                let shift = s2 + scale - s1;
+                match (factor(shift.max(0)), factor((-shift).max(0))) {
+                    (Some(left_factor), Some(right_factor)) => FastPath::Divide {
+                        left_factor,
+                        right_factor,
+                    },
+                    _ => FastPath::None,
+                }
+            }
+            _ => FastPath::None,
+        }
+    }
+
+    /// Returns `None` when the `i128` computation overflows or does not apply.
+    #[inline]
+    fn compute(self, a: i128, b: i128) -> Option<i128> {
+        match self {
+            FastPath::Add {
+                left_factor,
+                right_factor,
+            } => a
+                .checked_mul(left_factor)?
+                .checked_add(b.checked_mul(right_factor)?),
+            FastPath::Subtract {
+                left_factor,
+                right_factor,
+            } => a
+                .checked_mul(left_factor)?
+                .checked_sub(b.checked_mul(right_factor)?),
+            FastPath::Multiply => a.checked_mul(b),
+            FastPath::Divide {
+                left_factor,
+                right_factor,
+            } => {
+                let numerator = a.checked_mul(left_factor)?;
+                let denominator = b.checked_mul(right_factor)?;
+                let quotient = numerator.checked_div(denominator)?;
+                let remainder = numerator.checked_rem(denominator)?.unsigned_abs();
+                let denominator_abs = denominator.unsigned_abs();
+                if remainder >= denominator_abs - remainder {
+                    if (numerator < 0) != (denominator < 0) {
+                        quotient.checked_sub(1)
+                    } else {
+                        quotient.checked_add(1)
+                    }
+                } else {
+                    Some(quotient)
+                }
+            }
+            FastPath::None => None,
+        }
     }
 }
 
@@ -304,6 +423,55 @@ mod tests {
         let output = udf.evaluate(&[decimal(left, p1, s1), decimal(right, p2, s2)])?;
         let output = output.as_primitive::<Decimal128Type>();
         Ok((precision, scale, output.iter().collect()))
+    }
+
+    #[test]
+    fn test_fast_path_matches_exact_computation() {
+        let values = [
+            0,
+            1,
+            -1,
+            12_345,
+            -99_999,
+            i128::from(i64::MAX),
+            i128::from(i64::MIN),
+            10i128.pow(37) - 1,
+            -(10i128.pow(37) - 1),
+            i128::MAX / 3,
+        ];
+        for (s1, s2) in [(0, 0), (2, 0), (2, 4), (10, 3), (0, 18)] {
+            for operator in [
+                DecimalOperator::Add,
+                DecimalOperator::Subtract,
+                DecimalOperator::Multiply,
+                DecimalOperator::Divide,
+            ] {
+                let scale = match operator {
+                    DecimalOperator::Multiply => s1 + s2,
+                    DecimalOperator::Divide => 6,
+                    _ => s1.max(s2),
+                };
+                let fast = FastPath::new(operator, s1, s2, scale);
+                for &a in &values {
+                    for &b in &values {
+                        let exact = match operator {
+                            DecimalOperator::Add => add(a, s1, b, s2, scale),
+                            DecimalOperator::Subtract => add(a, s1, -b, s2, scale),
+                            DecimalOperator::Multiply => multiply(a, s1, b, s2, scale),
+                            DecimalOperator::Divide if b == 0 => continue,
+                            DecimalOperator::Divide => divide(a, s1, b, s2, scale),
+                        };
+                        if let Some(value) = fast.compute(a, b) {
+                            assert_eq!(
+                                Some(i256::from_i128(value)),
+                                exact,
+                                "{operator:?} {a} (scale {s1}) and {b} (scale {s2})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
