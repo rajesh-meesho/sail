@@ -46,27 +46,21 @@ impl JsonNumber {
     pub(super) fn text(&self) -> &str {
         &self.0
     }
-
-    /// Whether the number is `NaN` or an infinity.
-    pub(super) fn is_non_finite(&self) -> bool {
-        self.0.contains(['N', 'I'])
-    }
 }
 
 /// The number as Spark writes one read as a STRING: an integer with all its digits, and any
-/// other number as Java's `Double.toString` writes its nearest `f64`.
+/// other number as Java's `Double.toString` writes its nearest `f64`. As in Jackson, `NaN` and
+/// the infinities, including a number too large for `f64`, are written as JSON strings.
 impl fmt::Display for JsonNumber {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_non_finite() {
-            f.write_str(&self.0)
-        } else if !self.0.contains(['.', 'e', 'E']) {
+        if !self.0.contains(['.', 'e', 'E', 'N', 'I']) {
             // An integer has no negative zero.
-            f.write_str(if self.0 == "-0" { "0" } else { &self.0 })
-        } else {
-            match self.as_f64() {
-                Some(value) => f.write_str(&spark_f64_to_string(value)),
-                None => f.write_str(&self.0),
-            }
+            return f.write_str(if self.0 == "-0" { "0" } else { &self.0 });
+        }
+        match self.as_f64() {
+            Some(value) if value.is_finite() => f.write_str(&spark_f64_to_string(value)),
+            Some(value) => write!(f, "\"{}\"", spark_f64_to_string(value)),
+            None => f.write_str(&self.0),
         }
     }
 }
@@ -226,13 +220,15 @@ mod tests {
         let floats = values
             .iter()
             .map(|value| match value {
-                JsonValue::Number(number) if number.is_non_finite() => Ok(number.as_f64()),
-                other => Err(format!("not a non-finite number: {other:?}")),
+                JsonValue::Number(number) => Ok(number.as_f64()),
+                other => Err(format!("not a number: {other:?}")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         assert!(floats[0].is_some_and(f64::is_nan));
         assert_eq!(floats[1..], [Some(f64::INFINITY), Some(f64::NEG_INFINITY)]);
-        assert_eq!(value.to_string(), "[NaN,Infinity,-Infinity]");
+        assert_eq!(value.to_string(), r#"["NaN","Infinity","-Infinity"]"#);
+        let value = parse("[1e400, -1e400, 1e-400]")?;
+        assert_eq!(value.to_string(), r#"["Infinity","-Infinity",0.0]"#);
         Ok(())
     }
 

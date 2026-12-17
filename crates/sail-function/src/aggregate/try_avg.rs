@@ -12,9 +12,9 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion_common::arrow::datatypes::Float64Type;
 use datafusion_common::{DataFusionError, ScalarValue, downcast_value, internal_err, plan_err};
-use datafusion_expr::AggregateUDFImpl;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
+use datafusion_expr::{AggregateUDFImpl, EmitTo, GroupsAccumulator};
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_expr_common::signature::{Signature, Volatility};
 
@@ -445,6 +445,179 @@ impl Accumulator for TryAvgAccumulator {
     }
 }
 
+/// The average of a DECIMAL for each group, with the same state and results as
+/// [`TryAvgAccumulator`].
+#[derive(Debug)]
+struct TryAvgDecimalGroupsAccumulator {
+    precision: u8,
+    scale: i8,
+    sum_precision: u8,
+    sum_scale: i8,
+    sums: Vec<i128>,
+    counts: Vec<i64>,
+    failed: Vec<bool>,
+}
+
+impl TryAvgDecimalGroupsAccumulator {
+    fn resize(&mut self, total_num_groups: usize) {
+        self.sums.resize(total_num_groups, 0);
+        self.counts.resize(total_num_groups, 0);
+        self.failed.resize(total_num_groups, false);
+    }
+
+    /// Adds `count` values summing to `sum` to a group, which fails when either overflows.
+    fn add(&mut self, group: usize, sum: i128, count: i64) {
+        if self.failed[group] {
+            return;
+        }
+        match (
+            self.sums[group].checked_add(sum),
+            self.counts[group].checked_add(count),
+        ) {
+            (Some(sum), Some(count)) if !exceeds_decimal128_precision(sum, self.sum_precision) => {
+                self.sums[group] = sum;
+                self.counts[group] = count;
+            }
+            _ => self.failed[group] = true,
+        }
+    }
+}
+
+fn is_selected(filter: Option<&BooleanArray>, row: usize) -> bool {
+    filter.is_none_or(|filter| filter.is_valid(row) && filter.value(row))
+}
+
+impl GroupsAccumulator for TryAvgDecimalGroupsAccumulator {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> datafusion::common::Result<()> {
+        let [values] = values else {
+            return internal_err!("try_avg: expected 1 argument, got {}", values.len());
+        };
+        let values = values.as_primitive::<Decimal128Type>();
+        self.resize(total_num_groups);
+        for (row, &group) in group_indices.iter().enumerate() {
+            if values.is_valid(row) && is_selected(opt_filter, row) {
+                self.add(group, values.value(row), 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> datafusion::common::Result<()> {
+        let [sums, counts, failed] = values else {
+            return internal_err!("try_avg: expected 3 state fields, got {}", values.len());
+        };
+        let sums = sums.as_primitive::<Decimal128Type>();
+        let counts = counts.as_primitive::<Int64Type>();
+        let failed = downcast_value!(failed, BooleanArray);
+        self.resize(total_num_groups);
+        for (row, &group) in group_indices.iter().enumerate() {
+            if failed.is_valid(row) && failed.value(row) {
+                self.failed[group] = true;
+            } else {
+                let sum = if sums.is_valid(row) {
+                    sums.value(row)
+                } else {
+                    0
+                };
+                let count = if counts.is_valid(row) {
+                    counts.value(row)
+                } else {
+                    0
+                };
+                self.add(group, sum, count);
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> datafusion::common::Result<ArrayRef> {
+        let sums = emit_to.take_needed(&mut self.sums);
+        let counts = emit_to.take_needed(&mut self.counts);
+        let failed = emit_to.take_needed(&mut self.failed);
+        let averages = sums
+            .into_iter()
+            .zip(counts)
+            .zip(failed)
+            .map(|((sum, count), failed)| {
+                if failed || count == 0 {
+                    None
+                } else {
+                    decimal_average(sum, self.sum_scale, count, self.scale)
+                        .filter(|value| !exceeds_decimal128_precision(*value, self.precision))
+                }
+            })
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(self.precision, self.scale)?;
+        Ok(Arc::new(averages))
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> datafusion::common::Result<Vec<ArrayRef>> {
+        let sums = emit_to.take_needed(&mut self.sums);
+        let counts = emit_to.take_needed(&mut self.counts);
+        let failed = emit_to.take_needed(&mut self.failed);
+        let sums = sums
+            .into_iter()
+            .zip(&counts)
+            .zip(&failed)
+            .map(|((sum, count), failed)| (!failed && *count > 0).then_some(sum))
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(self.sum_precision, self.sum_scale)?;
+        let counts = counts
+            .into_iter()
+            .zip(&failed)
+            .map(|(count, failed)| if *failed { 0 } else { count })
+            .collect::<Int64Array>();
+        Ok(vec![
+            Arc::new(sums),
+            Arc::new(counts),
+            Arc::new(BooleanArray::from(failed)),
+        ])
+    }
+
+    /// Each selected value becomes a state with that value as its sum and a count of one. The
+    /// sum type is at least as wide as the input type, so a single value never fails.
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> datafusion::common::Result<Vec<ArrayRef>> {
+        let [values] = values else {
+            return internal_err!("try_avg: expected 1 argument, got {}", values.len());
+        };
+        let values = values.as_primitive::<Decimal128Type>();
+        let selected = |row: usize| values.is_valid(row) && is_selected(opt_filter, row);
+        let sums = (0..values.len())
+            .map(|row| selected(row).then(|| values.value(row)))
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(self.sum_precision, self.sum_scale)?;
+        let counts = (0..values.len())
+            .map(|row| i64::from(selected(row)))
+            .collect::<Int64Array>();
+        Ok(vec![
+            Arc::new(sums),
+            Arc::new(counts),
+            Arc::new(BooleanArray::from(vec![false; values.len()])),
+        ])
+    }
+
+    fn size(&self) -> usize {
+        self.sums.capacity() * size_of::<i128>()
+            + self.counts.capacity() * size_of::<i64>()
+            + self.failed.capacity()
+    }
+}
+
 /// Divides a decimal sum at `sum_scale` by `count`, giving the result at `scale` rounded half up,
 /// as Spark's decimal division does.
 fn decimal_average(total: i128, sum_scale: i8, count: i64, scale: i8) -> Option<i128> {
@@ -538,6 +711,33 @@ impl AggregateUDFImpl for TryAvg {
         let dtype = acc_args.return_field.data_type().clone();
         let sum_type = sum_type(acc_args.expr_fields, &dtype);
         Ok(Box::new(TryAvgAccumulator::with_sum_type(dtype, sum_type)))
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !args.is_distinct && matches!(args.return_field.data_type(), DataType::Decimal128(..))
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> datafusion::common::Result<Box<dyn GroupsAccumulator>> {
+        let dtype = args.return_field.data_type();
+        let (
+            DataType::Decimal128(precision, scale),
+            DataType::Decimal128(sum_precision, sum_scale),
+        ) = (dtype, sum_type(args.expr_fields, dtype))
+        else {
+            return internal_err!("try_avg: grouped average expects a DECIMAL, got {dtype}");
+        };
+        Ok(Box::new(TryAvgDecimalGroupsAccumulator {
+            precision: *precision,
+            scale: *scale,
+            sum_precision,
+            sum_scale,
+            sums: vec![],
+            counts: vec![],
+            failed: vec![],
+        }))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> datafusion::common::Result<Vec<FieldRef>> {
@@ -962,6 +1162,88 @@ mod tests {
 
         assert!(acc.failed, "need fail in overflow p=38");
         assert_eq!(acc.evaluate()?, ScalarValue::Decimal128(None, 38, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_groups_match_the_row_accumulator() -> datafusion::common::Result<()> {
+        // DECIMAL(30, 2) sums in DECIMAL(38, 2): group 2 overflows, group 3 has no values.
+        let (p, s) = (30, 2);
+        let big = super::pow10_i128(37)
+            .ok_or_else(|| DataFusionError::Internal("10^37 overflow".into()))?;
+        let rows: Vec<(usize, Option<i128>, bool)> = vec![
+            (0, Some(150), true),
+            (1, Some(-335), true),
+            (0, Some(251), true),
+            (2, Some(big * 5), true),
+            (1, None, true),
+            (0, Some(10_000), false),
+            (2, Some(big * 6), true),
+            (3, None, true),
+            (1, Some(1), true),
+            (0, Some(-7), true),
+        ];
+        let f = TryAvg::new();
+        let input = arg_field(DataType::Decimal128(p, s));
+        let return_field = f.return_field(std::slice::from_ref(&input))?;
+        let expected = (0..4)
+            .map(|group| {
+                let values = rows
+                    .iter()
+                    .filter(|(g, _, selected)| *g == group && *selected)
+                    .map(|(_, v, _)| *v)
+                    .collect();
+                let mut acc = TryAvgAccumulator::with_sum_type(
+                    return_field.data_type().clone(),
+                    DataType::Decimal128(38, s),
+                );
+                acc.update_batch(&[dec128(p, s, values)?])?;
+                acc.evaluate()
+            })
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+
+        let new_accumulator = || TryAvgDecimalGroupsAccumulator {
+            precision: 34,
+            scale: 6,
+            sum_precision: 38,
+            sum_scale: s,
+            sums: vec![],
+            counts: vec![],
+            failed: vec![],
+        };
+        let mut partials = vec![];
+        for chunk in rows.chunks(5) {
+            let mut acc = new_accumulator();
+            let groups = chunk.iter().map(|(g, _, _)| *g).collect::<Vec<_>>();
+            let values = dec128(p, s, chunk.iter().map(|(_, v, _)| *v).collect())?;
+            let filter = BooleanArray::from(chunk.iter().map(|(_, _, f)| *f).collect::<Vec<_>>());
+            acc.update_batch(&[values], &groups, Some(&filter), 4)?;
+            partials.push(acc.state(EmitTo::All)?);
+        }
+        let mut merged = new_accumulator();
+        for state in &partials {
+            merged.merge_batch(state, &[0, 1, 2, 3], 4)?;
+        }
+        let averages = merged.evaluate(EmitTo::All)?;
+        let actual = (0..4)
+            .map(|group| ScalarValue::try_from_array(&averages, group))
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        assert_eq!(actual, expected);
+
+        // The same rows passed through as one state each.
+        let groups = rows.iter().map(|(g, _, _)| *g).collect::<Vec<_>>();
+        let values = dec128(p, s, rows.iter().map(|(_, v, _)| *v).collect())?;
+        let filter = BooleanArray::from(rows.iter().map(|(_, _, f)| *f).collect::<Vec<_>>());
+        let state = new_accumulator().convert_to_state(&[values], Some(&filter))?;
+        let mut merged = new_accumulator();
+        merged.merge_batch(&state, &groups, 4)?;
+        let averages = merged.evaluate(EmitTo::All)?;
+        let actual = (0..4)
+            .map(|group| ScalarValue::try_from_array(&averages, group))
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        assert_eq!(actual, expected);
+        assert_eq!(actual[2], ScalarValue::Decimal128(None, 34, 6));
+        assert_eq!(actual[3], ScalarValue::Decimal128(None, 34, 6));
         Ok(())
     }
 

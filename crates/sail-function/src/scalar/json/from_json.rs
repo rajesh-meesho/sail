@@ -475,15 +475,11 @@ fn append_to_builder(
             scale,
         } => {
             match value {
-                // A DECIMAL cannot hold `NaN` or an infinity.
-                Value::Number(n) if n.is_non_finite() => builder.append_null(),
                 Value::Number(n) => {
-                    let decimal128 = parse_decimal_to_i128(n.text(), *precision, *scale)?;
-                    builder.append_value(decimal128);
+                    builder.append_option(parse_decimal_to_i128(n.text(), *precision, *scale));
                 }
                 Value::String(s) => {
-                    let decimal128 = parse_decimal_to_i128(s, *precision, *scale)?;
-                    builder.append_value(decimal128);
+                    builder.append_option(parse_decimal_to_i128(s, *precision, *scale));
                 }
                 _ => builder.append_null(),
             };
@@ -775,23 +771,11 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
 }
 // SPDX-SnippetEnd
 
-/// Parse a decimal string into an unscaled `i128` value for `Decimal128(precision, scale)`.
-///
-/// Handles integer, fractional, and scientific notation inputs. Fractional digits are
-/// padded or truncated (with rounding) to match the target scale. Validates that the
-/// result fits within the declared precision.
-fn parse_decimal_to_i128(
-    input: &str,
-    precision: u8,
-    scale: i8,
-) -> Result<<Decimal128Type as ArrowPrimitiveType>::Native> {
+/// The unscaled value of a decimal number as a DECIMAL with the given precision and scale,
+/// rounded half up as Spark does. Returns `None` for text that is not a number and for a value
+/// the precision cannot hold.
+fn parse_decimal_to_i128(input: &str, precision: u8, scale: i8) -> Option<i128> {
     let s = input.trim();
-    if s.is_empty() {
-        return Err(DataFusionError::Execution(
-            "Failed to parse decimal: empty string".to_string(),
-        ));
-    }
-
     let (negative, rest) = if let Some(rest) = s.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = s.strip_prefix('+') {
@@ -799,97 +783,61 @@ fn parse_decimal_to_i128(
     } else {
         (false, s)
     };
-
-    // Split off scientific notation exponent (e.g. "1.5e3")
-    let (mantissa, exponent) = if let Some((m, e)) = rest.split_once(['e', 'E']) {
-        let exp: i32 = e.parse().map_err(|err| {
-            DataFusionError::Execution(format!("Failed to parse decimal exponent: {err}"))
-        })?;
-        (m, exp)
-    } else {
-        (rest, 0)
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (rest, 0),
     };
-
-    let (int_part, frac_part) = if let Some((i, f)) = mantissa.split_once('.') {
-        (i, f)
-    } else {
-        (mantissa, "")
-    };
-
-    if int_part.is_empty() && frac_part.is_empty() {
-        return Err(DataFusionError::Execution(
-            "Failed to parse decimal: missing digits".to_string(),
-        ));
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit())
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(DataFusionError::Execution(format!(
-            "Failed to parse decimal: invalid digits in '{input}'"
-        )));
+        return None;
     }
-
-    // effective_scale = number of fractional digits minus the exponent
-    // e.g. "1.23e1" → frac_part.len()=2, exponent=1, effective_scale=1
-    let effective_scale = frac_part.len() as i32 - exponent;
-    let scale_delta = scale as i32 - effective_scale;
-
-    // Combine integer and fractional digits into one coefficient
     let digits = format!("{int_part}{frac_part}");
-    let digits = digits.trim_start_matches('0');
-    let coefficient: i128 = if digits.is_empty() {
-        0
-    } else {
-        digits.parse::<i128>().map_err(|err| {
-            DataFusionError::Execution(format!("Failed to parse decimal coefficient: {err}"))
-        })?
-    };
-
-    // Scale the coefficient to match the target scale
-    let unscaled = if scale_delta >= 0 {
-        coefficient.checked_mul(10_i128.checked_pow(scale_delta as u32).ok_or_else(|| {
-            DataFusionError::Execution("Decimal scaling overflowed i128".to_string())
-        })?)
-    } else {
-        let divisor = 10_i128.checked_pow((-scale_delta) as u32).ok_or_else(|| {
-            DataFusionError::Execution("Decimal scaling overflowed i128".to_string())
-        })?;
-        let quotient = coefficient / divisor;
-        let remainder = coefficient % divisor;
-        // Round half-up
-        if remainder
-            .checked_mul(2)
-            .map(|twice| twice >= divisor)
-            .unwrap_or(true)
-        {
-            quotient.checked_add(1)
+    let digits = digits.trim_start_matches('0').as_bytes();
+    let precision = u32::from(precision.min(38));
+    // The unscaled value is the digits times 10 to the power of `shift`.
+    let shift = exponent
+        .checked_sub(i64::try_from(frac_part.len()).ok()?)?
+        .checked_add(i64::from(scale))?;
+    let parse = |digits: &[u8]| -> Option<i128> {
+        if digits.is_empty() {
+            Some(0)
         } else {
-            Some(quotient)
+            std::str::from_utf8(digits).ok()?.parse().ok()
         }
-    }
-    .ok_or_else(|| DataFusionError::Execution("Decimal scaling overflowed i128".to_string()))?;
-
-    let result = if negative {
-        unscaled.checked_neg().ok_or_else(|| {
-            DataFusionError::Execution("Decimal negation overflowed i128".to_string())
-        })?
-    } else {
-        unscaled
     };
-
-    // Validate precision: count digits in the absolute value
-    let digit_count = if result == 0 {
-        1u32
+    // Leading zeros are trimmed, so a value with more digits than the precision does not fit.
+    let unscaled = if shift >= 0 {
+        if digits.is_empty() {
+            0
+        } else if i64::try_from(digits.len()).ok()?.checked_add(shift)? > i64::from(precision) {
+            return None;
+        } else {
+            parse(digits)?.checked_mul(10_i128.checked_pow(u32::try_from(shift).ok()?)?)?
+        }
     } else {
-        result.unsigned_abs().to_string().len() as u32
+        let dropped = usize::try_from(shift.unsigned_abs()).unwrap_or(usize::MAX);
+        if dropped > digits.len() {
+            0
+        } else {
+            let kept = &digits[..digits.len() - dropped];
+            if kept.len() > precision as usize {
+                return None;
+            }
+            let value = parse(kept)?;
+            if digits[kept.len()] >= b'5' {
+                value + 1
+            } else {
+                value
+            }
+        }
     };
-    if digit_count > precision as u32 {
-        return Err(DataFusionError::Execution(format!(
-            "Decimal value '{input}' exceeds declared precision {precision} and scale {scale}"
-        )));
+    if unscaled.unsigned_abs() >= 10_u128.pow(precision) {
+        return None;
     }
-
-    Ok(result)
+    Some(if negative { -unscaled } else { unscaled })
 }
 
 fn parse_date32(s: &str, options: &FromJsonOptions) -> Option<i32> {
@@ -1115,6 +1063,36 @@ fn find_key_value(options: &MapArray, search_key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_decimal_rounds_half_up_and_is_null_when_it_does_not_fit() {
+        let forty_digits = format!("0.{}", "3".repeat(40));
+        let cases: [(&str, u8, i8, Option<i128>); 16] = [
+            (&forty_digits, 10, 2, Some(33)),
+            ("0.335", 10, 2, Some(34)),
+            ("-0.335", 10, 2, Some(-34)),
+            ("2.5e-1", 10, 1, Some(3)),
+            ("0.004", 10, 2, Some(0)),
+            ("0.005", 10, 2, Some(1)),
+            ("1e-400", 10, 2, Some(0)),
+            ("1e400", 10, 2, None),
+            ("123456.789", 5, 2, None),
+            ("999.995", 5, 2, None),
+            ("999.994", 5, 2, Some(99999)),
+            ("12.345", 10, 2, Some(1235)),
+            ("1e37", 38, 0, Some(10_i128.pow(37))),
+            ("99999999999999999999999999999999999999.5", 38, 0, None),
+            ("x", 10, 2, None),
+            ("1.2.3", 10, 2, None),
+        ];
+        for (text, precision, scale, expected) in cases {
+            assert_eq!(
+                parse_decimal_to_i128(text, precision, scale),
+                expected,
+                "{text} as DECIMAL({precision},{scale})"
+            );
+        }
+    }
 
     #[test]
     fn test_from_json_is_stable() {

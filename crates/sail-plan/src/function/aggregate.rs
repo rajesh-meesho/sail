@@ -81,7 +81,7 @@ fn avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     // and result type `DECIMAL(p + 4, s + 4)` are not bounded at 38 digits, so only a wider
     // DECIMAL uses the NULL-on-overflow average, which does not support DISTINCT.
     let func = match arg_type {
-        Some(DataType::Decimal128(precision, _) | DataType::Decimal256(precision, _))
+        Some(DataType::Decimal128(precision, _))
             if precision > 28
                 && !input.distinct
                 && !input.function_context.plan_config.ansi_mode =>

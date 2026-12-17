@@ -37,6 +37,7 @@ use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
 };
 use crate::function::is_spark_compatible_arrow_fixed_offset;
+use crate::function::scalar::conditional::cast_string_mix_to_spark_strings;
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -576,9 +577,19 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
     vec![
         (
             "array",
-            F::custom(with_timestamp_ntz_coercion(|arguments| {
-                ScalarUDF::from(ArrayFromValues::new()).call(arguments)
-            })),
+            F::custom(|input: ScalarFunctionInput| {
+                let ScalarFunctionInput {
+                    arguments,
+                    function_context,
+                } = input;
+                let arguments = cast_string_mix_to_spark_strings(arguments, &function_context)?;
+                with_timestamp_ntz_coercion(|arguments| {
+                    ScalarUDF::from(ArrayFromValues::new()).call(arguments)
+                })(ScalarFunctionInput {
+                    arguments,
+                    function_context,
+                })
+            }),
         ),
         ("array_append", F::custom(array_append)),
         ("array_compact", F::unary(array_compact)),

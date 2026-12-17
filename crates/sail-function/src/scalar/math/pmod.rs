@@ -77,7 +77,7 @@ impl ScalarUDFImpl for Pmod {
 }
 
 /// Spark returns `a % n` itself when it is not negative, so a remainder of `-0.0` stays
-/// `-0.0`. The native function adds `0.0` to such a remainder, which gives `0.0`.
+/// `-0.0`. The native function treats a remainder of `-0.0` as negative and returns `n % n`.
 fn keep_negative_zero(args: &[ColumnarValue], result: ColumnarValue) -> Result<ColumnarValue> {
     let ColumnarValue::Array(result) = result else {
         return Ok(result);
