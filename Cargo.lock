@@ -7761,6 +7761,7 @@ dependencies = [
  "datafusion-datasource-parquet",
  "datafusion-expr",
  "futures",
+ "hashbrown 0.17.2",
  "lazy_static",
  "log",
  "object_store",

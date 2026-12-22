@@ -12,19 +12,22 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, RecordBatch, RecordBatchOptions, UInt32Array,
     UInt64Array,
 };
-use datafusion::arrow::compute::{cast, interleave_record_batch, take_arrays, take_record_batch};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
-use datafusion::arrow::row::{RowConverter, Rows, SortField};
+use datafusion::arrow::compute::{
+    cast, interleave, interleave_record_batch, take_arrays, take_record_batch,
+};
+use datafusion::arrow::datatypes::{
+    ArrowNativeTypeOp, DataType, Field, FieldRef, Schema, SchemaRef,
+};
+use datafusion::arrow::downcast_primitive_array;
+use datafusion::arrow::row::{RowConverter, SortField};
+use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::EmitTo;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
-use datafusion::physical_plan::aggregates::order::GroupClustering;
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput,
@@ -38,6 +41,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::{Result, internal_datafusion_err, plan_err};
 use futures::{Stream, StreamExt};
+use hashbrown::HashTable;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 /// Where the operator runs relative to the repartitioning on the keys.
@@ -83,9 +87,9 @@ pub const MIN_SPILL_BYTES: usize = 16 * MIN_SPILL_BATCH_BYTES;
 /// by `order`, the one read first is kept.
 ///
 /// The final operator outputs the kept rows when its input ends, in no particular order.
-/// When they do not fit in memory, it writes them to disk sorted by key and starts again,
-/// and at the end merges what it wrote. With a row number field it appends that column,
-/// holding 1 for every row.
+/// When they do not fit in memory, it writes them to disk sorted by the hash of the key and
+/// then the key, starts again, and at the end merges what it wrote. With a row number field
+/// it appends that column, holding 1 for every row.
 #[derive(Debug, Clone)]
 pub struct FirstRowPerKeyExec {
     input: Arc<dyn ExecutionPlan>,
@@ -397,12 +401,81 @@ struct RowRef {
 /// A key whose first row is in the batch being read, at this row.
 const CURRENT: u32 = u32::MAX;
 
+/// A key: the hash of its values and the row it keeps.
+#[derive(Debug, Clone, Copy)]
+struct Group {
+    hash: u64,
+    best: RowRef,
+}
+
+/// Hashes the key values, with a seed of its own so that the hashes do not follow the
+/// hashes the rows were partitioned by.
+const KEY_HASH_STATE: RandomState = RandomState::with_seed(0x2545_F491_4F6C_DD1D);
+
+/// Compaction starts once the stored rows that are not kept outnumber the kept rows by this
+/// many, and copies the kept rows into slots of about this many rows.
+const COMPACT_ROWS: usize = 8192;
+
+/// The encoded order values of the rows of a slot, which compare as bytes. Values of one
+/// width are stored without offsets.
+struct OrderValues {
+    data: Vec<u8>,
+    layout: OrderLayout,
+}
+
+enum OrderLayout {
+    /// Every value has this many bytes.
+    Fixed(usize),
+    /// The end of each value in the data.
+    Variable(Vec<usize>),
+}
+
+impl OrderValues {
+    fn new(values: &[&[u8]]) -> Self {
+        let width = values.first().map_or(0, |value| value.len());
+        let fixed = values.iter().all(|value| value.len() == width);
+        let mut data = Vec::with_capacity(values.iter().map(|value| value.len()).sum());
+        let mut ends = Vec::with_capacity(if fixed { 0 } else { values.len() });
+        for value in values {
+            data.extend_from_slice(value);
+            if !fixed {
+                ends.push(data.len());
+            }
+        }
+        let layout = if fixed {
+            OrderLayout::Fixed(width)
+        } else {
+            OrderLayout::Variable(ends)
+        };
+        Self { data, layout }
+    }
+
+    fn get(&self, row: usize) -> &[u8] {
+        match &self.layout {
+            OrderLayout::Fixed(width) => &self.data[row * width..(row + 1) * width],
+            OrderLayout::Variable(ends) => {
+                let start = if row == 0 { 0 } else { ends[row - 1] };
+                &self.data[start..ends[row]]
+            }
+        }
+    }
+
+    fn size(&self) -> usize {
+        let ends = match &self.layout {
+            OrderLayout::Fixed(_) => 0,
+            OrderLayout::Variable(ends) => ends.capacity() * size_of::<usize>(),
+        };
+        self.data.capacity() + ends
+    }
+}
+
 /// Rows stored from one input batch, with their encoded order values. A batch in which
 /// most rows are the first row of their key is stored whole, so some of its rows may not
-/// be kept.
+/// be kept. The batch holds the input columns, then the compared key values that are not
+/// input columns.
 struct Slot {
     batch: RecordBatch,
-    order: Rows,
+    order: OrderValues,
     /// The rows of the slot that are the first row of their key.
     live: usize,
     /// The memory the slot holds.
@@ -410,7 +483,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(batch: RecordBatch, order: Rows, live: usize) -> Result<Self> {
+    fn new(batch: RecordBatch, order: OrderValues, live: usize) -> Result<Self> {
         let (batch, size) = compacted(batch)?;
         Ok(Self {
             batch,
@@ -421,13 +494,197 @@ impl Slot {
     }
 }
 
+/// The values keys are hashed and compared by, and the columns of the stored rows that
+/// hold them.
+struct KeyLayout {
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+    /// Set when a key has a type whose values are not compared directly. All keys are then
+    /// compared by one binary value that encodes them.
+    encoder: Option<RowConverter>,
+    /// The column of a stored batch that holds each compared value.
+    columns: Vec<usize>,
+    /// The compared values that are not input columns, which a stored batch holds after
+    /// the input columns.
+    appended: Vec<usize>,
+    stored_schema: SchemaRef,
+}
+
+impl KeyLayout {
+    fn try_new(exprs: Vec<Arc<dyn PhysicalExpr>>, input_schema: &SchemaRef) -> Result<Self> {
+        let width = input_schema.fields().len();
+        let types = exprs
+            .iter()
+            .map(|expr| expr.data_type(input_schema))
+            .collect::<Result<Vec<_>>>()?;
+        let mut fields = input_schema.fields().to_vec();
+        let mut columns = vec![];
+        let mut appended = vec![];
+        let encoder = if types.iter().all(compares_directly) {
+            for (i, (expr, data_type)) in exprs.iter().zip(&types).enumerate() {
+                match expr.downcast_ref::<Column>() {
+                    Some(column) if column.index() < width => columns.push(column.index()),
+                    _ => {
+                        columns.push(fields.len());
+                        appended.push(i);
+                        fields.push(Arc::new(Field::new(
+                            format!("__first_row_key_{i}"),
+                            data_type.clone(),
+                            true,
+                        )));
+                    }
+                }
+            }
+            None
+        } else {
+            columns.push(fields.len());
+            appended.push(0);
+            fields.push(Arc::new(Field::new(
+                "__first_row_key",
+                DataType::Binary,
+                false,
+            )));
+            Some(RowConverter::new(
+                types.into_iter().map(SortField::new).collect(),
+            )?)
+        };
+        let stored_schema = if appended.is_empty() {
+            Arc::clone(input_schema)
+        } else {
+            Arc::new(Schema::new(fields))
+        };
+        Ok(Self {
+            exprs,
+            encoder,
+            columns,
+            appended,
+            stored_schema,
+        })
+    }
+
+    /// The values the keys of the rows of `batch` are hashed and compared by.
+    fn compared(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let keys = evaluate(&self.exprs, batch)?;
+        match &self.encoder {
+            None => Ok(keys),
+            Some(encoder) => {
+                let rows = encoder.convert_columns(&keys)?;
+                Ok(vec![Arc::new(BinaryArray::from_iter_values(rows.iter()))])
+            }
+        }
+    }
+
+    /// The batch with the compared values that are not input columns after its columns.
+    fn stored(&self, batch: &RecordBatch, compared: &[ArrayRef]) -> Result<RecordBatch> {
+        if self.appended.is_empty() {
+            return Ok(batch.clone());
+        }
+        let mut columns = batch.columns().to_vec();
+        columns.extend(self.appended.iter().map(|&i| Arc::clone(&compared[i])));
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.stored_schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?)
+    }
+}
+
+/// Whether values of the type are compared one by one, as [`value_eq`] does.
+fn compares_directly(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Null
+                | DataType::Boolean
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+        )
+}
+
+/// Whether row `i` of `a` and row `j` of `b`, arrays of one type that compares directly,
+/// hold the same value. Nulls are the same as each other, and floating-point values are
+/// the same when their bits are, as they are hashed.
+fn value_eq(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> bool {
+    fn both<T>(a: Option<T>, b: Option<T>, eq: impl FnOnce(T, T) -> bool) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => eq(a, b),
+            _ => false,
+        }
+    }
+    match (a.is_valid(i), b.is_valid(j)) {
+        (true, true) => {}
+        (false, false) => return true,
+        _ => return false,
+    }
+    downcast_primitive_array!(
+        a => both(Some(a), b.as_any().downcast_ref(), |a, b| a.value(i).is_eq(b.value(j))),
+        DataType::Null => true,
+        DataType::Boolean => both(a.as_boolean_opt(), b.as_boolean_opt(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::Utf8 => both(a.as_string_opt::<i32>(), b.as_string_opt::<i32>(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::LargeUtf8 => both(a.as_string_opt::<i64>(), b.as_string_opt::<i64>(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::Utf8View => both(a.as_string_view_opt(), b.as_string_view_opt(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::Binary => both(a.as_binary_opt::<i32>(), b.as_binary_opt::<i32>(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::LargeBinary => both(a.as_binary_opt::<i64>(), b.as_binary_opt::<i64>(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::BinaryView => both(a.as_binary_view_opt(), b.as_binary_view_opt(), |a, b| {
+            a.value(i) == b.value(j)
+        }),
+        DataType::FixedSizeBinary(_) => both(
+            a.as_fixed_size_binary_opt(),
+            b.as_fixed_size_binary_opt(),
+            |a, b| a.value(i) == b.value(j)
+        ),
+        _ => false,
+    )
+}
+
+/// Whether row `i` of the compared values `keys` of the batch being read has the key of
+/// the row `best`, or `None` when the slot of `best` is missing.
+fn same_key(
+    keys: &[ArrayRef],
+    i: usize,
+    best: RowRef,
+    slots: &[Option<Slot>],
+    columns: &[usize],
+) -> Option<bool> {
+    let j = best.row as usize;
+    if best.slot == CURRENT {
+        return Some(
+            keys.iter()
+                .all(|key| value_eq(key.as_ref(), i, key.as_ref(), j)),
+        );
+    }
+    let slot = slots.get(best.slot as usize)?.as_ref()?;
+    Some(
+        keys.iter()
+            .zip(columns)
+            .all(|(key, &c)| value_eq(key.as_ref(), i, slot.batch.column(c).as_ref(), j)),
+    )
+}
+
 struct FirstRows {
-    keys: Vec<Arc<dyn PhysicalExpr>>,
+    input_schema: SchemaRef,
+    layout: KeyLayout,
     order: Vec<Arc<dyn PhysicalExpr>>,
-    group_values: Box<dyn GroupValues>,
-    groups: Vec<usize>,
-    /// The kept row of each key, by the key's group index.
-    best: Vec<RowRef>,
+    /// The index of each key in `groups`, by the hash of the key.
+    table: HashTable<u32>,
+    /// The keys, in the order they were first read.
+    groups: Vec<Group>,
     slots: Vec<Option<Slot>>,
     /// Slots that are empty.
     free: Vec<usize>,
@@ -438,51 +695,51 @@ struct FirstRows {
     /// The memory of all slots.
     stored_size: usize,
     order_converter: RowConverter,
+    /// Encodes the compared key values of the rows written to disk, the same way for
+    /// every file.
+    key_converter: RowConverter,
     reservation: MemoryReservation,
-    /// Whether the rows can be written to disk, which needs memory for the sorted keys.
+    /// Whether the rows can be written to disk, which needs memory to sort the keys.
     can_spill: bool,
-    /// Encodes the keys of the rows written to disk, the same way for every file.
-    key_converter: Option<RowConverter>,
+    /// The hash and the key of each row of the batch being read.
+    hashes: Vec<u64>,
+    row_groups: Vec<u32>,
 }
 
 impl FirstRows {
     fn try_new(
         keys: Vec<Arc<dyn PhysicalExpr>>,
         order: &LexOrdering,
-        input_schema: &Schema,
+        input_schema: &SchemaRef,
         reservation: MemoryReservation,
         can_spill: bool,
     ) -> Result<Self> {
-        let key_fields = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| {
-                Ok(Field::new(
-                    format!("key_{i}"),
-                    key.data_type(input_schema)?,
-                    key.nullable(input_schema)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let layout = KeyLayout::try_new(keys, input_schema)?;
+        let key_converter = RowConverter::new(
+            layout
+                .columns
+                .iter()
+                .map(|&c| SortField::new(layout.stored_schema.field(c).data_type().clone()))
+                .collect(),
+        )?;
         let order_fields = order_fields(order, input_schema)?;
         Ok(Self {
-            keys,
+            input_schema: Arc::clone(input_schema),
+            layout,
             order: order.iter().map(|sort| Arc::clone(&sort.expr)).collect(),
-            group_values: new_group_values(
-                Arc::new(Schema::new(key_fields)),
-                &GroupClustering::None,
-            )?,
+            table: HashTable::new(),
             groups: vec![],
-            best: vec![],
             slots: vec![],
             free: vec![],
             dead: vec![],
             stored_rows: 0,
             stored_size: 0,
             order_converter: RowConverter::new(order_fields)?,
+            key_converter,
             reservation,
             can_spill,
-            key_converter: None,
+            hashes: vec![],
+            row_groups: vec![],
         })
     }
 
@@ -493,67 +750,95 @@ impl FirstRows {
         if num_rows == 0 {
             return Ok(());
         }
-        let keys = evaluate(&self.keys, batch)?;
+        let keys = self.layout.compared(batch)?;
         let order = evaluate(&self.order, batch)?;
-        self.group_values.intern(&keys, &mut self.groups)?;
         let rows = self.order_converter.convert_columns(&order)?;
+        self.hashes.clear();
+        self.hashes.resize(num_rows, 0);
+        create_hashes(&keys, &KEY_HASH_STATE, &mut self.hashes)?;
+        self.row_groups.clear();
 
-        let first_new_group = self.best.len();
-        self.best.resize(
-            self.group_values.len(),
-            RowRef {
-                slot: CURRENT,
-                row: u32::MAX,
-            },
-        );
-        // Groups first seen in this batch start with no row; `u32::MAX` marks that.
-        for (i, &group) in self.groups.iter().enumerate() {
-            let best = self.best[group];
-            let replace = if best.slot == CURRENT {
-                best.row == u32::MAX || rows.row(i) < rows.row(best.row as usize)
-            } else {
-                let slot = self.slots[best.slot as usize]
-                    .as_ref()
-                    .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
-                rows.row(i) < slot.order.row(best.row as usize)
-            };
-            if replace {
-                if best.slot != CURRENT {
-                    let slot = self.slots[best.slot as usize]
-                        .as_mut()
-                        .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
-                    slot.live -= 1;
-                    if slot.live == 0 {
-                        self.dead.push(best.slot as usize);
-                    }
-                }
-                self.best[group] = RowRef {
-                    slot: CURRENT,
-                    row: i as u32,
-                };
+        let Self {
+            layout,
+            table,
+            groups,
+            slots,
+            dead,
+            hashes,
+            row_groups,
+            ..
+        } = self;
+        for (i, &hash) in hashes.iter().enumerate() {
+            let mut missing = false;
+            let found = table
+                .find(hash, |&g| {
+                    let group = &groups[g as usize];
+                    group.hash == hash
+                        && same_key(&keys, i, group.best, &slots[..], &layout.columns)
+                            .unwrap_or_else(|| {
+                                missing = true;
+                                false
+                            })
+                })
+                .copied();
+            if missing {
+                return Err(internal_datafusion_err!("missing first-row slot"));
             }
+            let row = RowRef {
+                slot: CURRENT,
+                row: i as u32,
+            };
+            let g = match found {
+                Some(g) => {
+                    let best = groups[g as usize].best;
+                    let replace = if best.slot == CURRENT {
+                        rows.row(i) < rows.row(best.row as usize)
+                    } else {
+                        let slot = slots[best.slot as usize]
+                            .as_ref()
+                            .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
+                        rows.row(i).data() < slot.order.get(best.row as usize)
+                    };
+                    if replace {
+                        if best.slot != CURRENT {
+                            let slot = slots[best.slot as usize].as_mut().ok_or_else(|| {
+                                internal_datafusion_err!("missing first-row slot")
+                            })?;
+                            slot.live -= 1;
+                            if slot.live == 0 {
+                                dead.push(best.slot as usize);
+                            }
+                        }
+                        groups[g as usize].best = row;
+                    }
+                    g
+                }
+                None => {
+                    let g = u32::try_from(groups.len())
+                        .map_err(|_| internal_datafusion_err!("too many first-row keys"))?;
+                    groups.push(Group { hash, best: row });
+                    table.insert_unique(hash, g, |&g| groups[g as usize].hash);
+                    g
+                }
+            };
+            row_groups.push(g);
         }
-        debug_assert!(
-            self.best[first_new_group..]
-                .iter()
-                .all(|b| b.row != u32::MAX)
-        );
 
         // Store the rows of this batch that are the first row of their key: the whole
         // batch when they are at least half of it and it holds no buffers of other rows, or
         // else a copy of just those rows.
-        let is_kept = |(i, &group): (usize, &usize), best: &[RowRef]| {
-            best[group]
+        let is_kept = |i: usize, g: u32, groups: &[Group]| {
+            groups[g as usize].best
                 == RowRef {
                     slot: CURRENT,
                     row: i as u32,
                 }
         };
         let kept = self
-            .groups
+            .row_groups
             .iter()
             .enumerate()
-            .filter(|&row| is_kept(row, &self.best))
+            .filter(|&(i, &g)| is_kept(i, g, &self.groups))
             .count();
         self.drop_dead_slots();
         if kept == 0 {
@@ -562,10 +847,10 @@ impl FirstRows {
         let whole = 2 * kept >= num_rows && !holds_unused_buffers(batch);
         let slot_index = self.free_slot();
         let mut indices = Vec::with_capacity(if whole { 0 } else { kept });
-        for (i, &group) in self.groups.iter().enumerate() {
-            if is_kept((i, &group), &self.best) {
+        for (i, &g) in self.row_groups.iter().enumerate() {
+            if is_kept(i, g, &self.groups) {
                 let row = if whole { i } else { indices.len() };
-                self.best[group] = RowRef {
+                self.groups[g as usize].best = RowRef {
                     slot: slot_index as u32,
                     row: row as u32,
                 };
@@ -574,23 +859,32 @@ impl FirstRows {
                 }
             }
         }
+        let stored = self.layout.stored(batch, &keys)?;
         let slot = if whole {
-            Slot::new(batch.clone(), rows, kept)?
+            let values = (0..num_rows)
+                .map(|i| rows.row(i).data())
+                .collect::<Vec<_>>();
+            Slot::new(stored, OrderValues::new(&values), kept)?
         } else {
-            let stored = take_record_batch(batch, &UInt32Array::from(indices.clone()))?;
-            let mut order = self
-                .order_converter
-                .empty_rows(kept, kept * rows.row(0).as_ref().len());
-            for &i in &indices {
-                order.push(rows.row(i as usize));
-            }
-            Slot::new(stored, order, kept)?
+            let values = indices
+                .iter()
+                .map(|&i| rows.row(i as usize).data())
+                .collect::<Vec<_>>();
+            let stored = take_record_batch(&stored, &UInt32Array::from(indices))?;
+            Slot::new(stored, OrderValues::new(&values), kept)?
         };
         self.stored_rows += slot.batch.num_rows();
         self.stored_size += slot.size;
         self.slots[slot_index] = Some(slot);
         self.update_reservation()?;
         self.compact_slots_if_sparse()
+    }
+
+    fn slot(&self, index: u32) -> Result<&Slot> {
+        self.slots
+            .get(index as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))
     }
 
     fn free_slot(&mut self) -> usize {
@@ -615,72 +909,105 @@ impl FirstRows {
 
     /// Drops all rows and keys, keeping the expressions.
     fn clear(&mut self) {
-        self.group_values.clear_shrink(0);
+        self.table = HashTable::new();
         self.groups = vec![];
-        self.best = vec![];
         self.slots = vec![];
         self.free = vec![];
         self.dead = vec![];
+        self.hashes = vec![];
+        self.row_groups = vec![];
         self.stored_rows = 0;
         self.stored_size = 0;
         self.reservation.free();
     }
 
-    /// Copies the kept rows into new slots when the stored rows are more than twice the
-    /// kept rows, so that rows no longer kept do not hold memory.
+    /// Copies the kept rows into new slots when the stored rows that are not kept
+    /// outnumber the kept rows, so that rows no longer kept do not hold memory. The slots
+    /// are copied in turn, and each is dropped once its kept rows are copied.
     fn compact_slots_if_sparse(&mut self) -> Result<()> {
-        let live = self.best.len();
-        if self.stored_rows <= 2 * live + 8192 {
+        let live = self.groups.len();
+        if self.stored_rows <= 2 * live + COMPACT_ROWS {
             return Ok(());
         }
-        // The copy is made while the stored rows are still held.
-        self.reservation
-            .try_grow(self.stored_size / self.stored_rows * live)?;
-        let slots = std::mem::take(&mut self.slots);
-        let batches = slots
+        let slot_count = self.slots.len();
+        // Each copy is made while the slots it is copied from are held. It holds fewer than
+        // `COMPACT_ROWS` kept rows plus the kept rows of one slot.
+        let largest = self
+            .slots
             .iter()
-            .map(|s| s.as_ref().map(|s| &s.batch))
-            .collect::<Vec<_>>();
+            .flatten()
+            .map(|s| s.live)
+            .max()
+            .unwrap_or(0);
+        let row_bytes = self.stored_size / self.stored_rows.max(1) + 1;
+        self.reservation.try_grow(
+            (COMPACT_ROWS + largest) * row_bytes
+                + live * size_of::<u32>()
+                + 2 * (slot_count + 1) * size_of::<usize>(),
+        )?;
+
+        // The keys by the slot of their kept row.
+        let mut starts = vec![0usize; slot_count + 1];
+        for group in &self.groups {
+            let start = starts
+                .get_mut(group.best.slot as usize + 1)
+                .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
+            *start += 1;
+        }
+        for s in 0..slot_count {
+            starts[s + 1] += starts[s];
+        }
+        let mut by_slot = vec![0u32; live];
+        let mut next = starts[..slot_count].to_vec();
+        for (g, group) in self.groups.iter().enumerate() {
+            let s = group.best.slot as usize;
+            by_slot[next[s]] = g as u32;
+            next[s] += 1;
+        }
+        drop(next);
+
+        let mut old = std::mem::take(&mut self.slots);
         let mut new_slots = Vec::new();
-        for chunk_start in (0..self.best.len()).step_by(8192) {
-            let chunk = &mut self.best[chunk_start..(chunk_start + 8192).min(live)];
-            let mut source_batches = Vec::new();
-            let mut source_of_slot = vec![usize::MAX; batches.len()];
-            let mut indices = Vec::with_capacity(chunk.len());
-            let mut order_rows = None::<Rows>;
-            for best in chunk.iter() {
-                let slot = best.slot as usize;
-                let batch = batches[slot]
-                    .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
-                if source_of_slot[slot] == usize::MAX {
-                    source_of_slot[slot] = source_batches.len();
-                    source_batches.push(batch);
+        let mut first = 0;
+        for s in 0..slot_count {
+            let (begin, end) = (starts[first], starts[s + 1]);
+            if end - begin < COMPACT_ROWS && s + 1 < slot_count {
+                continue;
+            }
+            if end > begin {
+                let chunk = &by_slot[begin..end];
+                let mut batches = Vec::new();
+                let mut source_of_slot = vec![usize::MAX; s + 1 - first];
+                let mut indices = Vec::with_capacity(chunk.len());
+                let mut order = Vec::with_capacity(chunk.len());
+                for &g in chunk {
+                    let best = self.groups[g as usize].best;
+                    let local = best.slot as usize - first;
+                    let slot = old[best.slot as usize]
+                        .as_ref()
+                        .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
+                    if source_of_slot[local] == usize::MAX {
+                        source_of_slot[local] = batches.len();
+                        batches.push(&slot.batch);
+                    }
+                    indices.push((source_of_slot[local], best.row as usize));
+                    order.push(slot.order.get(best.row as usize));
                 }
-                indices.push((source_of_slot[slot], best.row as usize));
-                let rows = &slots[slot]
-                    .as_ref()
-                    .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?
-                    .order;
-                let row = rows.row(best.row as usize);
-                order_rows
-                    .get_or_insert_with(|| {
-                        self.order_converter
-                            .empty_rows(chunk.len(), chunk.len() * row.as_ref().len())
-                    })
-                    .push(row);
+                let batch = interleave_record_batch(&batches, &indices)?;
+                let slot = Slot::new(batch, OrderValues::new(&order), chunk.len())?;
+                let index = new_slots.len() as u32;
+                for (row, &g) in chunk.iter().enumerate() {
+                    self.groups[g as usize].best = RowRef {
+                        slot: index,
+                        row: row as u32,
+                    };
+                }
+                new_slots.push(Some(slot));
             }
-            let batch = interleave_record_batch(&source_batches, &indices)?;
-            let slot_index = new_slots.len() as u32;
-            for (row, best) in chunk.iter_mut().enumerate() {
-                *best = RowRef {
-                    slot: slot_index,
-                    row: row as u32,
-                };
+            for slot in &mut old[first..=s] {
+                *slot = None;
             }
-            let order =
-                order_rows.ok_or_else(|| internal_datafusion_err!("empty first-row chunk"))?;
-            let live = batch.num_rows();
-            new_slots.push(Some(Slot::new(batch, order, live)?));
+            first = s + 1;
         }
         self.stored_rows = live;
         self.stored_size = new_slots.iter().flatten().map(|s| s.size).sum();
@@ -691,17 +1018,18 @@ impl FirstRows {
     }
 
     fn memory_size(&self) -> usize {
-        // Writing the rows to disk encodes the keys and sorts the key indices, so that
-        // memory is reserved while the rows are held.
+        // Writing the rows to disk sorts the keys, so that memory is reserved while the
+        // rows are held.
         let spill = if self.can_spill {
-            self.group_values.size() + self.best.len() * size_of::<usize>()
+            self.groups.len() * size_of::<u32>()
         } else {
             0
         };
         self.stored_size
-            + self.group_values.size()
-            + self.best.capacity() * size_of::<RowRef>()
-            + self.groups.capacity() * size_of::<usize>()
+            + self.table.allocation_size()
+            + self.groups.capacity() * size_of::<Group>()
+            + self.hashes.capacity() * size_of::<u64>()
+            + self.row_groups.capacity() * size_of::<u32>()
             + spill
     }
 
@@ -709,61 +1037,86 @@ impl FirstRows {
         self.reservation.try_resize(self.memory_size())
     }
 
-    /// The kept rows of the keys in `groups`, in that order.
-    fn gather(&self, groups: &[usize]) -> Result<RecordBatch> {
-        let batches = self
-            .slots
-            .iter()
-            .map(|s| s.as_ref().map(|s| &s.batch))
-            .collect::<Vec<_>>();
-        let mut source_batches = Vec::new();
-        let mut source_of_slot = vec![usize::MAX; batches.len()];
+    /// The values of `columns` of the stored batches in the kept rows of `groups`.
+    fn gather_columns(&self, groups: &[u32], columns: &[usize]) -> Result<Vec<ArrayRef>> {
+        let mut batches = Vec::new();
+        let mut source_of_slot = vec![usize::MAX; self.slots.len()];
         let mut indices = Vec::with_capacity(groups.len());
-        for &group in groups {
-            let best = self.best[group];
-            let slot = best.slot as usize;
-            let batch =
-                batches[slot].ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
-            if source_of_slot[slot] == usize::MAX {
-                source_of_slot[slot] = source_batches.len();
-                source_batches.push(batch);
+        for &g in groups {
+            let best = self.groups[g as usize].best;
+            let batch = &self.slot(best.slot)?.batch;
+            let source = &mut source_of_slot[best.slot as usize];
+            if *source == usize::MAX {
+                *source = batches.len();
+                batches.push(batch);
             }
-            indices.push((source_of_slot[slot], best.row as usize));
+            indices.push((*source, best.row as usize));
         }
-        Ok(interleave_record_batch(&source_batches, &indices)?)
+        columns
+            .iter()
+            .map(|&c| {
+                let arrays = batches
+                    .iter()
+                    .map(|batch| batch.column(c).as_ref())
+                    .collect::<Vec<_>>();
+                Ok(interleave(&arrays, &indices)?)
+            })
+            .collect()
+    }
+
+    /// The kept rows of the keys in `groups`, in that order.
+    fn gather(&self, groups: &[u32]) -> Result<RecordBatch> {
+        let columns = (0..self.input_schema.fields().len()).collect::<Vec<_>>();
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.input_schema),
+            self.gather_columns(groups, &columns)?,
+            &RecordBatchOptions::new().with_row_count(Some(groups.len())),
+        )?)
     }
 
     /// Takes up to `batch_size` kept rows, starting at key `start`, in key order.
     fn output(&self, start: usize, batch_size: usize, schema: &SchemaRef) -> Result<RecordBatch> {
-        let end = (start + batch_size).min(self.best.len());
-        let groups = (start..end).collect::<Vec<_>>();
+        let end = (start + batch_size).min(self.groups.len());
+        let groups = (start as u32..end as u32).collect::<Vec<_>>();
         with_row_number(self.gather(&groups)?, schema)
     }
 
-    /// Writes the kept rows to a new file sorted by their encoded keys, with the encoded
-    /// key and order values as two more columns, and drops all rows and keys.
-    fn spill(&mut self, manager: &SpillManager, batch_size: usize) -> Result<Option<SpilledRun>> {
-        let keys = self.group_values.emit(EmitTo::All)?;
-        let key_converter = match &mut self.key_converter {
-            Some(converter) => converter,
-            None => self.key_converter.insert(RowConverter::new(
-                keys.iter()
-                    .map(|key| SortField::new(key.data_type().clone()))
-                    .collect(),
-            )?),
-        };
-        let key_rows = key_converter.convert_columns(&keys)?;
-        drop(keys);
-        if key_rows.num_rows() != self.best.len() {
-            return Err(internal_datafusion_err!(
-                "{} keys for {} kept rows",
-                key_rows.num_rows(),
-                self.best.len()
-            ));
-        }
-        let mut groups = (0..self.best.len()).collect::<Vec<_>>();
-        groups.sort_unstable_by(|&a, &b| key_rows.row(a).cmp(&key_rows.row(b)));
+    /// The keys of `groups` encoded as bytes that are equal only for equal keys.
+    fn encoded_keys(&self, groups: &[u32]) -> Result<BinaryArray> {
+        let keys = self.gather_columns(groups, &self.layout.columns)?;
+        let rows = self.key_converter.convert_columns(&keys)?;
+        Ok(BinaryArray::from_iter_values(rows.iter()))
+    }
 
+    /// The keys in the order of a file written to disk: by hash, then by encoded key.
+    fn run_order(&self) -> Result<Vec<u32>> {
+        let mut order = (0..self.groups.len() as u32).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&g| self.groups[g as usize].hash);
+        let mut start = 0;
+        while start < order.len() {
+            let hash = self.groups[order[start] as usize].hash;
+            let end = start
+                + order[start..]
+                    .iter()
+                    .take_while(|&&g| self.groups[g as usize].hash == hash)
+                    .count();
+            if end - start > 1 {
+                let keys = self.encoded_keys(&order[start..end])?;
+                let mut tied = (0..end - start).collect::<Vec<_>>();
+                tied.sort_unstable_by(|&a, &b| keys.value(a).cmp(keys.value(b)));
+                let groups = tied.iter().map(|&k| order[start + k]).collect::<Vec<_>>();
+                order[start..end].copy_from_slice(&groups);
+            }
+            start = end;
+        }
+        Ok(order)
+    }
+
+    /// Writes the kept rows to a new file in [`Self::run_order`], with the hash, the
+    /// encoded key and the encoded order of each as three more columns, and drops all rows
+    /// and keys.
+    fn spill(&mut self, manager: &SpillManager, batch_size: usize) -> Result<Option<SpilledRun>> {
+        let keys = self.run_order()?;
         let row_bytes = self.stored_size / self.stored_rows.max(1) + 1;
         let least_bytes = (manager.schema().fields().len() * SPILL_BATCH_BYTES_PER_COLUMN)
             .clamp(MIN_SPILL_BATCH_BYTES, MAX_SPILL_BATCH_BYTES);
@@ -772,20 +1125,18 @@ impl FirstRows {
         let chunk_rows = (batch_bytes / row_bytes).clamp(1, batch_size.max(1));
         let mut file = manager.create_in_progress_file("FirstRowPerKeyExec")?;
         let mut max_record_batch_memory = 0;
-        for chunk in groups.chunks(chunk_rows) {
+        for chunk in keys.chunks(chunk_rows) {
             let batch = self.gather(chunk)?;
             let mut order = Vec::with_capacity(chunk.len());
-            for &group in chunk {
-                let best = self.best[group];
-                let slot = self.slots[best.slot as usize]
-                    .as_ref()
-                    .ok_or_else(|| internal_datafusion_err!("missing first-row slot"))?;
-                order.push(slot.order.row(best.row as usize));
+            for &g in chunk {
+                let best = self.groups[g as usize].best;
+                order.push(self.slot(best.slot)?.order.get(best.row as usize));
             }
             let mut columns = batch.columns().to_vec();
-            columns.push(Arc::new(BinaryArray::from_iter_values(
-                chunk.iter().map(|&group| key_rows.row(group)),
+            columns.push(Arc::new(UInt64Array::from_iter_values(
+                chunk.iter().map(|&g| self.groups[g as usize].hash),
             )));
+            columns.push(Arc::new(self.encoded_keys(chunk)?));
             columns.push(Arc::new(BinaryArray::from_iter_values(order)));
             let (batch, size) = compacted(RecordBatch::try_new_with_options(
                 Arc::clone(manager.schema()),
@@ -808,7 +1159,8 @@ impl FirstRows {
     }
 }
 
-/// A file of kept rows sorted by key, with how its batches were cut.
+/// A file of kept rows sorted by the hash of their key, then by key, with how its batches
+/// were cut.
 struct SpilledRun {
     file: SortedSpillFile,
     batch_rows: usize,
@@ -848,10 +1200,15 @@ fn with_row_number(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch
     )?)
 }
 
-/// The schema of the rows written to disk: the input's fields, then the encoded key and
-/// the encoded order of each row.
+/// The schema of the rows written to disk: the input's fields, then the hash of the key,
+/// the encoded key and the encoded order of each row.
 fn run_schema(input_schema: &Schema) -> SchemaRef {
     let mut fields = input_schema.fields().to_vec();
+    fields.push(Arc::new(Field::new(
+        "__first_row_hash",
+        DataType::UInt64,
+        false,
+    )));
     fields.push(Arc::new(Field::new(
         "__first_row_key",
         DataType::Binary,
@@ -1029,7 +1386,7 @@ impl FirstRowStream {
         }
         if !self.probed && self.input_rows >= limits.probe_rows {
             self.probed = true;
-            let keys = self.earlier_keys + self.state.best.len();
+            let keys = self.earlier_keys + self.state.groups.len();
             if keys as f64 >= limits.probe_ratio * self.input_rows as f64 {
                 return Ok(Some(AfterOutput::PassThrough));
             }
@@ -1071,7 +1428,7 @@ impl FirstRowStream {
 
     /// Starts merging the files, after writing the held rows to the last one.
     fn merge(&mut self) -> Result<SendableRecordBatchStream> {
-        if !self.state.best.is_empty() {
+        if !self.state.groups.is_empty() {
             self.spill()?;
         }
         let Runs {
@@ -1085,7 +1442,7 @@ impl FirstRowStream {
             .take()
             .ok_or_else(|| internal_datafusion_err!("no first-row files to merge"))?;
         let fields = self.run_schema.fields().len();
-        let ordering = LexOrdering::new([fields - 2, fields - 1].map(|index| {
+        let ordering = LexOrdering::new([fields - 3, fields - 2, fields - 1].map(|index| {
             PhysicalSortExpr::new_default(Arc::new(Column::new(
                 self.run_schema.field(index).name(),
                 index,
@@ -1125,7 +1482,7 @@ impl FirstRowStream {
             return Ok(None);
         }
         let columns = take_arrays(
-            &batch.columns()[..fields - 2],
+            &batch.columns()[..fields - 3],
             &UInt32Array::from(indices),
             None,
         )?;
@@ -1161,7 +1518,7 @@ impl Stream for FirstRowStream {
                         timer.done();
                         match next {
                             Ok(Some(then)) => {
-                                this.earlier_keys += this.state.best.len();
+                                this.earlier_keys += this.state.groups.len();
                                 this.phase = Phase::Outputting { next: 0, then };
                             }
                             Ok(None) => {}
@@ -1213,7 +1570,7 @@ impl Stream for FirstRowStream {
                     }
                 }
                 Phase::Outputting { next, then } => {
-                    if next < this.state.best.len() {
+                    if next < this.state.groups.len() {
                         let elapsed = this.baseline.elapsed_compute().clone();
                         let timer = elapsed.timer();
                         let batch = this.state.output(next, this.batch_size, &this.schema);
@@ -1497,15 +1854,126 @@ mod tests {
                 slots.iter().map(|s| s.size).sum::<usize>()
             );
             assert!(slots.iter().all(|s| s.live > 0));
-            assert!(state.stored_rows <= 2 * state.best.len() + 8192);
+            assert!(state.stored_rows <= 2 * state.groups.len() + COMPACT_ROWS);
             assert!(state.reservation.size() >= state.stored_size);
         }
         assert!(reclaimed, "no stored rows were released");
-        let output = (0..state.best.len())
+        let output = (0..state.groups.len())
             .step_by(4096)
             .map(|start| state.output(start, 4096, &schema()))
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(kept(&output), expected(&input));
+        Ok(())
+    }
+
+    #[test]
+    fn test_run_order_sorts_keys_of_equal_hashes_by_key() -> Result<()> {
+        use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let mut state = FirstRows::try_new(
+            vec![col("k", &schema())?],
+            &order()?,
+            &schema(),
+            MemoryConsumer::new("test").register(&pool),
+            true,
+        )?;
+        for batch in &batches(5_000, 500, 1000)? {
+            state.insert(batch)?;
+        }
+        // Many keys share each hash, as distinct keys with equal hashes would.
+        for (g, group) in state.groups.iter_mut().enumerate() {
+            group.hash = (g % 3) as u64;
+        }
+        let order = state.run_order()?;
+        assert_eq!(order.len(), state.groups.len());
+        let keys = state.encoded_keys(&order)?;
+        for i in 1..order.len() {
+            let previous = (state.groups[order[i - 1] as usize].hash, keys.value(i - 1));
+            let current = (state.groups[order[i] as usize].hash, keys.value(i));
+            assert!(previous < current, "keys {} and {i} out of order", i - 1);
+        }
+        Ok(())
+    }
+
+    /// The batches with the key `k` as a dictionary, `kd`, after their columns.
+    fn with_dictionary_key(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let Some(first) = batches.first() else {
+            return Ok(batches);
+        };
+        let mut fields = first.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("kd", dictionary.clone(), true)));
+        let schema = Arc::new(Schema::new(fields));
+        batches
+            .into_iter()
+            .map(|batch| {
+                let mut columns = batch.columns().to_vec();
+                columns.push(cast(batch.column(0), &dictionary)?);
+                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_keys_of_every_layout() -> Result<()> {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let input = with_dictionary_key(with_payload(batches(60_000, 30_000, 1024)?, 300)?)?;
+        let schema = input[0].schema();
+        let k = col("k", &schema)?;
+        let kd = col("kd", &schema)?;
+        // Each list of keys groups the rows as `k` does: an input column twice, a value
+        // computed from it, a type compared through its encoding, and both kinds together.
+        let layouts: Vec<Vec<Arc<dyn PhysicalExpr>>> = vec![
+            vec![Arc::clone(&k), Arc::clone(&k)],
+            vec![datafusion::physical_expr::expressions::cast(
+                Arc::clone(&k),
+                &schema,
+                DataType::Utf8,
+            )?],
+            vec![Arc::clone(&kd)],
+            vec![Arc::clone(&kd), Arc::clone(&k)],
+        ];
+        let small = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024)))
+            .build_arc()?;
+        for keys in layouts {
+            let exec = |source| -> Result<Arc<FirstRowPerKeyExec>> {
+                Ok(Arc::new(
+                    FirstRowPerKeyExec::try_new(
+                        source,
+                        keys.clone(),
+                        order()?,
+                        FirstRowMode::Final,
+                        Some(Arc::new(Field::new("rn", DataType::Int32, false))),
+                    )?
+                    .with_min_spill_bytes(64 * 1024),
+                ))
+            };
+            let source = MemorySourceConfig::try_new_exec(
+                std::slice::from_ref(&input),
+                Arc::clone(&schema),
+                None,
+            )?;
+            let output = run(exec(source)?, &SessionContext::new()).await?;
+            assert_eq!(kept(&output), expected(&input), "keys {keys:?}");
+
+            let source = MemorySourceConfig::try_new_exec(
+                std::slice::from_ref(&input),
+                Arc::clone(&schema),
+                None,
+            )?;
+            let spilling = exec(source)?;
+            let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), Arc::clone(&small));
+            let output = run(Arc::clone(&spilling) as Arc<dyn ExecutionPlan>, &ctx).await?;
+            let metrics = spilling
+                .metrics()
+                .ok_or_else(|| internal_datafusion_err!("no metrics"))?;
+            assert!(spilled_runs(&metrics) >= 2, "keys {keys:?}: {metrics}");
+            assert_first_rows(&input, &output)?;
+        }
         Ok(())
     }
 
