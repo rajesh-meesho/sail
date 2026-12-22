@@ -204,11 +204,11 @@ def test_pure_string_fn_of_nullable_is_nullable(spark, fn):
         F.upper,
         F.lower,
         pytest.param(F.ascii, marks=sail_bug),
-        pytest.param(F.initcap, marks=sail_bug),
+        F.initcap,
     ],
 )
 def test_pure_string_fn_of_non_null_is_non_nullable(spark, fn):
-    # non-null input -> non-nullable output: Sail diverges for ascii and initcap (says nullable=True)
+    # non-null input -> non-nullable output: Sail diverges for ascii (says nullable=True)
     out = _frame(spark).select(fn("nn").alias("result"))
     assert _nullable(out, "result") is False
 
