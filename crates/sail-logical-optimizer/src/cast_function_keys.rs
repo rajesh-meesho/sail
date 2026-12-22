@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::{Column, DFSchema, Result, internal_err};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::logical_plan::{Filter, Projection};
+use datafusion_expr::logical_plan::{Filter, Projection, Sort};
 use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF};
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
@@ -31,7 +32,7 @@ impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         if !matches!(plan, LogicalPlan::Filter(_)) {
             return Ok(Transformed::no(plan));
@@ -42,7 +43,10 @@ impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
             expression
                 .transform_up(|expression| match expression {
                     Expr::Exists(mut exists) => {
-                        let result = project_cast_keys(exists.subquery.subquery.as_ref())?;
+                        let result = project_cast_keys(
+                            exists.subquery.subquery.as_ref(),
+                            config.alias_generator(),
+                        )?;
                         if result.transformed {
                             exists.subquery.subquery = Arc::new(result.data);
                         }
@@ -52,7 +56,10 @@ impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
                         ))
                     }
                     Expr::InSubquery(mut in_subquery) => {
-                        let result = project_cast_keys(in_subquery.subquery.subquery.as_ref())?;
+                        let result = project_cast_keys(
+                            in_subquery.subquery.subquery.as_ref(),
+                            config.alias_generator(),
+                        )?;
                         if result.transformed {
                             in_subquery.subquery.subquery = Arc::new(result.data);
                         }
@@ -75,18 +82,33 @@ impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
 /// function as a column, after the filter's uncorrelated conditions, and the equality compares
 /// that column, so that the subquery is still decorrelated and groups by the function's value.
 /// A floating input merges NaNs and signed zeros first, as Spark's grouping does.
-pub(crate) fn project_cast_keys(plan: &LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    project_below(plan.clone(), false)
+pub(crate) fn project_cast_keys(
+    plan: &LogicalPlan,
+    aliases: &AliasGenerator,
+) -> Result<Transformed<LogicalPlan>> {
+    project_below(plan.clone(), false, aliases)
 }
 
-fn project_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed<LogicalPlan>> {
+fn project_below(
+    plan: LogicalPlan,
+    below_aggregate: bool,
+    aliases: &AliasGenerator,
+) -> Result<Transformed<LogicalPlan>> {
+    // Native decorrelation pulls a key column above a limit, which then applies once for all
+    // outer rows, so a key below a limit stays a function and the subquery is not decorrelated.
+    if matches!(
+        &plan,
+        LogicalPlan::Limit(_) | LogicalPlan::Sort(Sort { fetch: Some(_), .. })
+    ) {
+        return Ok(Transformed::no(plan));
+    }
     // An aggregate without aggregate functions acts as a distinct, and native
     // decorrelation pulls any correlated filter above it.
     let below = below_aggregate
         || matches!(&plan, LogicalPlan::Aggregate(aggregate) if !aggregate.aggr_expr.is_empty());
-    plan.map_children(|child| project_below(child, below))?
+    plan.map_children(|child| project_below(child, below, aliases))?
         .transform_data(|plan| match plan {
-            LogicalPlan::Filter(filter) if below_aggregate => project_keys(filter),
+            LogicalPlan::Filter(filter) if below_aggregate => project_keys(filter, aliases),
             _ => Ok(Transformed::no(plan)),
         })
 }
@@ -94,18 +116,17 @@ fn project_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed
 /// Rewrites a filter with cast function keys into the uncorrelated conditions, a projection
 /// that adds each key as a column, the correlated conditions on those columns, and a
 /// projection of the filter's own columns.
-fn project_keys(filter: Filter) -> Result<Transformed<LogicalPlan>> {
-    let conjuncts = split_conjunction_owned(filter.predicate.clone());
-    if !conjuncts
+fn project_keys(filter: Filter, aliases: &AliasGenerator) -> Result<Transformed<LogicalPlan>> {
+    let (local, correlated): (Vec<_>, Vec<_>) = split_conjunction_owned(filter.predicate.clone())
+        .into_iter()
+        .partition(|conjunct| !conjunct.contains_outer());
+    if !correlated
         .iter()
         .any(|conjunct| key_function(conjunct).is_some())
     {
         return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     }
     let schema = Arc::clone(filter.input.schema());
-    let (local, correlated): (Vec<_>, Vec<_>) = conjuncts
-        .into_iter()
-        .partition(|conjunct| !conjunct.contains_outer());
     let mut input = Arc::clone(&filter.input);
     if let Some(local) = conjunction(local) {
         input = Arc::new(LogicalPlan::Filter(Filter::try_new(local, input)?));
@@ -113,8 +134,11 @@ fn project_keys(filter: Filter) -> Result<Transformed<LogicalPlan>> {
     let mut keys = vec![];
     let correlated = correlated
         .into_iter()
-        .map(|conjunct| key_column(conjunct, &schema, &mut keys))
+        .map(|conjunct| key_column(conjunct, &schema, aliases, &mut keys))
         .collect::<Result<Vec<_>>>()?;
+    let Some(correlated) = conjunction(correlated) else {
+        return internal_err!("a filter with a correlated key has no correlated condition");
+    };
     let columns = schema
         .columns()
         .into_iter()
@@ -129,9 +153,6 @@ fn project_keys(filter: Filter) -> Result<Transformed<LogicalPlan>> {
         )
         .collect::<Vec<_>>();
     let input = LogicalPlan::Projection(Projection::try_new(projected, input)?);
-    let Some(correlated) = conjunction(correlated) else {
-        return Ok(Transformed::no(LogicalPlan::Filter(filter)));
-    };
     let filtered = LogicalPlan::Filter(Filter::try_new(correlated, Arc::new(input))?);
     Ok(Transformed::yes(LogicalPlan::Projection(
         Projection::try_new(columns, Arc::new(filtered))?,
@@ -162,8 +183,14 @@ fn key_function(conjunct: &Expr) -> Option<(&Expr, &Expr)> {
 }
 
 /// Replaces the cast function of a key with the column that computes it, reusing the column
-/// of an equal key.
-fn key_column(conjunct: Expr, schema: &DFSchema, keys: &mut Vec<(Expr, String)>) -> Result<Expr> {
+/// of an equal key. Key names come from the optimizer's alias generator, so they stay unique
+/// when native decorrelation pulls keys from several filters into one plan.
+fn key_column(
+    conjunct: Expr,
+    schema: &DFSchema,
+    aliases: &AliasGenerator,
+    keys: &mut Vec<(Expr, String)>,
+) -> Result<Expr> {
     let Some((function, outer)) = key_function(&conjunct) else {
         return Ok(conjunct);
     };
@@ -176,24 +203,20 @@ fn key_column(conjunct: Expr, schema: &DFSchema, keys: &mut Vec<(Expr, String)>)
         cast.input.clone()
     };
     let key = cast.function.call(vec![input]);
-    let index = match keys.iter().position(|(existing, _)| existing == &key) {
-        Some(index) => index,
+    let name = match keys.iter().find(|(existing, _)| existing == &key) {
+        Some((_, name)) => name.clone(),
         None => {
-            let mut suffix = keys.len();
             let name = loop {
-                let name = format!("__sail_cast_key_{suffix}");
-                if !schema.has_column_with_unqualified_name(&name)
-                    && !keys.iter().any(|(_, existing)| existing == &name)
-                {
+                let name = aliases.next("__sail_cast_key");
+                if !schema.has_column_with_unqualified_name(&name) {
                     break name;
                 }
-                suffix += 1;
             };
-            keys.push((key, name));
-            keys.len() - 1
+            keys.push((key, name.clone()));
+            name
         }
     };
-    Ok(Expr::Column(Column::from_name(keys[index].1.clone())).eq(outer.clone()))
+    Ok(Expr::Column(Column::from_name(name)).eq(outer.clone()))
 }
 
 #[cfg(test)]
@@ -260,18 +283,18 @@ mod tests {
                 .filter(key(null_on_overflow))?
                 .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
                 .build()?;
-            let result = project_cast_keys(&plan)?;
+            let result = project_cast_keys(&plan, &AliasGenerator::new())?;
             assert!(result.transformed);
             assert_eq!(result.data.schema(), plan.schema());
             assert_eq!(
                 filters(&result.data)?,
-                vec![col("__sail_cast_key_0").eq(out_ref_col(DataType::Decimal128(10, 2), "k"))]
+                vec![col("__sail_cast_key_1").eq(out_ref_col(DataType::Decimal128(10, 2), "k"))]
             );
             assert_eq!(
                 projections(&result.data)?,
                 vec![
                     vec![col("i.d"), col("i.v")],
-                    vec![col("i.d"), col("i.v"), function.alias("__sail_cast_key_0")],
+                    vec![col("i.d"), col("i.v"), function.alias("__sail_cast_key_1")],
                 ]
             );
         }
@@ -290,18 +313,38 @@ mod tests {
             .filter(predicate)?
             .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
             .build()?;
-        let result = project_cast_keys(&plan)?;
+        let result = project_cast_keys(&plan, &AliasGenerator::new())?;
         assert!(result.transformed);
         assert_eq!(result.data.schema(), plan.schema());
         assert_eq!(
             filters(&result.data)?,
             vec![
-                col("__sail_cast_key_0")
+                col("__sail_cast_key_1")
                     .eq(out_ref_col(DataType::Utf8, "k"))
                     .and(col("i.v").lt(out_ref_col(DataType::Int64, "x"))),
                 col("i.v").gt(lit(0_i64)),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_the_function_below_a_limit() -> Result<()> {
+        let limit = scan()?
+            .filter(key(false))?
+            .limit(0, Some(1))?
+            .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
+            .build()?;
+        let sort_with_fetch = scan()?
+            .filter(key(false))?
+            .sort_with_limit(vec![col("v").sort(true, false)], Some(1))?
+            .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
+            .build()?;
+        for plan in [limit, sort_with_fetch] {
+            let result = project_cast_keys(&plan, &AliasGenerator::new())?;
+            assert!(!result.transformed);
+            assert_eq!(result.data, plan);
+        }
         Ok(())
     }
 
@@ -317,7 +360,7 @@ mod tests {
             .aggregate(vec![col("v")], Vec::<Expr>::new())?
             .build()?;
         for plan in [without_aggregate, above_aggregate, distinct] {
-            let result = project_cast_keys(&plan)?;
+            let result = project_cast_keys(&plan, &AliasGenerator::new())?;
             assert!(!result.transformed);
             assert_eq!(result.data, plan);
         }
