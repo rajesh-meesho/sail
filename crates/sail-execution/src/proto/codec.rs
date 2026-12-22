@@ -353,6 +353,7 @@ use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
+use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
@@ -1254,6 +1255,52 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     top_k = top_k.with_ranking_field(try_decode_field_ref(&ranking_field)?)?;
                 }
                 Ok(Arc::new(top_k))
+            }
+            NodeKind::FirstRowPerKey(r#gen::FirstRowPerKeyExecNode {
+                input,
+                keys,
+                order,
+                mode,
+                row_number_field,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let keys = keys.ok_or_else(|| {
+                    plan_datafusion_err!("FirstRowPerKeyExec is missing its keys")
+                })?;
+                let keys = self
+                    .try_decode_lex_ordering(&keys, input.schema().as_ref(), ctx, proto_converter)?
+                    .iter()
+                    .map(|sort| Arc::clone(&sort.expr))
+                    .collect();
+                let order = order.ok_or_else(|| {
+                    plan_datafusion_err!("FirstRowPerKeyExec is missing its order")
+                })?;
+                let order = self.try_decode_lex_ordering(
+                    &order,
+                    input.schema().as_ref(),
+                    ctx,
+                    proto_converter,
+                )?;
+                let mode = match r#gen::FirstRowPerKeyMode::try_from(mode)
+                    .map_err(|_| plan_datafusion_err!("invalid FirstRowPerKeyExec mode: {mode}"))?
+                {
+                    r#gen::FirstRowPerKeyMode::Unspecified => {
+                        return plan_err!("FirstRowPerKeyExec mode is unspecified");
+                    }
+                    r#gen::FirstRowPerKeyMode::Partial => FirstRowMode::Partial,
+                    r#gen::FirstRowPerKeyMode::Final => FirstRowMode::Final,
+                };
+                let row_number_field = row_number_field
+                    .map(|field| try_decode_field_ref(&field))
+                    .transpose()?;
+                Ok(Arc::new(FirstRowPerKeyExec::try_new(
+                    input,
+                    keys,
+                    order,
+                    mode,
+                    row_number_field,
+                )?))
             }
             NodeKind::DeltaWriter(delta_writer) => {
                 let r#gen::DeltaWriterExecNode {
@@ -3287,6 +3334,31 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 window_fn_kind: Self::try_encode_partitioned_top_k_window_fn_kind(top_k.fn_kind()),
                 ranking_field: top_k
                     .ranking_field()
+                    .map(try_encode_field_ref)
+                    .transpose()?,
+            })
+        } else if let Some(first_row) = node.downcast_ref::<FirstRowPerKeyExec>() {
+            let keys = LexOrdering::new(
+                first_row
+                    .keys()
+                    .iter()
+                    .map(|key| PhysicalSortExpr::new_default(Arc::clone(key))),
+            )
+            .ok_or_else(|| plan_datafusion_err!("FirstRowPerKeyExec has no keys"))?;
+            NodeKind::FirstRowPerKey(r#gen::FirstRowPerKeyExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    Arc::clone(first_row.input()),
+                )?,
+                keys: Some(self.try_encode_lex_ordering(&keys, proto_converter)?),
+                order: Some(self.try_encode_lex_ordering(first_row.order(), proto_converter)?),
+                mode: (match first_row.mode() {
+                    FirstRowMode::Partial => r#gen::FirstRowPerKeyMode::Partial,
+                    FirstRowMode::Final => r#gen::FirstRowPerKeyMode::Final,
+                }) as i32,
+                row_number_field: first_row
+                    .row_number_field()
                     .map(try_encode_field_ref)
                     .transpose()?,
             })
@@ -9542,6 +9614,104 @@ mod tests {
         assert!(projection_references_input_file_metadata(
             source.metadata_projection()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_first_row_per_key() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, true),
+        ]));
+        let key = Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+        let ts = Arc::new(Column::new("ts", 1)) as Arc<dyn PhysicalExpr>;
+        let order = LexOrdering::new([PhysicalSortExpr::new(
+            ts,
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )])
+        .ok_or_else(|| plan_datafusion_err!("expected a non-empty order"))?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let codec = RemoteExecutionCodec;
+        let row_number = Arc::new(Field::new("rn", DataType::Int32, false));
+
+        for (mode, field) in [
+            (FirstRowMode::Partial, None),
+            (FirstRowMode::Final, Some(Arc::clone(&row_number))),
+        ] {
+            let plan = Arc::new(FirstRowPerKeyExec::try_new(
+                Arc::clone(&input),
+                vec![Arc::clone(&key)],
+                order.clone(),
+                mode,
+                field.clone(),
+            )?);
+            let bytes = try_encode_physical_plan(&codec, plan)?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<FirstRowPerKeyExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a FirstRowPerKeyExec"))?;
+            assert_eq!(decoded.mode(), mode);
+            assert_eq!(decoded.keys().len(), 1);
+            assert_eq!(decoded.order(), &order);
+            assert_eq!(decoded.row_number_field(), field.as_ref());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_first_row_per_key_keeps_input_encoding() -> Result<()> {
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        // An aggregate over two empty grouping sets is encoded by the converter, so it
+        // round-trips only if the input of the node goes through the converter.
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+            .schema(Arc::clone(&schema))
+            .alias("c")
+            .build()?;
+        let aggregate: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new(vec![], vec![], vec![vec![], vec![]], true),
+            vec![Arc::new(count)],
+            vec![None],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            schema,
+        )?);
+        let output = aggregate.schema();
+        let last = output.fields().len() - 1;
+        let key = Arc::new(Column::new(output.field(0).name(), 0)) as Arc<dyn PhysicalExpr>;
+        let value = Arc::new(Column::new(output.field(last).name(), last)) as Arc<dyn PhysicalExpr>;
+        let order = LexOrdering::new([PhysicalSortExpr::new_default(value)])
+            .ok_or_else(|| plan_datafusion_err!("expected a non-empty order"))?;
+        let plan = Arc::new(FirstRowPerKeyExec::try_new(
+            aggregate,
+            vec![key],
+            order,
+            FirstRowMode::Partial,
+            None,
+        )?);
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<FirstRowPerKeyExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a FirstRowPerKeyExec"))?;
+        let aggregate = decoded
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded input is not an AggregateExec"))?;
+        assert_eq!(aggregate.group_expr().groups().len(), 2);
         Ok(())
     }
 

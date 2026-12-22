@@ -59,6 +59,7 @@ use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
 
 use crate::PhysicalOptimizerRule;
 
@@ -314,20 +315,24 @@ impl WindowTopN {
             None
         };
 
-        let mut partitioned_topk = PartitionedTopKExec::try_new(
-            Arc::clone(window_exec_typed.input()),
-            expr,
-            partition_prefix_len,
-            limit_n,
-            fn_kind,
-        )
-        .ok()?;
-
-        if let Some(field) = &ranking_field {
-            partitioned_topk = partitioned_topk
-                .with_ranking_field(Arc::clone(field))
-                .ok()?;
-        }
+        // `ROW_NUMBER() ... = 1` keeps one row per partition key, which
+        // `FirstRowPerKeyExec` finds with a single hash table over the keys. It also has a
+        // partial form that runs before the repartitioning on the keys.
+        let first_row = match &ranking_field {
+            Some(field) if fn_kind == WindowFnKind::RowNumber && limit_n == 1 => {
+                let order = LexOrdering::new(expr.iter().skip(partition_prefix_len).cloned())?;
+                // Key or order types the operator does not support use `PartitionedTopKExec`.
+                FirstRowPerKeyExec::try_new(
+                    Arc::clone(window_exec_typed.input()),
+                    partition_by.to_vec(),
+                    order,
+                    FirstRowMode::Final,
+                    Some(Arc::clone(field)),
+                )
+                .ok()
+            }
+            _ => None,
+        };
 
         // Step 7: Rebuild the pipeline above the operator.
         //
@@ -338,7 +343,25 @@ impl WindowTopN {
         // its window expressions' fields, which is what the operator now
         // produces, so the nodes above it keep referencing the same column
         // indices. Drop it.
-        let mut result: Arc<dyn ExecutionPlan> = Arc::new(partitioned_topk);
+        let mut result: Arc<dyn ExecutionPlan> = match first_row {
+            Some(first_row) => Arc::new(first_row),
+            None => {
+                let mut partitioned_topk = PartitionedTopKExec::try_new(
+                    Arc::clone(window_exec_typed.input()),
+                    expr,
+                    partition_prefix_len,
+                    limit_n,
+                    fn_kind,
+                )
+                .ok()?;
+                if let Some(field) = &ranking_field {
+                    partitioned_topk = partitioned_topk
+                        .with_ranking_field(Arc::clone(field))
+                        .ok()?;
+                }
+                Arc::new(partitioned_topk)
+            }
+        };
         if ranking_field.is_none() {
             result = replace_children_if_necessary(window_exec, vec![result]).ok()?;
         }
@@ -726,6 +749,20 @@ mod tests {
         Ok(concat_batches(&schema, &batches)?)
     }
 
+    /// The rows of a batch sorted by all of its columns.
+    fn sorted(batch: RecordBatch) -> Result<RecordBatch> {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|values| arrow::compute::SortColumn {
+                values: Arc::clone(values),
+                options: None,
+            })
+            .collect::<Vec<_>>();
+        let indices = arrow::compute::lexsort_to_indices(&columns, None)?;
+        Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+    }
+
     #[test]
     fn test_window_topn_through_integer_cast() -> Result<()> {
         let int32 = DataType::Int32;
@@ -1027,10 +1064,16 @@ mod tests {
                     let optimized = optimize_plan(&original)?;
                     let display = displayable(optimized.as_ref()).indent(true).to_string();
                     assert!(!display.contains("FilterExec"), "{display}");
-                    assert!(display.contains("fetch=1"), "{display}");
-                    let expected = execute(original).await?;
+                    // `ROW_NUMBER() = 1` keeps one row per key with `FirstRowPerKeyExec`,
+                    // which outputs its rows in no particular order.
+                    if fun.name() == row_number_udwf().name() {
+                        assert!(display.contains("FirstRowPerKeyExec"), "{display}");
+                    } else {
+                        assert!(display.contains("fetch=1"), "{display}");
+                    }
+                    let expected = sorted(execute(original).await?)?;
                     assert!(expected.num_rows() > 0);
-                    assert_eq!(execute(optimized).await?, expected, "{display}");
+                    assert_eq!(sorted(execute(optimized).await?)?, expected, "{display}");
                 }
             }
         }

@@ -103,6 +103,7 @@ message ExtendedPhysicalPlanNode {
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
     CsvSinkExecNode csv_sink = 88;
+    FirstRowPerKeyExecNode first_row_per_key = 89;
   }
 }
 
@@ -1012,6 +1013,22 @@ message PartitionedTopKExecNode {
   uint64 fetch = 3;
   PartitionedTopKWindowFnKind window_fn_kind = 4;
   optional bytes ranking_field = 5;
+}
+
+message FirstRowPerKeyExecNode {
+  bytes input = 1;
+  // The keys, as sort expressions whose options are not used.
+  LexOrdering keys = 2;
+  // The order of the rows of a key.
+  LexOrdering order = 3;
+  FirstRowPerKeyMode mode = 4;
+  optional bytes row_number_field = 5;
+}
+
+enum FirstRowPerKeyMode {
+  FIRST_ROW_PER_KEY_MODE_UNSPECIFIED = 0;
+  FIRST_ROW_PER_KEY_MODE_PARTIAL = 1;
+  FIRST_ROW_PER_KEY_MODE_FINAL = 2;
 }
 
 enum PartitionedTopKWindowFnKind {
