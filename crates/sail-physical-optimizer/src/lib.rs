@@ -24,6 +24,7 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::filter_pushdown::PostFilterPushdown;
+use crate::first_row_partial::PartialFirstRowPerKey;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -45,6 +46,7 @@ mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
 mod filter_pushdown;
+mod first_row_partial;
 mod input_file_name;
 mod join_reorder;
 mod key_distribution;
@@ -100,6 +102,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(HashJoinBuffering::new()));
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
+    rules.push(Arc::new(PartialFirstRowPerKey));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
     rules.push(Arc::new(EnsureCooperative::new()));
