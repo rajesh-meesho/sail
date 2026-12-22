@@ -101,6 +101,18 @@ Feature: to_json
         | result                     |
         | {"zeta":"z","mid":"m"}     |
 
+    Scenario: to_json writes every field of a struct with repeated field names
+      When query
+        """
+        SELECT
+          to_json(named_struct('a', 1, 'a', 2)) AS top_level,
+          to_json(array(named_struct('k', 1, 'k', 2))) AS in_array,
+          to_json(named_struct('a', 1, 'a', CAST(NULL AS INT)), map('ignoreNullFields', 'false')) AS with_null
+        """
+      Then query result
+        | top_level     | in_array        | with_null        |
+        | {"a":1,"a":2} | [{"k":1,"k":2}] | {"a":1,"a":null} |
+
   Rule: Null struct fields
 
     Scenario Outline: to_json omits typed and untyped null literal fields equally
