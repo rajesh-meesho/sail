@@ -273,8 +273,8 @@ enum JsonValue {
     RawNumber(Box<RawValue>),
     String(String),
     Array(Vec<JsonValue>),
-    /// Entries in the order they are written. Spark writes every field of a struct, so a
-    /// struct with a repeated field name writes that name more than once.
+    /// Entries in the order they are written. Spark writes every struct field and every map
+    /// entry, so a name that repeats is written more than once.
     Object(Vec<(String, JsonValue)>),
 }
 
@@ -568,19 +568,19 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
     let keys = struct_array.column(0);
     let values = struct_array.column(1);
 
-    let mut entries = (0..keys.len())
-        .map(|index| {
+    let mut object = (0..keys.len())
+        .map(|entry| {
             Ok((
-                map_key_to_string(keys, index, options)?,
-                array_value_to_json(values, index, options)?,
+                map_key_to_string(keys, entry, options)?,
+                array_value_to_json(values, entry, options)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     if options.sort_keys {
-        entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
+        object.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
     }
 
-    Ok(JsonValue::Object(entries))
+    Ok(JsonValue::Object(object))
 }
 
 fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
@@ -1141,6 +1141,51 @@ mod tests {
 
         let res = to_json_inner(std::slice::from_ref(&struct_arr), &tz, false)?;
         assert_eq!(res.as_string::<i32>().value(1), r#"{"a":1,"a":null}"#);
+
+        let sort_keys = ToJsonOptions {
+            sort_keys: true,
+            ..Default::default()
+        };
+        let fields = Fields::from(vec![
+            Field::new("b", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]);
+        let struct_arr = StructArray::try_new(
+            fields,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Int32Array::from(vec![3])),
+            ],
+            None,
+        )?;
+        assert_eq!(
+            json_string(&struct_to_json(&struct_arr, 0, &sort_keys)?)?,
+            r#"{"a":2,"a":3,"b":1}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn to_json_writes_every_entry_of_a_map_with_repeated_keys() -> Result<()> {
+        let map_arr = make_map_array(
+            Arc::new(StringArray::from(vec!["k", "b", "k"])),
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            vec![0, 3],
+        )?;
+        assert_eq!(
+            json_string(&map_to_json(&map_arr, 0, &ToJsonOptions::default())?)?,
+            r#"{"k":1,"b":2,"k":3}"#
+        );
+        let sort_keys = ToJsonOptions {
+            sort_keys: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            json_string(&map_to_json(&map_arr, 0, &sort_keys)?)?,
+            r#"{"b":2,"k":1,"k":3}"#
+        );
         Ok(())
     }
 
@@ -1157,6 +1202,7 @@ mod tests {
             format_decimal(i256::MIN, 2),
             "-578960446186580977117854925043439539266349923328202820197287920039565648199.68"
         );
+        assert_eq!(format_decimal(i256::from_i128(-123), 40), "-1.23E-38");
 
         let big =
             i256::from_string("1234567890123456789012345678901234567890").ok_or_else(|| {
