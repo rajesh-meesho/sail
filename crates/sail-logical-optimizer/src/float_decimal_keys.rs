@@ -3,22 +3,25 @@
 use std::sync::Arc;
 
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_expr::expr::{BinaryExpr, Cast};
+use datafusion_common::{Column, DFSchema, Result};
+use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::expr_rewriter::NamePreserver;
-use datafusion_expr::{Expr, LogicalPlan, Operator};
+use datafusion_expr::logical_plan::{Filter, Projection};
+use datafusion_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF};
+use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::cast_function::cast_function;
 
-/// Restore the plain cast for correlation keys of `IN` and `EXISTS` subqueries that Sail
-/// plans as strict cast functions and native decorrelation cannot pull up.
+/// Computes the correlation keys of `IN` and `EXISTS` subqueries that Sail plans as cast
+/// functions, where native decorrelation cannot pull them up, as projected columns.
 #[derive(Debug)]
-pub struct RestorePredicateSubqueryCastKeys;
+pub struct ProjectPredicateSubqueryCastKeys;
 
-impl OptimizerRule for RestorePredicateSubqueryCastKeys {
+impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
     fn name(&self) -> &str {
-        "restore_predicate_subquery_cast_keys"
+        "project_predicate_subquery_cast_keys"
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
@@ -39,7 +42,7 @@ impl OptimizerRule for RestorePredicateSubqueryCastKeys {
             expression
                 .transform_up(|expression| match expression {
                     Expr::Exists(mut exists) => {
-                        let result = restore_cast_keys(exists.subquery.subquery.as_ref())?;
+                        let result = project_cast_keys(exists.subquery.subquery.as_ref())?;
                         if result.transformed {
                             exists.subquery.subquery = Arc::new(result.data);
                         }
@@ -49,7 +52,7 @@ impl OptimizerRule for RestorePredicateSubqueryCastKeys {
                         ))
                     }
                     Expr::InSubquery(mut in_subquery) => {
-                        let result = restore_cast_keys(in_subquery.subquery.subquery.as_ref())?;
+                        let result = project_cast_keys(in_subquery.subquery.subquery.as_ref())?;
                         if result.transformed {
                             in_subquery.subquery.subquery = Arc::new(result.data);
                         }
@@ -65,60 +68,132 @@ impl OptimizerRule for RestorePredicateSubqueryCastKeys {
     }
 }
 
-/// Sail plans some strict casts as functions, such as FLOAT or DOUBLE to DECIMAL, which
-/// rounds like Spark, and DOUBLE to STRING, which writes Java's text. Native decorrelation
-/// pulls a correlated equality above an aggregate with aggregate functions only for a column
-/// or a cast of one. Where such a key is left below that aggregate, fall back to the plain
-/// cast, which rounds and writes text as Arrow does, so that the subquery is still
-/// decorrelated.
-pub(crate) fn restore_cast_keys(plan: &LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    restore_below(plan.clone(), false)
+/// Sail plans some casts as functions, such as FLOAT or DOUBLE to DECIMAL, which rounds like
+/// Spark, and DOUBLE to STRING, which writes Java's text. Native decorrelation pulls a
+/// correlated equality above an aggregate with aggregate functions only for a column or a
+/// cast of one. Where such a key is left below that aggregate, a projection computes the
+/// function as a column, after the filter's uncorrelated conditions, and the equality compares
+/// that column, so that the subquery is still decorrelated and groups by the function's value.
+/// A floating input merges NaNs and signed zeros first, as Spark's grouping does.
+pub(crate) fn project_cast_keys(plan: &LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    project_below(plan.clone(), false)
 }
 
-fn restore_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed<LogicalPlan>> {
+fn project_below(plan: LogicalPlan, below_aggregate: bool) -> Result<Transformed<LogicalPlan>> {
     // An aggregate without aggregate functions acts as a distinct, and native
     // decorrelation pulls any correlated filter above it.
     let below = below_aggregate
         || matches!(&plan, LogicalPlan::Aggregate(aggregate) if !aggregate.aggr_expr.is_empty());
-    plan.map_children(|child| restore_below(child, below))?
+    plan.map_children(|child| project_below(child, below))?
         .transform_data(|plan| match plan {
-            LogicalPlan::Filter(mut filter) if below_aggregate => {
-                let predicate = filter.predicate.transform_up(restore_cast_key)?;
-                filter.predicate = predicate.data;
-                Ok(Transformed::new_transformed(
-                    LogicalPlan::Filter(filter),
-                    predicate.transformed,
-                ))
-            }
+            LogicalPlan::Filter(filter) if below_aggregate => project_keys(filter),
             _ => Ok(Transformed::no(plan)),
         })
 }
 
-fn restore_cast_key(expression: Expr) -> Result<Transformed<Expr>> {
-    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expression else {
-        return Ok(Transformed::no(expression));
+/// Rewrites a filter with cast function keys into the uncorrelated conditions, a projection
+/// that adds each key as a column, the correlated conditions on those columns, and a
+/// projection of the filter's own columns.
+fn project_keys(filter: Filter) -> Result<Transformed<LogicalPlan>> {
+    let conjuncts = split_conjunction_owned(filter.predicate.clone());
+    if !conjuncts
+        .iter()
+        .any(|conjunct| key_function(conjunct).is_some())
+    {
+        return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+    }
+    let schema = Arc::clone(filter.input.schema());
+    let (local, correlated): (Vec<_>, Vec<_>) = conjuncts
+        .into_iter()
+        .partition(|conjunct| !conjunct.contains_outer());
+    let mut input = Arc::clone(&filter.input);
+    if let Some(local) = conjunction(local) {
+        input = Arc::new(LogicalPlan::Filter(Filter::try_new(local, input)?));
+    }
+    let mut keys = vec![];
+    let correlated = correlated
+        .into_iter()
+        .map(|conjunct| key_column(conjunct, &schema, &mut keys))
+        .collect::<Result<Vec<_>>>()?;
+    let columns = schema
+        .columns()
+        .into_iter()
+        .map(Expr::Column)
+        .collect::<Vec<_>>();
+    let projected = columns
+        .iter()
+        .cloned()
+        .chain(
+            keys.into_iter()
+                .map(|(function, name)| function.alias(name)),
+        )
+        .collect::<Vec<_>>();
+    let input = LogicalPlan::Projection(Projection::try_new(projected, input)?);
+    let Some(correlated) = conjunction(correlated) else {
+        return Ok(Transformed::no(LogicalPlan::Filter(filter)));
     };
-    let outer = |expression: &Expr| expression.contains_outer() && !expression.any_column_refs();
-    let (left, right, transformed) = match (op, strict_cast(&left), strict_cast(&right)) {
-        (Operator::Eq, Some(cast), _) if outer(&right) => (cast, *right, true),
-        (Operator::Eq, _, Some(cast)) if outer(&left) => (*left, cast, true),
-        _ => (*left, *right, false),
-    };
-    Ok(Transformed::new_transformed(
-        Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right))),
-        transformed,
-    ))
+    let filtered = LogicalPlan::Filter(Filter::try_new(correlated, Arc::new(input))?);
+    Ok(Transformed::yes(LogicalPlan::Projection(
+        Projection::try_new(columns, Arc::new(filtered))?,
+    )))
 }
 
-/// The plain cast of a column that a strict cast function replaces.
-fn strict_cast(expression: &Expr) -> Option<Expr> {
-    let cast = cast_function(expression).filter(|cast| !cast.null_on_failure)?;
-    match cast.input {
-        column @ Expr::Column(_) => {
-            Some(Expr::Cast(Cast::new(Box::new(column.clone()), cast.target)))
-        }
-        _ => None,
+/// The cast function call and the outer expression of `function(column) = outer`.
+fn key_function(conjunct: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = conjunct
+    else {
+        return None;
+    };
+    let outer = |expression: &Expr| expression.contains_outer() && !expression.any_column_refs();
+    let function = |expression: &Expr| {
+        cast_function(expression).is_some_and(|cast| matches!(cast.input, Expr::Column(_)))
+    };
+    if function(left) && outer(right) {
+        Some((left, right))
+    } else if function(right) && outer(left) {
+        Some((right, left))
+    } else {
+        None
     }
+}
+
+/// Replaces the cast function of a key with the column that computes it, reusing the column
+/// of an equal key.
+fn key_column(conjunct: Expr, schema: &DFSchema, keys: &mut Vec<(Expr, String)>) -> Result<Expr> {
+    let Some((function, outer)) = key_function(&conjunct) else {
+        return Ok(conjunct);
+    };
+    let Some(cast) = cast_function(function) else {
+        return Ok(conjunct);
+    };
+    let input = if NormalizeFloatKeys::has_float(&cast.input.get_type(schema)?) {
+        ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![cast.input.clone()])
+    } else {
+        cast.input.clone()
+    };
+    let key = cast.function.call(vec![input]);
+    let index = match keys.iter().position(|(existing, _)| existing == &key) {
+        Some(index) => index,
+        None => {
+            let mut suffix = keys.len();
+            let name = loop {
+                let name = format!("__sail_cast_key_{suffix}");
+                if !schema.has_column_with_unqualified_name(&name)
+                    && !keys.iter().any(|(_, existing)| existing == &name)
+                {
+                    break name;
+                }
+                suffix += 1;
+            };
+            keys.push((key, name));
+            keys.len() - 1
+        }
+    };
+    Ok(Expr::Column(Column::from_name(keys[index].1.clone())).eq(outer.clone()))
 }
 
 #[cfg(test)]
@@ -128,7 +203,7 @@ mod tests {
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::max;
     use datafusion_common::tree_node::TreeNodeRecursion;
-    use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, cast, col, out_ref_col};
+    use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, col, lit, out_ref_col};
     use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
     use sail_function::scalar::conversion::to_string::ToUtf8;
 
@@ -163,38 +238,69 @@ mod tests {
         Ok(predicates)
     }
 
+    fn projections(plan: &LogicalPlan) -> Result<Vec<Vec<Expr>>> {
+        let mut expressions = vec![];
+        plan.apply(|plan| {
+            if let LogicalPlan::Projection(projection) = plan {
+                expressions.push(projection.expr.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(expressions)
+    }
+
     #[test]
-    fn restores_the_cast_for_a_strict_key_below_an_aggregate() -> Result<()> {
-        let plan = scan()?
-            .filter(key(false))?
-            .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
-            .build()?;
-        let result = restore_cast_keys(&plan)?;
-        assert!(result.transformed);
-        assert_eq!(
-            filters(&result.data)?,
-            vec![
-                cast(col("i.d"), DataType::Decimal128(10, 2))
-                    .eq(out_ref_col(DataType::Decimal128(10, 2), "k"))
-            ]
-        );
+    fn projects_a_key_below_an_aggregate() -> Result<()> {
+        for null_on_overflow in [false, true] {
+            let function =
+                ScalarUDF::from(FloatToDecimal::new(10, 2, null_on_overflow)).call(vec![
+                    ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![col("i.d")]),
+                ]);
+            let plan = scan()?
+                .filter(key(null_on_overflow))?
+                .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
+                .build()?;
+            let result = project_cast_keys(&plan)?;
+            assert!(result.transformed);
+            assert_eq!(result.data.schema(), plan.schema());
+            assert_eq!(
+                filters(&result.data)?,
+                vec![col("__sail_cast_key_0").eq(out_ref_col(DataType::Decimal128(10, 2), "k"))]
+            );
+            assert_eq!(
+                projections(&result.data)?,
+                vec![
+                    vec![col("i.d"), col("i.v")],
+                    vec![col("i.d"), col("i.v"), function.alias("__sail_cast_key_0")],
+                ]
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn restores_the_cast_for_a_string_key_below_an_aggregate() -> Result<()> {
-        let key = ScalarUDF::from(ToUtf8::new())
-            .call(vec![col("d")])
-            .eq(out_ref_col(DataType::Utf8, "k"));
+    fn projects_a_key_after_the_uncorrelated_conditions() -> Result<()> {
+        let function = ScalarUDF::from(ToUtf8::new()).call(vec![col("d")]);
+        let predicate = function
+            .clone()
+            .eq(out_ref_col(DataType::Utf8, "k"))
+            .and(col("v").gt(lit(0_i64)))
+            .and(col("v").lt(out_ref_col(DataType::Int64, "x")));
         let plan = scan()?
-            .filter(key)?
+            .filter(predicate)?
             .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
             .build()?;
-        let result = restore_cast_keys(&plan)?;
+        let result = project_cast_keys(&plan)?;
         assert!(result.transformed);
+        assert_eq!(result.data.schema(), plan.schema());
         assert_eq!(
             filters(&result.data)?,
-            vec![cast(col("i.d"), DataType::Utf8).eq(out_ref_col(DataType::Utf8, "k"))]
+            vec![
+                col("__sail_cast_key_0")
+                    .eq(out_ref_col(DataType::Utf8, "k"))
+                    .and(col("i.v").lt(out_ref_col(DataType::Int64, "x"))),
+                col("i.v").gt(lit(0_i64)),
+            ]
         );
         Ok(())
     }
@@ -206,21 +312,12 @@ mod tests {
             .aggregate(vec![col("d")], vec![max(col("v"))])?
             .filter(key(false))?
             .build()?;
-        let null_on_overflow = scan()?
-            .filter(key(true))?
-            .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
-            .build()?;
         let distinct = scan()?
             .filter(key(false))?
             .aggregate(vec![col("v")], Vec::<Expr>::new())?
             .build()?;
-        for plan in [
-            without_aggregate,
-            above_aggregate,
-            null_on_overflow,
-            distinct,
-        ] {
-            let result = restore_cast_keys(&plan)?;
+        for plan in [without_aggregate, above_aggregate, distinct] {
+            let result = project_cast_keys(&plan)?;
             assert!(!result.transformed);
             assert_eq!(result.data, plan);
         }

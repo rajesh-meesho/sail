@@ -1451,6 +1451,74 @@ def test_float_string_correlation_uses_spark_numeric_keys(spark, data_type, wind
         spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
 
 
+_DOUBLE_TEXTS = [
+    "0.0",
+    "-0.0",
+    "1.0E7",
+    "10000000.0",
+    "1.0E-4",
+    "0.0001",
+    "1.23456789E8",
+    "123456789.0",
+    "Infinity",
+    "inf",
+    "-Infinity",
+]
+
+
+# Keys whose Java text, which Spark compares, differs from Arrow's. A volatile condition keeps
+# the key below the aggregate, where it is compared through a projected column.
+@pytest.mark.parametrize("ansi", [False, True])
+@pytest.mark.parametrize("shape", ["count", "volatile", "exists"])
+@pytest.mark.parametrize(
+    ("source", "inner", "outer", "counts"),
+    [
+        (
+            "DOUBLE",
+            ["-0.0", "0.0", "1e7", "1e-4", "123456789.0", "Infinity", "-Infinity", None],
+            _DOUBLE_TEXTS,
+            [2, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+        ),
+        (
+            "FLOAT",
+            ["-0.0", "0.0", "1e7", "1e-4", "Infinity", "-Infinity", None],
+            _DOUBLE_TEXTS,
+            [2, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1],
+        ),
+        (
+            "TIMESTAMP",
+            ["2024-01-01 05:30:00", "2024-01-01 05:30:00.5", None],
+            ["2024-01-01 05:30:00", "2024-01-01 05:30:00.5", "2024-01-01T05:30:00+05:30", "2024-01-01T00:00:00"],
+            [1, 1, 0, 0],
+        ),
+    ],
+    ids=["double", "float", "timestamp"],
+)
+def test_string_keys_compare_spark_text_below_an_aggregate(spark, ansi, shape, source, inner, outer, counts):
+    values = ", ".join(
+        f"(CAST({'NULL' if value is None else repr(value)} AS {source}), {n})" for n, value in enumerate(inner)
+    )
+    outer_values = ", ".join(f"({n}, {value!r})" for n, value in enumerate(outer))
+    matching = f"FROM VALUES {values} AS i(k, v) WHERE CAST(i.k AS STRING) = o.k"
+    if shape == "exists":
+        query = f"""SELECT o.id FROM VALUES {outer_values} AS o(id, k)
+            WHERE EXISTS (SELECT max(v) {matching} HAVING max(v) >= 0) ORDER BY o.id"""  # noqa: S608
+        expected = [(n,) for n, count in enumerate(counts) if count > 0]
+    else:
+        volatile = " AND rand() >= 0" if shape == "volatile" else ""
+        query = f"""SELECT o.id, (SELECT count(*) {matching}{volatile})
+            FROM VALUES {outer_values} AS o(id, k) ORDER BY o.id"""  # noqa: S608
+        expected = list(enumerate(counts))
+    previous = {name: spark.conf.get(name) for name in ("spark.sql.ansi.enabled", "spark.sql.session.timeZone")}
+    spark.conf.set("spark.sql.ansi.enabled", str(ansi).lower())
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")
+    try:
+        assert [tuple(row) for row in spark.sql(query).collect()] == expected
+    finally:
+        for name, value in previous.items():
+            spark.conf.set(name, value)
+
+
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")
 @pytest.mark.parametrize(
     ("data_type", "bits"),
