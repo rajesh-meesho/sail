@@ -295,6 +295,15 @@ Feature: to_json
         | result                                                                                         |
         | {"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}} |
 
+    Scenario: sortKeys keeps repeated struct field names in declaration order
+      When query
+        """
+        SELECT to_json(named_struct('b', 1, 'a', 2, 'a', 3), map('sortKeys', 'true')) AS result
+        """
+      Then query result
+        | result              |
+        | {"a":2,"a":3,"b":1} |
+
   Rule: Decimal serialization
 
     Scenario: to_json preserves sign, trailing zeros, and full precision for DECIMAL values
