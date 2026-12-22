@@ -12,7 +12,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
-use datafusion_functions::utils::make_scalar_function;
+use datafusion_functions::utils::{Hint, make_scalar_function};
 use sail_common::spec::{self, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
 use sail_common_datafusion::utils::datetime::{
     SparkZone, arrow_timezone_label, localize_with_fallback,
@@ -144,7 +144,9 @@ impl ScalarUDFImpl for FromJson {
         let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
             move |inner_args| from_json_inner(inner_args, session_timezone.as_str()),
-            vec![],
+            // The schema and the options are literals, so they stay one row long for a batch
+            // of any size, including an empty one.
+            vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
         )(&args)
     }
 
@@ -1101,6 +1103,34 @@ mod tests {
                 "{text} as DECIMAL({precision},{scale})"
             );
         }
+    }
+
+    #[test]
+    fn test_from_json_reads_an_empty_batch() -> Result<()> {
+        let udf = FromJson::new(Arc::from("UTC"));
+        let return_field = Arc::new(Field::new(
+            "from_json",
+            DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)])),
+            true,
+        ));
+        let result = udf
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(Arc::new(StringArray::from(Vec::<Option<&str>>::new()))),
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some("a INT".to_string()))),
+                ],
+                arg_fields: vec![
+                    Arc::new(Field::new("json", DataType::Utf8, true)),
+                    Arc::new(Field::new("schema", DataType::Utf8, false)),
+                ],
+                number_rows: 0,
+                return_field: Arc::clone(&return_field),
+                config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
+            })?
+            .into_array(0)?;
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.data_type(), return_field.data_type());
+        Ok(())
     }
 
     #[test]
