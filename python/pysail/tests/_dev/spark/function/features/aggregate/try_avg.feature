@@ -22,8 +22,7 @@ Feature: try_avg
         | #7   | (CAST('NaN' AS DOUBLE)), (CAST(1.0 AS DOUBLE))                      | NaN                |
 
     # `avg` over DECIMAL(p, s) yields DECIMAL(p + 4, s + 4), so the rendered value carries the
-    # wider scale. Sail keeps the input scale.
-    @sail-bug
+    # wider scale.
     Scenario Outline: Result values widening the decimal scale: <case>
       When query
         """

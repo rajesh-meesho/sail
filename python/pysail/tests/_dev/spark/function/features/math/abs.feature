@@ -214,7 +214,6 @@ Feature: abs comprehensive tests
         | case                                 | input    | result |
         | abs whitespace-padded numeric string | '  -5  ' | 5.0    |
 
-    @sail-bug
     Scenario Outline: Unparseable string coercion under ANSI=false: <case>
       Given config spark.sql.ansi.enabled = false
       When query

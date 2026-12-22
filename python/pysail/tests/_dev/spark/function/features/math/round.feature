@@ -142,9 +142,8 @@ Feature: round with an argument coming from a column
       Then query error (?i)cannot (be )?cast
 
     # Spark rounds a DOUBLE via `BigDecimal(d).setScale(scale, HALF_UP)`, i.e. on the shortest
-    # decimal representation of the double, so the tie in '1.005' rounds up. Sail uses DataFusion's
-    # `(x * 10^scale).round() / 10^scale`, which sees 100.49999999999999: Sail returns 1.0.
-    @sail-bug
+    # decimal representation of the double, so the tie in '1.005' rounds up, where
+    # `(x * 10^scale).round() / 10^scale` sees 100.49999999999999 and gives 1.0.
     Scenario: round a string whose decimal tie is not exact in binary
       When query
         """

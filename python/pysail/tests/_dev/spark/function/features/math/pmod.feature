@@ -100,12 +100,8 @@ Feature: pmod (positive modulo) honors ANSI mode and Spark semantics
   Rule: FLOAT/DOUBLE mixed with DECIMAL coerces the result to DOUBLE
 
     # Spark widens `float`/`double` + `decimal` to DOUBLE, so the result is a
-    # double (e.g. `1.5`), not a decimal. Sail instead widens to DECIMAL, which
-    # changes the result type and — when the double operand is Infinity/NaN —
-    # raises a spurious "cannot cast to Decimal128 ... overflow" error instead
-    # of returning the float result.
+    # double (e.g. `1.5`), not a decimal, and an Infinity or NaN operand gives NaN.
 
-    @sail-bug
     Scenario Outline: Double with decimal: <case>
       When query
         """
