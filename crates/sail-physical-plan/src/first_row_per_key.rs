@@ -20,6 +20,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::downcast_primitive_array;
 use datafusion::arrow::row::{RowConverter, SortField};
+use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
@@ -84,7 +85,9 @@ const SPILL_BATCH_BYTES_PER_COLUMN: usize = 32 * 1024;
 pub const MIN_SPILL_BYTES: usize = 16 * MIN_SPILL_BATCH_BYTES;
 
 /// Keeps the first row of each distinct value of `keys` by `order`. Of rows that are equal
-/// by `order`, the one read first is kept.
+/// by `order`, the one read first is kept, unless the rows were written to disk, when any of
+/// them may be. Floating-point keys are equal when DataFusion groups them as equal, which
+/// makes -0.0 equal to 0.0.
 ///
 /// The final operator outputs the kept rows when its input ends, in no particular order.
 /// When they do not fit in memory, it writes them to disk sorted by the hash of the key and
@@ -495,7 +498,8 @@ impl Slot {
 }
 
 /// The values keys are hashed and compared by, and the columns of the stored rows that
-/// hold them.
+/// hold them. Keys with floating-point values are compared with -0.0 made 0.0, so they are
+/// not compared by the input column.
 struct KeyLayout {
     exprs: Vec<Arc<dyn PhysicalExpr>>,
     /// Set when a key has a type whose values are not compared directly. All keys are then
@@ -522,7 +526,9 @@ impl KeyLayout {
         let encoder = if types.iter().all(compares_directly) {
             for (i, (expr, data_type)) in exprs.iter().zip(&types).enumerate() {
                 match expr.downcast_ref::<Column>() {
-                    Some(column) if column.index() < width => columns.push(column.index()),
+                    Some(column) if column.index() < width && !has_float_leaf(data_type) => {
+                        columns.push(column.index())
+                    }
                     _ => {
                         columns.push(fields.len());
                         appended.push(i);
@@ -563,7 +569,16 @@ impl KeyLayout {
 
     /// The values the keys of the rows of `batch` are hashed and compared by.
     fn compared(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
-        let keys = evaluate(&self.exprs, batch)?;
+        let keys = evaluate(&self.exprs, batch)?
+            .into_iter()
+            .map(|key| {
+                if has_float_leaf(key.data_type()) {
+                    normalize_floats(&key)
+                } else {
+                    key
+                }
+            })
+            .collect::<Vec<_>>();
         match &self.encoder {
             None => Ok(keys),
             Some(encoder) => {
@@ -606,9 +621,10 @@ fn compares_directly(data_type: &DataType) -> bool {
 }
 
 /// Whether row `i` of `a` and row `j` of `b`, arrays of one type that compares directly,
-/// hold the same value. Nulls are the same as each other, and floating-point values are
-/// the same when their bits are, as they are hashed.
-fn value_eq(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> bool {
+/// hold the same value, or `None` for a type that does not. Nulls are the same as each
+/// other. Floating-point values are compared by their bits, which for keys have -0.0 made
+/// 0.0.
+fn value_eq(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> Option<bool> {
     fn both<T>(a: Option<T>, b: Option<T>, eq: impl FnOnce(T, T) -> bool) -> bool {
         match (a, b) {
             (Some(a), Some(b)) => eq(a, b),
@@ -617,44 +633,45 @@ fn value_eq(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> bool {
     }
     match (a.is_valid(i), b.is_valid(j)) {
         (true, true) => {}
-        (false, false) => return true,
-        _ => return false,
+        (false, false) => return Some(true),
+        _ => return Some(false),
     }
     downcast_primitive_array!(
-        a => both(Some(a), b.as_any().downcast_ref(), |a, b| a.value(i).is_eq(b.value(j))),
-        DataType::Null => true,
-        DataType::Boolean => both(a.as_boolean_opt(), b.as_boolean_opt(), |a, b| {
+        a => Some(both(Some(a), b.as_any().downcast_ref(), |a, b| a.value(i).is_eq(b.value(j)))),
+        DataType::Null => Some(true),
+        DataType::Boolean => Some(both(a.as_boolean_opt(), b.as_boolean_opt(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::Utf8 => both(a.as_string_opt::<i32>(), b.as_string_opt::<i32>(), |a, b| {
+        })),
+        DataType::Utf8 => Some(both(a.as_string_opt::<i32>(), b.as_string_opt::<i32>(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::LargeUtf8 => both(a.as_string_opt::<i64>(), b.as_string_opt::<i64>(), |a, b| {
+        })),
+        DataType::LargeUtf8 => Some(both(a.as_string_opt::<i64>(), b.as_string_opt::<i64>(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::Utf8View => both(a.as_string_view_opt(), b.as_string_view_opt(), |a, b| {
+        })),
+        DataType::Utf8View => Some(both(a.as_string_view_opt(), b.as_string_view_opt(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::Binary => both(a.as_binary_opt::<i32>(), b.as_binary_opt::<i32>(), |a, b| {
+        })),
+        DataType::Binary => Some(both(a.as_binary_opt::<i32>(), b.as_binary_opt::<i32>(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::LargeBinary => both(a.as_binary_opt::<i64>(), b.as_binary_opt::<i64>(), |a, b| {
+        })),
+        DataType::LargeBinary => Some(both(a.as_binary_opt::<i64>(), b.as_binary_opt::<i64>(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::BinaryView => both(a.as_binary_view_opt(), b.as_binary_view_opt(), |a, b| {
+        })),
+        DataType::BinaryView => Some(both(a.as_binary_view_opt(), b.as_binary_view_opt(), |a, b| {
             a.value(i) == b.value(j)
-        }),
-        DataType::FixedSizeBinary(_) => both(
+        })),
+        DataType::FixedSizeBinary(_) => Some(both(
             a.as_fixed_size_binary_opt(),
             b.as_fixed_size_binary_opt(),
             |a, b| a.value(i) == b.value(j)
-        ),
-        _ => false,
+        )),
+        _ => None,
     )
 }
 
 /// Whether row `i` of the compared values `keys` of the batch being read has the key of
-/// the row `best`, or `None` when the slot of `best` is missing.
+/// the row `best`, or `None` when the slot of `best` is missing or a key type does not
+/// compare directly.
 fn same_key(
     keys: &[ArrayRef],
     i: usize,
@@ -663,18 +680,21 @@ fn same_key(
     columns: &[usize],
 ) -> Option<bool> {
     let j = best.row as usize;
-    if best.slot == CURRENT {
-        return Some(
-            keys.iter()
-                .all(|key| value_eq(key.as_ref(), i, key.as_ref(), j)),
-        );
+    let slot = if best.slot == CURRENT {
+        None
+    } else {
+        Some(slots.get(best.slot as usize)?.as_ref()?)
+    };
+    for (key, &c) in keys.iter().zip(columns) {
+        let stored = match slot {
+            Some(slot) => slot.batch.column(c).as_ref(),
+            None => key.as_ref(),
+        };
+        if !value_eq(key.as_ref(), i, stored, j)? {
+            return Some(false);
+        }
     }
-    let slot = slots.get(best.slot as usize)?.as_ref()?;
-    Some(
-        keys.iter()
-            .zip(columns)
-            .all(|(key, &c)| value_eq(key.as_ref(), i, slot.batch.column(c).as_ref(), j)),
-    )
+    Some(true)
 }
 
 struct FirstRows {
@@ -782,7 +802,9 @@ impl FirstRows {
                 })
                 .copied();
             if missing {
-                return Err(internal_datafusion_err!("missing first-row slot"));
+                return Err(internal_datafusion_err!(
+                    "cannot compare first-row keys: missing slot or key type"
+                ));
             }
             let row = RowRef {
                 slot: CURRENT,
@@ -940,11 +962,18 @@ impl FirstRows {
             .max()
             .unwrap_or(0);
         let row_bytes = self.stored_size / self.stored_rows.max(1) + 1;
-        self.reservation.try_grow(
-            (COMPACT_ROWS + largest) * row_bytes
-                + live * size_of::<u32>()
-                + 2 * (slot_count + 1) * size_of::<usize>(),
-        )?;
+        // Without memory for the copy, the rows stay as they are.
+        if self
+            .reservation
+            .try_grow(
+                (COMPACT_ROWS + largest) * row_bytes
+                    + live * size_of::<u32>()
+                    + 2 * (slot_count + 1) * size_of::<usize>(),
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
 
         // The keys by the slot of their kept row.
         let mut starts = vec![0usize; slot_count + 1];
@@ -1026,6 +1055,8 @@ impl FirstRows {
             0
         };
         self.stored_size
+            + self.slots.capacity() * size_of::<Option<Slot>>()
+            + (self.free.capacity() + self.dead.capacity()) * size_of::<usize>()
             + self.table.allocation_size()
             + self.groups.capacity() * size_of::<Group>()
             + self.hashes.capacity() * size_of::<u64>()
@@ -1481,12 +1512,12 @@ impl FirstRowStream {
         if indices.is_empty() {
             return Ok(None);
         }
+        let rows = indices.len();
         let columns = take_arrays(
             &batch.columns()[..fields - 3],
             &UInt32Array::from(indices),
             None,
         )?;
-        let rows = columns.first().map_or(0, |c| c.len());
         let batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.input_schema),
             columns,
@@ -1973,6 +2004,85 @@ mod tests {
                 .ok_or_else(|| internal_datafusion_err!("no metrics"))?;
             assert!(spilled_runs(&metrics) >= 2, "keys {keys:?}: {metrics}");
             assert_first_rows(&input, &output)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_float_keys_with_signed_zeros_are_one_key() -> Result<()> {
+        use datafusion::arrow::array::{Float64Array, StructArray};
+        use datafusion::arrow::datatypes::Int64Type;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        // `x` takes 30,000 values, each in two rows; zero is 0.0 in one of its rows and -0.0
+        // in the other. `sx` is a struct of `x`.
+        let input = with_payload(batches(60_000, 30_000, 1024)?, 300)?;
+        let x_field = Field::new("x", DataType::Float64, false);
+        let mut fields = input[0].schema().fields().to_vec();
+        fields.push(Arc::new(x_field.clone()));
+        fields.push(Arc::new(Field::new(
+            "sx",
+            DataType::Struct(vec![x_field.clone()].into()),
+            false,
+        )));
+        let schema = Arc::new(Schema::new(fields));
+        let input = input
+            .into_iter()
+            .map(|batch| {
+                let v = batch.column(2).as_primitive::<Int64Type>();
+                let x = Arc::new(Float64Array::from_iter_values(v.values().iter().map(
+                    |&v| {
+                        let x = (v % 30_000) as f64;
+                        if x == 0.0 && v / 30_000 == 1 { -0.0 } else { x }
+                    },
+                ))) as ArrayRef;
+                let sx = Arc::new(StructArray::new(
+                    vec![x_field.clone()].into(),
+                    vec![Arc::clone(&x)],
+                    None,
+                )) as ArrayRef;
+                let mut columns = batch.columns().to_vec();
+                columns.push(x);
+                columns.push(sx);
+                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let small = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024)))
+            .build_arc()?;
+        for key in ["x", "sx"] {
+            for spill in [false, true] {
+                let ctx = if spill {
+                    SessionContext::new_with_config_rt(SessionConfig::new(), Arc::clone(&small))
+                } else {
+                    SessionContext::new()
+                };
+                let source = MemorySourceConfig::try_new_exec(
+                    std::slice::from_ref(&input),
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                let exec = Arc::new(
+                    FirstRowPerKeyExec::try_new(
+                        source,
+                        vec![col(key, &schema)?],
+                        order()?,
+                        FirstRowMode::Final,
+                        None,
+                    )?
+                    .with_min_spill_bytes(64 * 1024),
+                );
+                let output = run(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, &ctx).await?;
+                let rows: usize = output.iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, 30_000, "key {key}, spill {spill}");
+                if spill {
+                    let metrics = exec
+                        .metrics()
+                        .ok_or_else(|| internal_datafusion_err!("no metrics"))?;
+                    assert!(spilled_runs(&metrics) >= 2, "key {key}: {metrics}");
+                }
+            }
         }
         Ok(())
     }
