@@ -141,12 +141,24 @@ impl ScalarUDFImpl for FromJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args,
+            number_rows,
+            return_field,
+            ..
+        } = args;
+        // A batch with no rows has no schema row to read, whether the schema arrives as a
+        // literal or as a column, and its result is an empty array.
+        if number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(
+                return_field.data_type(),
+            )));
+        }
         let session_timezone = self.session_timezone.to_string();
-        let ScalarFunctionArgs { args, .. } = args;
         make_scalar_function(
             move |inner_args| from_json_inner(inner_args, session_timezone.as_str()),
-            // The schema and the options are literals, so they stay one row long for a batch
-            // of any size, including an empty one.
+            // The schema and the options are literals read from their first row, so they are
+            // not expanded to the batch size.
             vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
         )(&args)
     }
@@ -1114,23 +1126,25 @@ mod tests {
             DataType::Struct(Fields::from(vec![Field::new("a", DataType::Int32, true)])),
             true,
         ));
-        let result = udf
-            .invoke_with_args(ScalarFunctionArgs {
-                args: vec![
-                    ColumnarValue::Array(Arc::new(StringArray::from(Vec::<Option<&str>>::new()))),
-                    ColumnarValue::Scalar(ScalarValue::Utf8(Some("a INT".to_string()))),
-                ],
-                arg_fields: vec![
-                    Arc::new(Field::new("json", DataType::Utf8, true)),
-                    Arc::new(Field::new("schema", DataType::Utf8, false)),
-                ],
-                number_rows: 0,
-                return_field: Arc::clone(&return_field),
-                config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
-            })?
-            .into_array(0)?;
-        assert_eq!(result.len(), 0);
-        assert_eq!(result.data_type(), return_field.data_type());
+        let empty =
+            || ColumnarValue::Array(Arc::new(StringArray::from(Vec::<Option<&str>>::new())));
+        let literal = ColumnarValue::Scalar(ScalarValue::Utf8(Some("a INT".to_string())));
+        for schema in [literal, empty()] {
+            let result = udf
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: vec![empty(), schema],
+                    arg_fields: vec![
+                        Arc::new(Field::new("json", DataType::Utf8, true)),
+                        Arc::new(Field::new("schema", DataType::Utf8, false)),
+                    ],
+                    number_rows: 0,
+                    return_field: Arc::clone(&return_field),
+                    config_options: Arc::new(datafusion_common::config::ConfigOptions::default()),
+                })?
+                .into_array(0)?;
+            assert_eq!(result.len(), 0);
+            assert_eq!(result.data_type(), return_field.data_type());
+        }
         Ok(())
     }
 
