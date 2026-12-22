@@ -13,8 +13,10 @@ use datafusion::arrow::array::{
     StringViewArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    DataType, Date32Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Field, FieldRef, IntervalUnit, IntervalYearMonthType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
@@ -584,6 +586,9 @@ fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> R
 }
 
 fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
+    if let Some(value) = stored_key_value(array, index)? {
+        return Ok(value.to_string());
+    }
     // For map keys, Spark serializes structs as arrays of values (without field names)
     // e.g., named_struct('a', 1) becomes [1] instead of {"a":1}
     match map_key_to_json(array, index, options)? {
@@ -591,6 +596,65 @@ fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) ->
         value => serde_json::to_string(&value)
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
     }
+}
+
+/// The number Spark stores for a DATE, TIMESTAMP or ANSI interval map key, which is what it
+/// writes as the key: days or microseconds since the epoch, months, or microseconds. Format
+/// options such as `dateFormat` do not apply to map keys.
+fn stored_key_value(array: &ArrayRef, index: usize) -> Result<Option<i64>> {
+    if array.is_null(index) {
+        return Ok(None);
+    }
+    let (value, unit) = match array.data_type() {
+        DataType::Date32 => {
+            return Ok(Some(i64::from(
+                array.as_primitive::<Date32Type>().value(index),
+            )));
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            return Ok(Some(i64::from(
+                array.as_primitive::<IntervalYearMonthType>().value(index),
+            )));
+        }
+        DataType::Timestamp(unit, _) => (
+            match unit {
+                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(index),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<TimestampMillisecondType>()
+                    .value(index),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .value(index),
+                TimeUnit::Nanosecond => {
+                    array.as_primitive::<TimestampNanosecondType>().value(index)
+                }
+            },
+            unit,
+        ),
+        DataType::Duration(unit) => (
+            match unit {
+                TimeUnit::Second => array.as_primitive::<DurationSecondType>().value(index),
+                TimeUnit::Millisecond => {
+                    array.as_primitive::<DurationMillisecondType>().value(index)
+                }
+                TimeUnit::Microsecond => {
+                    array.as_primitive::<DurationMicrosecondType>().value(index)
+                }
+                TimeUnit::Nanosecond => array.as_primitive::<DurationNanosecondType>().value(index),
+            },
+            unit,
+        ),
+        _ => return Ok(None),
+    };
+    let micros = match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond => Some(value.div_euclid(1_000)),
+    };
+    micros.map(Some).ok_or_else(|| {
+        datafusion_common::exec_datafusion_err!("map key {value} {unit:?} overflows microseconds")
+    })
 }
 
 // Spark orders JSON keys with Java String ordering, which compares UTF-16 code units.

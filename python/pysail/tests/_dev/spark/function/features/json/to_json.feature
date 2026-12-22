@@ -257,6 +257,39 @@ Feature: to_json
         | default_result                   | false_result                     |
         | {"zeta":1,"alpha":2,"mid":3} | {"zeta":1,"alpha":2,"mid":3} |
 
+  Rule: Map key text
+
+    Scenario Outline: to_json writes a <type> map key as the number Spark stores
+      Given config spark.sql.session.timeZone = Asia/Kolkata
+      When query
+        """
+        SELECT to_json(map(<key>, 1)<options>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | type          | key                                      | options                                | result                    |
+        | DATE          | DATE'2020-01-01'                         |                                        | {"18262":1}               |
+        | DATE          | DATE'1969-12-31'                         |                                        | {"-1":1}                  |
+        | DATE          | DATE'2020-01-01'                         | , map('dateFormat', 'yyyy')            | {"18262":1}               |
+        | TIMESTAMP     | TIMESTAMP'2020-01-01 05:30:00'           |                                        | {"1577836800000000":1}    |
+        | TIMESTAMP     | TIMESTAMP'1969-12-31 23:59:59.999999'    |                                        | {"-19800000001":1}        |
+        | TIMESTAMP_NTZ | TIMESTAMP_NTZ'2020-01-01 00:00:00'       | , map('timestampNTZFormat', 'yyyy')    | {"1577836800000000":1}    |
+        | year-month    | INTERVAL '-1-2' YEAR TO MONTH            |                                        | {"-14":1}                 |
+        | day-time      | INTERVAL '1 02:03:04.5' DAY TO SECOND    |                                        | {"93784500000":1}         |
+        | day-time      | INTERVAL '-90' MINUTE                    |                                        | {"-5400000000":1}         |
+
+    Scenario: to_json writes a DATE map value with the date format
+      When query
+        """
+        SELECT to_json(map(DATE'2020-01-01', DATE'2020-01-02')) AS result
+        """
+      Then query result
+        | result                  |
+        | {"18262":"2020-01-02"}  |
+
   Rule: Sorted JSON object keys
 
     # The sortKeys JSON writer option was added in Spark 4.2.
