@@ -1519,6 +1519,26 @@ def test_string_keys_compare_spark_text_below_an_aggregate(spark, ansi, shape, s
             spark.conf.set(name, value)
 
 
+# Spark merges signed zeros of a DOUBLE key, but not inside a struct or an array.
+@pytest.mark.parametrize("shape", ["", " AND rand() >= 0"], ids=["count", "volatile"])
+@pytest.mark.parametrize(
+    ("wrap", "texts"),
+    [
+        ("named_struct('a', {})", ["{0.0}", "{-0.0}", "{1.0E7}", "{10000000.0}", "{NaN}"]),
+        ("array({})", ["[0.0]", "[-0.0]", "[1.0E7]", "[10000000.0]", "[NaN]"]),
+    ],
+    ids=["struct", "array"],
+)
+def test_nested_float_string_keys_keep_signed_zeros_apart(spark, shape, wrap, texts):
+    values = ", ".join(
+        f"({wrap.format(f'CAST({value!r} AS DOUBLE)')}, {n})" for n, value in enumerate(["-0.0", "0.0", "1e7", "NaN"])
+    )
+    outer = ", ".join(f"({n}, {text!r})" for n, text in enumerate(texts))
+    query = f"""SELECT o.id, (SELECT count(*) FROM VALUES {values} AS i(k, v) WHERE CAST(i.k AS STRING) = o.k{shape})
+        FROM VALUES {outer} AS o(id, k) ORDER BY o.id"""  # noqa: S608
+    assert [tuple(row) for row in spark.sql(query).collect()] == [(0, 1), (1, 1), (2, 1), (3, 0), (4, 1)]
+
+
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")
 @pytest.mark.parametrize(
     ("data_type", "bits"),

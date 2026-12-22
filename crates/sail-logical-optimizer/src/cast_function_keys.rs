@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -81,7 +82,7 @@ impl OptimizerRule for ProjectPredicateSubqueryCastKeys {
 /// cast of one. Where such a key is left below that aggregate, a projection computes the
 /// function as a column, after the filter's uncorrelated conditions, and the equality compares
 /// that column, so that the subquery is still decorrelated and groups by the function's value.
-/// A floating input merges NaNs and signed zeros first, as Spark's grouping does.
+/// A FLOAT or DOUBLE input merges NaNs and signed zeros first, as Spark's grouping does.
 pub(crate) fn project_cast_keys(
     plan: &LogicalPlan,
     aliases: &AliasGenerator,
@@ -197,7 +198,12 @@ fn key_column(
     let Some(cast) = cast_function(function) else {
         return Ok(conjunct);
     };
-    let input = if NormalizeFloatKeys::has_float(&cast.input.get_type(schema)?) {
+    // Spark merges NaNs and signed zeros of a FLOAT or DOUBLE key, but keeps them apart inside
+    // a struct or an array.
+    let input = if matches!(
+        cast.input.get_type(schema)?,
+        DataType::Float32 | DataType::Float64
+    ) {
         ScalarUDF::from(NormalizeFloatKeys::nan_and_zero()).call(vec![cast.input.clone()])
     } else {
         cast.input.clone()
