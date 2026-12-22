@@ -49,6 +49,10 @@ impl CastStringToNumber {
         }
     }
 
+    pub fn target(&self) -> &DataType {
+        &self.target
+    }
+
     /// The function with the given name, as [`ScalarUDFImpl::name`] gives it.
     pub fn from_name(name: &str) -> Option<Self> {
         let target = match name {

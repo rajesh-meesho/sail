@@ -8,6 +8,7 @@ use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownL
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
+mod cast_function;
 mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;

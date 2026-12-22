@@ -10,10 +10,9 @@ use datafusion_common::{Column, Result};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator};
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_logical_plan::seeded_random::{SeededRandomNode, is_reproducible_seeded_random_call};
 
+use crate::cast_function::cast_function;
 use crate::scalar_subquery_keys::normalize_user_window_keys;
 
 /// Evaluate non-equality scalar aggregates over the distinct outer values.
@@ -599,26 +598,16 @@ pub(crate) fn correlated_equality_key(expr: &Expr, cast: bool) -> Option<&Column
     }
 }
 
-/// The column that a key casts. Sail plans a strict FLOAT or DOUBLE to DECIMAL cast
-/// as a function that rounds like Spark, and an integer cast that wraps with ANSI mode off
-/// as a function too, so key them like the casts they replace; the null-on-overflow
-/// decimal form, like TRY_CAST, is not a key.
+/// The column that a key casts, with a CAST or with a function Sail plans for one. A cast that
+/// gives NULL for a value it cannot cast, like TRY_CAST, is not a key.
 pub(crate) fn cast_column(expression: &Expr) -> Option<&Column> {
     let input = match expression {
         Expr::Cast(cast) => cast.expr.as_ref(),
-        Expr::ScalarFunction(function)
-            if function
-                .func
-                .inner()
-                .downcast_ref::<FloatToDecimal>()
-                .is_some_and(|function| !function.null_on_overflow()) =>
-        {
-            function.args.first()?
+        _ => {
+            cast_function(expression)
+                .filter(|cast| !cast.null_on_failure)?
+                .input
         }
-        Expr::ScalarFunction(function) if function.func.inner().is::<LegacyCastToInteger>() => {
-            function.args.first()?
-        }
-        _ => return None,
     };
     match input {
         Expr::Column(column) => Some(column),
@@ -662,6 +651,10 @@ mod tests {
     use datafusion::functions_aggregate::expr_fn::sum;
     use datafusion::optimizer::OptimizerContext;
     use datafusion_expr::{JoinType, ScalarUDF, binary_expr, col, out_ref_col, scalar_subquery};
+    use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
+    use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+    use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
+    use sail_function::scalar::conversion::to_string::ToUtf8;
 
     use super::*;
 
@@ -731,5 +724,25 @@ mod tests {
         let d = Column::from_name("d");
         assert_eq!(correlated_equality_key(&equality, true), Some(&d));
         assert_eq!(correlated_equality_key(&equality, false), None);
+    }
+
+    #[test]
+    fn strict_string_cast_functions_are_correlation_keys() {
+        let key = |function: ScalarUDF| {
+            binary_expr(
+                function.call(vec![col("d")]),
+                Operator::Eq,
+                out_ref_col(DataType::Utf8, "k"),
+            )
+        };
+        let d = Column::from_name("d");
+        let to_utf8 = key(ScalarUDF::from(ToUtf8::new()));
+        assert_eq!(correlated_equality_key(&to_utf8, true), Some(&d));
+        assert_eq!(correlated_equality_key(&to_utf8, false), None);
+        // A string that is not a number gives NULL, so the cast is not a key.
+        let to_number = key(ScalarUDF::from(
+            CastStringToNumber::try_new(&DataType::Int64).unwrap_or_else(|| unreachable!()),
+        ));
+        assert_eq!(correlated_equality_key(&to_number, true), None);
     }
 }

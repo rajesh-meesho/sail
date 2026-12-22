@@ -41,6 +41,11 @@ impl CastStringToBoolean {
         }
     }
 
+    /// Whether a string that is not a boolean gives NULL rather than an error.
+    pub fn null_on_invalid(&self) -> bool {
+        self.null_on_invalid
+    }
+
     fn cast(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
         let [array] = args else {
             return Err(invalid_arg_count_exec_err(self.name(), (1, 1), args.len()));

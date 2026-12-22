@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::expr::{BinaryExpr, Cast};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::{Expr, LogicalPlan, Operator};
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 
-/// Restore the plain cast for strict FLOAT or DOUBLE to DECIMAL correlation keys of
-/// `IN` and `EXISTS` subqueries that native decorrelation cannot pull up.
+use crate::cast_function::cast_function;
+
+/// Restore the plain cast for correlation keys of `IN` and `EXISTS` subqueries that Sail
+/// plans as strict cast functions and native decorrelation cannot pull up.
 #[derive(Debug)]
 pub struct RestorePredicateSubqueryCastKeys;
 
@@ -65,11 +65,12 @@ impl OptimizerRule for RestorePredicateSubqueryCastKeys {
     }
 }
 
-/// Sail plans a strict FLOAT or DOUBLE to DECIMAL cast as a function that rounds like
-/// Spark, but native decorrelation pulls a correlated equality above an aggregate with
-/// aggregate functions only for a column or a cast of one. Where such a key is left
-/// below that aggregate, fall back to the plain cast, as before the function, so that
-/// the subquery is still decorrelated.
+/// Sail plans some strict casts as functions, such as FLOAT or DOUBLE to DECIMAL, which
+/// rounds like Spark, and DOUBLE to STRING, which writes Java's text. Native decorrelation
+/// pulls a correlated equality above an aggregate with aggregate functions only for a column
+/// or a cast of one. Where such a key is left below that aggregate, fall back to the plain
+/// cast, which rounds and writes text as Arrow does, so that the subquery is still
+/// decorrelated.
 pub(crate) fn restore_cast_keys(plan: &LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     restore_below(plan.clone(), false)
 }
@@ -109,33 +110,27 @@ fn restore_cast_key(expression: Expr) -> Result<Transformed<Expr>> {
     ))
 }
 
-/// The plain cast of a column that a strict FLOAT or DOUBLE to DECIMAL function replaces.
+/// The plain cast of a column that a strict cast function replaces.
 fn strict_cast(expression: &Expr) -> Option<Expr> {
-    let Expr::ScalarFunction(function) = expression else {
-        return None;
-    };
-    let decimal = function
-        .func
-        .inner()
-        .downcast_ref::<FloatToDecimal>()
-        .filter(|function| !function.null_on_overflow())?;
-    match function.args.as_slice() {
-        [column @ Expr::Column(_)] => Some(Expr::Cast(Cast::new(
-            Box::new(column.clone()),
-            DataType::Decimal128(decimal.precision(), decimal.scale()),
-        ))),
+    let cast = cast_function(expression).filter(|cast| !cast.null_on_failure)?;
+    match cast.input {
+        column @ Expr::Column(_) => {
+            Some(Expr::Cast(Cast::new(Box::new(column.clone()), cast.target)))
+        }
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::datasource::provider_as_source;
     use datafusion::functions_aggregate::expr_fn::max;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, cast, col, out_ref_col};
+    use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+    use sail_function::scalar::conversion::to_string::ToUtf8;
 
     use super::*;
 
@@ -182,6 +177,24 @@ mod tests {
                 cast(col("i.d"), DataType::Decimal128(10, 2))
                     .eq(out_ref_col(DataType::Decimal128(10, 2), "k"))
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restores_the_cast_for_a_string_key_below_an_aggregate() -> Result<()> {
+        let key = ScalarUDF::from(ToUtf8::new())
+            .call(vec![col("d")])
+            .eq(out_ref_col(DataType::Utf8, "k"));
+        let plan = scan()?
+            .filter(key)?
+            .aggregate(Vec::<Expr>::new(), vec![max(col("v"))])?
+            .build()?;
+        let result = restore_cast_keys(&plan)?;
+        assert!(result.transformed);
+        assert_eq!(
+            filters(&result.data)?,
+            vec![cast(col("i.d"), DataType::Utf8).eq(out_ref_col(DataType::Utf8, "k"))]
         );
         Ok(())
     }
