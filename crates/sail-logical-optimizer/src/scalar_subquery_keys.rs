@@ -21,10 +21,9 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
-use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
+use crate::cast_function::cast_function;
 use crate::float_decimal_keys::restore_cast_keys;
 
 mod projection;
@@ -156,10 +155,7 @@ fn native_equality(expression: &Expr) -> Option<(&Expr, &Expr)> {
         matches!(expression, Expr::Column(_))
             || matches!(expression, Expr::Cast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
             || matches!(expression, Expr::TryCast(cast) if matches!(cast.expr.as_ref(), Expr::Column(_)))
-            || matches!(expression, Expr::ScalarFunction(function)
-                if (function.func.inner().is::<FloatToDecimal>()
-                    || function.func.inner().is::<LegacyCastToInteger>())
-                    && matches!(function.args.as_slice(), [Expr::Column(_)]))
+            || cast_function(expression).is_some_and(|cast| matches!(cast.input, Expr::Column(_)))
     };
     let (left, right) = (
         strip_identity_cast(&binary.left),
@@ -574,27 +570,46 @@ fn lift_keys(
 enum KeyCast {
     Cast(FieldRef),
     TryCast(FieldRef),
-    /// A cast that Sail plans as a function: FLOAT or DOUBLE to DECIMAL rounding like Spark,
-    /// or an integer cast that wraps or saturates with ANSI mode off.
-    Function(FieldRef, Arc<ScalarUDF>),
+    /// A function that Sail plans for a cast, and whether it gives NULL for a value it
+    /// cannot cast, as TRY_CAST does.
+    Function {
+        field: FieldRef,
+        function: Arc<ScalarUDF>,
+        null_on_failure: bool,
+    },
 }
 
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::Function(field, _) => field,
+            Self::Cast(field) | Self::TryCast(field) | Self::Function { field, .. } => field,
         }
     }
 
-    fn apply(self, expression: Expr) -> Expr {
+    fn null_on_failure(&self) -> bool {
         match self {
-            Self::Cast(field) => Expr::Cast(Cast::new_from_field(Box::new(expression), field)),
-            Self::TryCast(field) => {
-                Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
-            }
-            Self::Function(_, function) => {
-                Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
-            }
+            Self::Cast(_) => false,
+            Self::TryCast(_) => true,
+            Self::Function {
+                null_on_failure, ..
+            } => *null_on_failure,
+        }
+    }
+
+    fn apply(&self, expression: Expr) -> Expr {
+        match self {
+            Self::Cast(field) => Expr::Cast(Cast::new_from_field(
+                Box::new(expression),
+                Arc::clone(field),
+            )),
+            Self::TryCast(field) => Expr::TryCast(TryCast::new_from_field(
+                Box::new(expression),
+                Arc::clone(field),
+            )),
+            Self::Function { function, .. } => Expr::ScalarFunction(ScalarFunction::new_udf(
+                Arc::clone(function),
+                vec![expression],
+            )),
         }
     }
 }
@@ -628,34 +643,20 @@ fn lifted_key<'a>(
                 outer,
             ))
         }
-        Expr::ScalarFunction(function) => {
-            if let Some(integer) = function.func.inner().downcast_ref::<LegacyCastToInteger>() {
-                let [Expr::Column(column)] = function.args.as_slice() else {
-                    return None;
-                };
-                // It never yields NULL for a value, so it is a key like CAST.
-                let field = Arc::new(Field::new("", integer.target().clone(), true));
-                return (!pinned.contains(&column.name)).then(|| {
-                    (
-                        Some(KeyCast::Function(field, Arc::clone(&function.func))),
-                        column,
-                        outer,
-                    )
-                });
-            }
-            let decimal = function.func.inner().downcast_ref::<FloatToDecimal>()?;
-            let [Expr::Column(column)] = function.args.as_slice() else {
+        Expr::ScalarFunction(_) => {
+            let cast = cast_function(inner)?;
+            let Expr::Column(column) = cast.input else {
                 return None;
             };
-            let field = Arc::new(Field::new(
-                "",
-                DataType::Decimal128(decimal.precision(), decimal.scale()),
-                true,
-            ));
-            // The null-on-overflow form is a key like TRY_CAST, the strict form like CAST.
-            (decimal.null_on_overflow() || !pinned.contains(&column.name)).then(|| {
+            // A function that gives NULL for a value it cannot cast is a key like TRY_CAST, and
+            // any other like CAST.
+            (cast.null_on_failure || !pinned.contains(&column.name)).then(|| {
                 (
-                    Some(KeyCast::Function(field, Arc::clone(&function.func))),
+                    Some(KeyCast::Function {
+                        field: Arc::new(Field::new("", cast.target, true)),
+                        function: Arc::clone(cast.function),
+                        null_on_failure: cast.null_on_failure,
+                    }),
                     column,
                     outer,
                 )
@@ -1155,31 +1156,38 @@ impl Lift<'_> {
             } else {
                 outer
             };
-            let float_string_nan =
-                if matches!(cast, Some(KeyCast::Cast(_))) && data_type.is_string() {
-                    input
-                        .schema()
-                        .qualified_field_from_column(&column)
-                        .ok()
-                        .and_then(|(_, field)| match field.data_type() {
-                            DataType::Float32 => {
-                                Some(ScalarValue::Float32(Some(f32::from_bits(0x7fc0_0000))))
-                            }
-                            DataType::Float64 => Some(ScalarValue::Float64(Some(f64::from_bits(
-                                0x7ff8_0000_0000_0000,
-                            )))),
-                            _ => None,
-                        })
-                } else {
-                    None
-                };
+            let float_string_nan = if cast.as_ref().is_some_and(|cast| !cast.null_on_failure())
+                && data_type.is_string()
+            {
+                input
+                    .schema()
+                    .qualified_field_from_column(&column)
+                    .ok()
+                    .and_then(|(_, field)| match field.data_type() {
+                        DataType::Float32 => {
+                            Some(ScalarValue::Float32(Some(f32::from_bits(0x7fc0_0000))))
+                        }
+                        DataType::Float64 => Some(ScalarValue::Float64(Some(f64::from_bits(
+                            0x7ff8_0000_0000_0000,
+                        )))),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
             // Match Spark's float-to-string shortcut, including its signed-zero
             // collapse. Only this private key merges NaN payloads; raw values stay intact.
+            // DataFusion pulls a correlation above a window or an aggregate only when it compares
+            // a column or a native cast of one, so a cast function's key is its result.
             let key = if let Some(nan) = float_string_nan {
-                ScalarUDF::from(NormalizeFloatKeys::new())
-                    .call(vec![nanvl(Expr::Column(column), lit(nan))])
+                let normalized = ScalarUDF::from(NormalizeFloatKeys::new())
+                    .call(vec![nanvl(Expr::Column(column), lit(nan))]);
+                match &cast {
+                    Some(cast @ KeyCast::Function { .. }) => cast.apply(normalized),
+                    _ => normalized,
+                }
             } else if !canonical
-                && !matches!(cast, Some(KeyCast::TryCast(_)))
+                && matches!(cast, None | Some(KeyCast::Cast(_)))
                 && input
                     .schema()
                     .qualified_field_from_column(&column)
@@ -1188,7 +1196,7 @@ impl Lift<'_> {
                 // Group injective casts by their input; the comparison casts each group.
                 Expr::Column(column)
             } else {
-                let value = match cast {
+                let value = match &cast {
                     Some(cast) => cast.apply(Expr::Column(column)),
                     None => Expr::Column(column),
                 };
@@ -1393,8 +1401,97 @@ mod tests {
     use datafusion_expr::execution_props::ExecutionProps;
     use datafusion_expr::logical_plan::EmptyRelation;
     use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+    use sail_function::scalar::conversion::to_string::ToUtf8;
 
     use super::*;
+
+    #[test]
+    fn float_string_function_keys_are_the_function_results() -> Result<()> {
+        let raw: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::from_bits(0xfff8_0000_0000_0042)),
+            Some(1e7),
+            None,
+        ]));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "raw",
+            DataType::Float64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![raw])?;
+        let input = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(schema.as_ref().clone())?),
+        }));
+        let to_utf8 = Arc::new(ScalarUDF::from(ToUtf8::new()));
+        for windowed in [false, true] {
+            let outer = Expr::OuterReferenceColumn(
+                Arc::new(Field::new("outer", DataType::Utf8, true)),
+                Column::from_name("outer"),
+            );
+            let mut pending = vec![Pending {
+                cast: Some(KeyCast::Function {
+                    field: Arc::new(Field::new("", DataType::Utf8, true)),
+                    function: Arc::clone(&to_utf8),
+                    null_on_failure: false,
+                }),
+                column: Column::from_name("raw"),
+                outer: outer.clone(),
+            }];
+            let aliases = AliasGenerator::new();
+            let mut reserved = BTreeSet::new();
+            let pinned = HashSet::new();
+            let domains = BTreeSet::new();
+            let mut lift = Lift {
+                aliases: &aliases,
+                reserved: &mut reserved,
+                pinned: &pinned,
+                domains: &domains,
+                hidden: HashSet::new(),
+                reads_grouping_id: false,
+                grouping_ids_fit: true,
+                open_mask: None,
+                masked: false,
+                grouping_set_ancestors: 0,
+            };
+            let mut keys = BTreeSet::new();
+            let plan = lift.materialize(Arc::clone(&input), &mut pending, &mut keys, windowed)?;
+            let LogicalPlan::Filter(filter) = plan.as_ref() else {
+                panic!("expected correlation filter")
+            };
+            let Expr::BinaryExpr(predicate) = &filter.predicate else {
+                panic!("expected equality")
+            };
+            let Expr::Cast(compared) = predicate.left.as_ref() else {
+                panic!("expected a native cast that decorrelation can pull up")
+            };
+            assert_eq!(compared.field.data_type(), &DataType::Utf8);
+            assert_eq!(predicate.right.as_ref(), &outer);
+            let LogicalPlan::Projection(projection) = filter.input.as_ref() else {
+                panic!("expected private projection")
+            };
+            let Expr::Alias(key) = &projection.expr[1] else {
+                panic!("expected private key")
+            };
+            assert_eq!(key.expr.get_type(input.schema())?, DataType::Utf8);
+            // The key merges signed zeros and NaN payloads before it writes Spark's text.
+            let physical = create_physical_expr(
+                &key.expr,
+                input.schema(),
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )?;
+            let values = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let values = values.as_string::<i32>();
+            assert_eq!(
+                (0..4).map(|i| values.value(i)).collect::<Vec<_>>(),
+                ["0.0", "0.0", "NaN", "1.0E7"]
+            );
+            assert!(values.is_null(4));
+        }
+        Ok(())
+    }
 
     #[test]
     fn float_string_shortcut_uses_private_numeric_keys_and_keeps_string_comparison() -> Result<()> {
