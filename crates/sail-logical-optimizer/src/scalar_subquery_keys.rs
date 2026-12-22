@@ -24,7 +24,7 @@ use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::cast_function::cast_function;
-use crate::float_decimal_keys::restore_cast_keys;
+use crate::float_decimal_keys::project_cast_keys;
 
 mod projection;
 
@@ -132,7 +132,7 @@ fn normalize_subqueries(
                     kind,
                 )?
                 .transform_data(|plan| match kind {
-                    SubqueryKind::Scalar => restore_cast_keys(&plan),
+                    SubqueryKind::Scalar => project_cast_keys(&plan),
                     SubqueryKind::Predicate => Ok(Transformed::no(plan)),
                 })?;
                 if result.transformed {
