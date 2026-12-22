@@ -37,40 +37,26 @@ Feature: CAST(x AS STRING) renders each type the way Spark does
         | <result> |
 
       Examples:
-        | case                            | input                            | result    |
-        | whole value keeps a .0 suffix   | CAST(8 AS DOUBLE)                | 8.0       |
-        | positive zero                   | CAST(0.0 AS DOUBLE)              | 0.0       |
-        | a round hundred is not special  | CAST(100 AS DOUBLE)              | 100.0     |
-        | just below the upper threshold  | CAST(9999999.0 AS DOUBLE)        | 9999999.0 |
-        | at the lower threshold          | 1e-3                             | 0.001     |
-
-    @sail-bug
-    Scenario Outline: DOUBLE rendering Sail gets wrong: <case>
-      When query
-        """
-        SELECT CAST(<input> AS STRING) AS result
-        """
-      Then query result
-        | result   |
-        | <result> |
-
-      Examples:
-        | case                                | input                       | result                  |
-        | at the upper threshold, scientific  | 1e7                         | 1.0E7                   |
-        | one step below the lower threshold  | 1e-4                        | 1.0E-4                  |
-        | small negative exponent             | 1.0E-5                      | 1.0E-5                  |
-        | large positive exponent             | 1e100                       | 1.0E100                 |
-        | large negative value                | -1e100                      | -1.0E100                |
-        | uppercase E on MAX_VALUE            | 1.7976931348623157E308      | 1.7976931348623157E308  |
-        | uppercase E on MIN_NORMAL           | 2.2250738585072014E-308     | 2.2250738585072014E-308 |
-        | smallest subnormal                  | 4.9E-324                    | 4.9E-324                |
-        | positive infinity is a word         | CAST('Infinity' AS DOUBLE)  | Infinity                |
-        | negative infinity is a word         | CAST('-Infinity' AS DOUBLE) | -Infinity               |
-        | nine-digit whole value goes sci     | CAST(123456789.0 AS DOUBLE) | 1.23456789E8            |
+        | case                               | input                       | result                  |
+        | whole value keeps a .0 suffix      | CAST(8 AS DOUBLE)           | 8.0                     |
+        | positive zero                      | CAST(0.0 AS DOUBLE)         | 0.0                     |
+        | a round hundred is not special     | CAST(100 AS DOUBLE)         | 100.0                   |
+        | just below the upper threshold     | CAST(9999999.0 AS DOUBLE)   | 9999999.0               |
+        | at the lower threshold             | 1e-3                        | 0.001                   |
+        | at the upper threshold, scientific | 1e7                         | 1.0E7                   |
+        | one step below the lower threshold | 1e-4                        | 1.0E-4                  |
+        | small negative exponent            | 1.0E-5                      | 1.0E-5                  |
+        | large positive exponent            | 1e100                       | 1.0E100                 |
+        | large negative value               | -1e100                      | -1.0E100                |
+        | uppercase E on MAX_VALUE           | 1.7976931348623157E308      | 1.7976931348623157E308  |
+        | uppercase E on MIN_NORMAL          | 2.2250738585072014E-308     | 2.2250738585072014E-308 |
+        | smallest subnormal                 | 4.9E-324                    | 4.9E-324                |
+        | positive infinity is a word        | CAST('Infinity' AS DOUBLE)  | Infinity                |
+        | negative infinity is a word        | CAST('-Infinity' AS DOUBLE) | -Infinity               |
+        | nine-digit whole value goes sci    | CAST(123456789.0 AS DOUBLE) | 1.23456789E8            |
 
     Scenario: NaN renders as NaN
-      # The one special value both engines already spell the same way; kept as the
-      # contrasting half of the Infinity pair above.
+      # Double.toString spells NaN as a word, like the infinities above.
       When query
         """
         SELECT CAST(CAST('NaN' AS DOUBLE) AS STRING) AS result
@@ -79,7 +65,6 @@ Feature: CAST(x AS STRING) renders each type the way Spark does
         | result |
         | NaN    |
 
-    @sail-bug
     Scenario Outline: FLOAT uses the SAME thresholds as DOUBLE: <case>
       # Float.toString switches to scientific at the identical 1e-3 / 1e7 boundaries, so a
       # renderer that special-cases only f64 diverges here.

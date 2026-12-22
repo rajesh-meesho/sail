@@ -167,17 +167,6 @@ Feature: bround comprehensive tests
         | -Infinity |
         | -2.0      |
 
-    @sail-bug
-    # Pre-existing Float32 mismatch: `return_field_from_args` promises Float64
-    # (spark_bround.rs:69-72) while the Float32 branch yields a Float32Array
-    # (spark_bround.rs:141-148). The special-value semantics themselves match Spark;
-    # the declared type is what diverges, asserted directly by "a FLOAT input keeps
-    # FLOAT" under `Rule: Output schema`.
-    # This scenario asserts VALUES, so unlike that one it executes: what makes it
-    # fail is the type check in datafusion-expr/src/udf.rs:277, which is
-    # `#[cfg(debug_assertions)]`. In a release build it may instead fail on Arrow's
-    # RecordBatch column-type validation, or not at all — and `@sail-bug` is
-    # xfail(strict=True), so an XPASS turns CI red. Not measured against release.
     Scenario: bround FLOAT column with NULL NaN and Infinity mix
       When query
         """
@@ -251,7 +240,6 @@ Feature: bround comprehensive tests
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null numeric literal is nullable (inherently nullable in Spark)
       When query
         """
@@ -297,16 +285,11 @@ Feature: bround comprehensive tests
     # from `return_field_from_args` at plan time, so it is identical in debug and release; the
     # runtime type check is debug-only (datafusion-expr/src/udf.rs:277).
     #
-    # Two DIFFERENT Sail bugs are recorded below, despite the shared Rule:
-    #   - FLOAT and DECIMAL: the type is declared wrong (`Float64`, spark_bround.rs:69-72).
-    #   - TINYINT and SMALLINT: the input is REJECTED outright — `Int8`/`Int16` have no arm in
-    #     `return_field_from_args` and fall through to `unsupported_data_type_exec_err`. The
-    #     `coerce_types` that would widen them (spark_bround.rs:191) is dead code, because the
-    #     signature is `variadic_any` and DataFusion only consults `coerce_types` for
-    #     `TypeSignature::UserDefined`. So fixing type propagation alone will NOT turn these two
-    #     green, and `strict=True` will not flag the tags as outdated either.
+    # TINYINT and SMALLINT are a known Sail bug: `Int8`/`Int16` have no arm in
+    # `return_field_from_args`, and the `coerce_types` that would widen them is not consulted,
+    # because the signature is `variadic_any` and DataFusion only consults `coerce_types` for
+    # `TypeSignature::UserDefined`.
 
-    @sail-bug
     Scenario: a FLOAT input keeps FLOAT
       When query
         """
@@ -318,7 +301,6 @@ Feature: bround comprehensive tests
          |-- result: float (nullable = true)
         """
 
-    @sail-bug
     Scenario: a DECIMAL input keeps an adjusted DECIMAL
       When query
         """

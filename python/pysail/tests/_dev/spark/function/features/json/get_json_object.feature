@@ -129,8 +129,7 @@ Feature: get_json_object extracts values via a Spark JSONPath
         | result |
         | b      |
 
-    # Sail returns the wrong value on the column path: Sail returns NULL for every row.
-    @function(columnargs) @sail-bug
+    @function(columnargs)
     Scenario Outline: Get_json_object: <case>
       When query
         """
