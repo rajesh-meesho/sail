@@ -73,6 +73,22 @@ Feature: Semi join support
         | name | amount |
         | Bob  | 200    |
 
+    Scenario: correlated NOT IN subquery over a sorted input keeps the order of the input
+      When query
+        """
+        SELECT collect_list(k) AS ks FROM (
+          SELECT * FROM (
+            SELECT * FROM VALUES (1, 10), (2, 20), (3, NULL), (4, 30) AS t(k, d) ORDER BY k DESC
+          ) o
+          WHERE o.d NOT IN (
+            SELECT s.d FROM VALUES (1, 10), (2, CAST(NULL AS INT)) AS s(k, d) WHERE s.k = o.k
+          )
+        )
+        """
+      Then query result ordered
+        | ks     |
+        | [4, 3] |
+
   # RIGHT SEMI/ANTI JOIN is not valid Spark SQL syntax; only available via the DataFrame API.
   # See https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-join.html
   Rule: RIGHT SEMI JOIN with ON condition
