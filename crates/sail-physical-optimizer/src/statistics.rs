@@ -255,6 +255,7 @@ impl StatisticsProvider for FilterConjunctStatisticsProvider {
             return Ok(StatisticsResult::Delegate);
         }
 
+        let default_selectivity = f64::from(filter.default_selectivity()) / 100.0;
         let mut analyzed = vec![];
         let mut in_lists: Vec<(usize, Vec<ScalarValue>)> = vec![];
         let mut selectivity = 1.0;
@@ -295,7 +296,7 @@ impl StatisticsProvider for FilterConjunctStatisticsProvider {
         for (index, values) in &in_lists {
             match column_statistics
                 .get(*index)
-                .and_then(|stats| in_list_selectivity(values, stats))
+                .and_then(|stats| in_list_selectivity(values, stats, default_selectivity))
             {
                 Some(value) => {
                     selectivity *= value;
@@ -308,7 +309,7 @@ impl StatisticsProvider for FilterConjunctStatisticsProvider {
             return Ok(StatisticsResult::Delegate);
         }
         if unestimated {
-            selectivity *= f64::from(filter.default_selectivity()) / 100.0;
+            selectivity *= default_selectivity;
         }
         let rows = ((input_rows as f64) * selectivity).ceil() as usize;
 
@@ -366,11 +367,16 @@ fn in_list_values(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, Vec<ScalarValu
 }
 
 /// The fraction of rows whose column holds one of `values`: the number of values within
-/// the column's bounds over the column's distinct count, or over the span of its integer
-/// or date bounds when the distinct count is unknown. Returns `None` for columns without
-/// such statistics.
-fn in_list_selectivity(values: &[ScalarValue], stats: &ColumnStatistics) -> Option<f64> {
-    let domain = column_domain_bound(stats)?;
+/// the column's bounds over the column's distinct count. As bounds that are not exact may
+/// be out of date, a list with values outside them counts at least one value. Without a
+/// distinct count, the span of integer or date bounds stands for it, and the fraction is
+/// at least `default_selectivity`, since the span does not tell how the rows spread over
+/// the values. Returns `None` for columns without such statistics.
+fn in_list_selectivity(
+    values: &[ScalarValue],
+    stats: &ColumnStatistics,
+    default_selectivity: f64,
+) -> Option<f64> {
     let (min, max) = (stats.min_value.get_value(), stats.max_value.get_value());
     let inside = values
         .iter()
@@ -378,7 +384,22 @@ fn in_list_selectivity(values: &[ScalarValue], stats: &ColumnStatistics) -> Opti
             !min.is_some_and(|min| *value < min) && !max.is_some_and(|max| *value > max)
         })
         .count();
-    Some((inside as f64 / domain as f64).min(1.0))
+    let exact_bounds = matches!(stats.min_value, Precision::Exact(_))
+        && matches!(stats.max_value, Precision::Exact(_));
+    let counted = if exact_bounds || values.is_empty() {
+        inside
+    } else {
+        inside.max(1)
+    };
+    if let Some(&ndv) = stats.distinct_count.get_value() {
+        return Some((counted as f64 / ndv.max(1) as f64).min(1.0));
+    }
+    let span = scalar_integer_span(min?, max?)?;
+    Some(
+        (counted as f64 / span.max(1) as f64)
+            .max(default_selectivity)
+            .min(1.0),
+    )
 }
 
 /// Narrows column statistics to the intervals that analysis of a predicate leaves. The
@@ -1371,28 +1392,41 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("price", DataType::Int64, false),
+            Field::new("code", DataType::Int32, false),
+            Field::new("n", DataType::Int32, false),
         ]));
         let mut id = ColumnStatistics::new_unknown();
         id.min_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
         id.max_value = Precision::Inexact(ScalarValue::Int32(Some(1_000)));
+        id.distinct_count = Precision::Inexact(1_000);
         let mut price = ColumnStatistics::new_unknown();
         price.min_value = Precision::Inexact(ScalarValue::Int64(Some(0)));
         price.max_value = Precision::Inexact(ScalarValue::Int64(Some(99)));
-        let input = stats_exec(Arc::clone(&schema), 100_000, vec![id, price]);
+        let mut code = ColumnStatistics::new_unknown();
+        code.min_value = Precision::Inexact(ScalarValue::Int32(Some(0)));
+        code.max_value = Precision::Inexact(ScalarValue::Int32(Some(1_000_000)));
+        let mut n = ColumnStatistics::new_unknown();
+        n.min_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
+        n.max_value = Precision::Inexact(ScalarValue::Int32(Some(1_000)));
+        let input = stats_exec(Arc::clone(&schema), 100_000, vec![id, price, code, n]);
         let id_col = Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>;
         let price_col = Arc::new(Column::new("price", 1)) as Arc<dyn PhysicalExpr>;
-        let in_list = |values: &[i32]| -> Result<Arc<dyn PhysicalExpr>> {
-            let list = values
-                .iter()
-                .map(|v| Arc::new(Literal::new(ScalarValue::Int32(Some(*v)))) as _)
-                .collect();
-            datafusion::physical_expr::expressions::in_list(
-                Arc::clone(&id_col),
-                list,
-                &false,
-                &schema,
-            )
-        };
+        let code_col = Arc::new(Column::new("code", 2)) as Arc<dyn PhysicalExpr>;
+        let n_col = Arc::new(Column::new("n", 3)) as Arc<dyn PhysicalExpr>;
+        let in_list_of =
+            |column: &Arc<dyn PhysicalExpr>, values: &[i32]| -> Result<Arc<dyn PhysicalExpr>> {
+                let list = values
+                    .iter()
+                    .map(|v| Arc::new(Literal::new(ScalarValue::Int32(Some(*v)))) as _)
+                    .collect();
+                datafusion::physical_expr::expressions::in_list(
+                    Arc::clone(column),
+                    list,
+                    &false,
+                    &schema,
+                )
+            };
+        let in_list = |values: &[i32]| in_list_of(&id_col, values);
         let price_below_50 = Arc::new(BinaryExpr::new(
             Arc::clone(&price_col),
             Operator::Lt,
@@ -1425,9 +1459,9 @@ mod tests {
         let default_rows = rows(not_in)?.unwrap_or_default();
         assert!(default_rows >= 20_000, "{default_rows}");
         // An IN list within an equality on its column keeps the rows of the equality.
-        let id_is = |value: i32, op: Operator| -> Arc<dyn PhysicalExpr> {
+        let n_is = |value: i32, op: Operator| -> Arc<dyn PhysicalExpr> {
             Arc::new(BinaryExpr::new(
-                Arc::clone(&id_col),
+                Arc::clone(&n_col),
                 op,
                 Arc::new(Literal::new(ScalarValue::Int32(Some(value)))),
             ))
@@ -1436,13 +1470,17 @@ mod tests {
             Arc::new(BinaryExpr::new(l, Operator::And, r))
         };
         assert_eq!(
-            rows(and(in_list(&[7, 8])?, id_is(8, Operator::Eq)))?,
+            rows(and(in_list_of(&n_col, &[7, 8])?, n_is(8, Operator::Eq)))?,
             Some(100)
         );
-        // Values outside a range on the column are not counted: 2 of 99 ids below 100.
-        let ranged = rows(and(in_list(&[7, 8, 900])?, id_is(100, Operator::Lt)))?;
+        // Within a range on a column without a distinct count, the list keeps the default
+        // selectivity of the rows in the range.
+        let ranged = rows(and(
+            in_list_of(&n_col, &[7, 8, 900])?,
+            n_is(100, Operator::Lt),
+        ))?;
         assert!(
-            ranged.is_some_and(|r| (190..=210).contains(&r)),
+            ranged.is_some_and(|r| (1_900..=2_100).contains(&r)),
             "{ranged:?}"
         );
         // IN lists on one column keep their common values.
@@ -1450,6 +1488,17 @@ mod tests {
             rows(and(in_list(&[7, 8, 9])?, in_list(&[8, 9, 10])?))?,
             Some(200)
         );
+        // Values outside bounds that are not exact count as one value.
+        assert_eq!(rows(in_list(&[5_000, 6_000])?)?, Some(100));
+        // Without a distinct count, a list keeps at least the default selectivity.
+        let codes = rows(in_list_of(&code_col, &[1, 2, 3, 4])?)?.unwrap_or_default();
+        assert!(codes >= 20_000, "{codes}");
+        let codes = rows(and(
+            in_list_of(&code_col, &[1, 2, 3, 4])?,
+            Arc::clone(&price_below_50),
+        ))?
+        .unwrap_or_default();
+        assert!((9_000..=11_000).contains(&codes), "{codes}");
         Ok(())
     }
 
