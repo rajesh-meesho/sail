@@ -25,10 +25,12 @@ use crate::eliminate_sorts::{
 /// terms of their inputs. It is placed below the lowest join it reaches, and is left in place
 /// if it reaches none. Joins with a volatile condition are neither moved nor moved through.
 ///
-/// Only a join whose right input keeps some rows of one table, or reads a list of values,
-/// is moved (see [`is_selective_relation`]). Checking every row of a large input against
-/// such an input is cheap, while a join against a large right input costs less above the
-/// joins that remove rows of its left input first.
+/// Only a join with an equality condition whose right input keeps some rows of one table, or
+/// reads a list of values, is moved (see [`is_selective_relation`]). Checking every row of a
+/// large input against such an input is cheap, while a join against a large right input, or
+/// a nested loop join, costs less above the joins that remove rows of its left input first.
+/// For the same reason the join does not move below an inner join whose other input is such
+/// a relation too, since either join may be the one that removes more rows.
 #[derive(Debug, Default)]
 pub struct PushDownLeftSemiAntiJoinThroughJoin;
 
@@ -90,6 +92,7 @@ fn is_selective_relation(plan: &LogicalPlan) -> bool {
 
 fn push_through_joins(join: Join) -> Result<Transformed<LogicalPlan>> {
     if !matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+        || join.on.is_empty()
         || !is_deterministic(&join)
         || !is_selective_relation(&join.right)
     {
@@ -128,6 +131,14 @@ fn push_through_joins(join: Join) -> Result<Transformed<LogicalPlan>> {
                     JoinType::Inner | JoinType::Right if in_right && !in_left => 1,
                     _ => break,
                 };
+                let other = if index == 0 {
+                    &input.right
+                } else {
+                    &input.left
+                };
+                if input.join_type == JoinType::Inner && is_selective_relation(other) {
+                    break;
+                }
                 (index, condition.clone())
             }
             LogicalPlan::Join(_) => break,
@@ -362,6 +373,48 @@ mod tests {
             .build()?;
         let plan = against(values)?;
         assert!(is_below(&plan, "LeftSemi", "Inner Join"), "{plan:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn semi_joins_without_an_equality_condition_are_not_moved() -> Result<()> {
+        let plan = optimize(
+            joined(JoinType::Inner)?
+                .join(
+                    scan("c")?.filter(col("c.k").gt(lit(1_i64)))?.build()?,
+                    JoinType::LeftSemi,
+                    (Vec::<Column>::new(), Vec::<Column>::new()),
+                    Some(col("a.v").lt(col("c.v"))),
+                )?
+                .build()?,
+        )?;
+        assert!(is_below(&plan, "Inner Join", "LeftSemi"), "{plan:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn semi_joins_stay_above_inner_joins_with_a_filtered_table() -> Result<()> {
+        let with_filtered = |join_type: JoinType| {
+            scan("a")?.join(
+                scan("b")?.filter(col("b.v").gt(lit(1_i64)))?.build()?,
+                join_type,
+                (vec![column("a.k")], vec![column("b.k")]),
+                None,
+            )
+        };
+        let plan = optimize(semi(
+            with_filtered(JoinType::Inner)?,
+            JoinType::LeftSemi,
+            "a.v",
+        )?)?;
+        assert!(is_below(&plan, "Inner Join", "LeftSemi"), "{plan:#?}");
+        // A left join keeps every row of its left input.
+        let plan = optimize(semi(
+            with_filtered(JoinType::Left)?,
+            JoinType::LeftSemi,
+            "a.v",
+        )?)?;
+        assert!(is_below(&plan, "LeftSemi", "Left Join"), "{plan:#?}");
         Ok(())
     }
 
