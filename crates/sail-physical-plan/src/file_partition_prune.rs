@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
@@ -25,14 +23,14 @@ use datafusion_common::{Result, ScalarValue, Statistics, plan_datafusion_err, pl
 /// Reads only the files of a file scan whose partition values satisfy a predicate.
 ///
 /// The predicate refers to the partition columns of the scan by their position among
-/// them. It is evaluated when the node is first executed, so it may read the results of
-/// scalar subqueries. All partitions of the node share one selection. Unless the scan has
-/// an output ordering or an output partitioning, the selected files are spread over all
-/// partitions by size; otherwise each selected file stays in the partition it was in.
+/// them, or to no column. It is evaluated when the node is first executed, so it may read
+/// the results of scalar subqueries. Each selected file stays in its file group, so every
+/// partition reads a subset of its own files whatever the other partitions select, as when
+/// each task of a cluster stage selects on its own.
 ///
 /// The input is the scan, possibly below operators with a single input that keep its
-/// rows, such as those added to trace execution. When the predicate cannot be evaluated,
-/// the scan reads all of its files.
+/// rows, such as those added to trace execution. A file whose partition values the
+/// predicate cannot evaluate is read.
 #[derive(Debug)]
 pub struct FilePartitionPruneExec {
     input: Arc<dyn ExecutionPlan>,
@@ -88,43 +86,49 @@ impl FilePartitionPruneExec {
         if files.is_empty() {
             return Ok(None);
         }
-        let keep =
-            evaluate_partition_predicate(&self.predicate, &partition_schema_of(config), &files)?;
-        let pruned = keep.iter().filter(|&&keep| !keep).count();
+        let schema = partition_schema_of(config);
+        let keep = match evaluate_partition_predicate(&self.predicate, &schema, &files) {
+            Ok(keep) => keep.into_iter().map(Some).collect::<Vec<_>>(),
+            // An error for the values of one file, such as a value that a cast rejects,
+            // fails the whole batch, so each file is evaluated on its own.
+            Err(_) => files
+                .iter()
+                .map(|file| {
+                    evaluate_partition_predicate(&self.predicate, &schema, &[*file])
+                        .ok()
+                        .and_then(|keep| keep.first().copied())
+                })
+                .collect(),
+        };
+        let pruned = keep.iter().filter(|keep| **keep == Some(false)).count();
+        let unevaluated = keep.iter().filter(|keep| keep.is_none()).count();
         MetricBuilder::new(&self.metrics)
             .global_counter("files_pruned")
             .add(pruned);
         MetricBuilder::new(&self.metrics)
             .global_counter("files_selected")
             .add(files.len() - pruned);
+        MetricBuilder::new(&self.metrics)
+            .global_counter("files_unevaluated")
+            .add(unevaluated);
         if pruned == 0 {
             return Ok(None);
         }
 
-        let groups = if config.output_ordering.is_empty() && config.output_partitioning.is_none() {
-            let selected = files
-                .into_iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(file, _)| file.clone())
-                .collect();
-            spread_files(selected, config.file_groups.len())
-        } else {
-            let mut keep = keep.into_iter();
-            config
-                .file_groups
-                .iter()
-                .map(|group| {
-                    FileGroup::new(
-                        group
-                            .iter()
-                            .filter(|_| keep.next().unwrap_or(true))
-                            .cloned()
-                            .collect(),
-                    )
-                })
-                .collect()
-        };
+        let mut keep = keep.into_iter().map(|keep| keep.unwrap_or(true));
+        let groups = config
+            .file_groups
+            .iter()
+            .map(|group| {
+                FileGroup::new(
+                    group
+                        .iter()
+                        .filter(|_| keep.next().unwrap_or(true))
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .collect();
         let scan = DataSourceExec::from_data_source(
             FileScanConfigBuilder::from(config.clone())
                 .with_file_groups(groups)
@@ -221,24 +225,6 @@ fn evaluate_partition_predicate(
         .collect())
 }
 
-/// Assigns each file, largest first, to the group with the fewest bytes so far.
-fn spread_files(files: Vec<PartitionedFile>, count: usize) -> Vec<FileGroup> {
-    let mut files = files.into_iter().enumerate().collect::<Vec<_>>();
-    files.sort_by_key(|(index, file)| (Reverse(file.effective_size()), *index));
-    let mut groups = vec![Vec::new(); count.max(1)];
-    let mut sizes = (0..groups.len())
-        .map(|index| Reverse((0u64, index)))
-        .collect::<BinaryHeap<_>>();
-    for (_, file) in files {
-        let Some(Reverse((size, index))) = sizes.pop() else {
-            break;
-        };
-        sizes.push(Reverse((size + file.effective_size(), index)));
-        groups[index].push(file);
-    }
-    groups.into_iter().map(FileGroup::new).collect()
-}
-
 impl DisplayAs for FilePartitionPruneExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}: predicate={}", Self::static_name(), self.predicate)
@@ -321,25 +307,30 @@ impl ExecutionPlan for FilePartitionPruneExec {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::compute::CastOptions;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::datasource::physical_plan::ParquetSource;
     use datafusion::datasource::table_schema::TableSchema;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 
     use super::*;
 
-    fn file(name: &str, size: u64, day: Option<i32>) -> PartitionedFile {
-        let mut file = PartitionedFile::new(name, size);
-        file.partition_values = vec![ScalarValue::Date32(day)];
+    fn file(name: &str, value: ScalarValue) -> PartitionedFile {
+        let mut file = PartitionedFile::new(name, 10);
+        file.partition_values = vec![value];
         file
     }
 
-    fn scan(groups: Vec<Vec<PartitionedFile>>) -> Arc<dyn ExecutionPlan> {
+    fn day(name: &str, day: Option<i32>) -> PartitionedFile {
+        file(name, ScalarValue::Date32(day))
+    }
+
+    fn scan(partition: Field, groups: Vec<Vec<PartitionedFile>>) -> Arc<dyn ExecutionPlan> {
         let file_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
         let table_schema = TableSchema::builder(file_schema)
-            .with_table_partition_cols(vec![Arc::new(Field::new("dt", DataType::Date32, true))])
+            .with_table_partition_cols(vec![Arc::new(partition)])
             .build();
         let config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),
@@ -348,6 +339,10 @@ mod tests {
         .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
         .build();
         DataSourceExec::from_data_source(config)
+    }
+
+    fn day_scan(groups: Vec<Vec<PartitionedFile>>) -> Arc<dyn ExecutionPlan> {
+        scan(Field::new("dt", DataType::Date32, true), groups)
     }
 
     fn day_equals(day: i32) -> Arc<dyn PhysicalExpr> {
@@ -374,53 +369,55 @@ mod tests {
     }
 
     #[test]
-    fn test_selected_files_are_spread_over_all_partitions() -> Result<()> {
-        let input = scan(vec![
-            vec![file("a", 10, Some(1)), file("b", 30, Some(2))],
-            vec![file("c", 20, Some(2)), file("d", 40, None)],
-            vec![file("e", 50, Some(2))],
+    fn test_selected_files_stay_in_their_groups() -> Result<()> {
+        let input = day_scan(vec![
+            vec![day("a", Some(1)), day("b", Some(2))],
+            vec![day("c", Some(2)), day("d", None)],
+            vec![day("e", Some(1))],
         ]);
         let exec = FilePartitionPruneExec::new(input, day_equals(2));
         assert_eq!(
             selected_groups(&exec),
-            vec![
-                vec!["e".to_string()],
-                vec!["b".to_string()],
-                vec!["c".to_string()]
-            ]
+            vec![vec!["b".to_string()], vec!["c".to_string()], vec![]]
         );
         Ok(())
     }
 
     #[test]
-    fn test_selected_files_keep_their_partition_with_an_output_ordering() -> Result<()> {
-        let input = scan(vec![
-            vec![file("a", 10, Some(1)), file("b", 30, Some(2))],
-            vec![file("c", 20, Some(2)), file("d", 40, Some(1))],
-        ]);
-        let config = find_file_scan(&input)
-            .cloned()
-            .ok_or_else(|| plan_datafusion_err!("expected a file scan"))?;
-        let ordering = datafusion::physical_expr::LexOrdering::new(vec![
-            datafusion::physical_expr::PhysicalSortExpr::new_default(Arc::new(Column::new("v", 0))),
-        ])
-        .ok_or_else(|| plan_datafusion_err!("expected an ordering"))?;
-        let input: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
-            FileScanConfigBuilder::from(config)
-                .with_output_ordering(vec![ordering])
-                .build(),
+    fn test_files_are_evaluated_one_by_one_when_the_batch_fails() -> Result<()> {
+        let value = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+        let input = scan(
+            Field::new("p", DataType::Utf8, true),
+            vec![vec![
+                file("a", value("1")),
+                file("b", value("x")),
+                file("c", value("2")),
+            ]],
         );
-        let exec = FilePartitionPruneExec::new(input, day_equals(2));
+        let strict = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(CastExpr::new(
+                Arc::new(Column::new("p", 0)),
+                DataType::Int32,
+                Some(strict),
+            )),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let exec = FilePartitionPruneExec::new(input, predicate);
         assert_eq!(
             selected_groups(&exec),
-            vec![vec!["b".to_string()], vec!["c".to_string()]]
+            vec![vec!["b".to_string(), "c".to_string()]]
         );
         Ok(())
     }
 
     #[test]
     fn test_all_files_are_read_when_the_predicate_fails() -> Result<()> {
-        let input = scan(vec![vec![file("a", 10, Some(1)), file("b", 30, Some(2))]]);
+        let input = day_scan(vec![vec![day("a", Some(1)), day("b", Some(2))]]);
         let predicate = Arc::new(Column::new("dt", 0)) as Arc<dyn PhysicalExpr>;
         let exec = FilePartitionPruneExec::new(input, predicate);
         assert_eq!(
