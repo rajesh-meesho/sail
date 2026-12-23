@@ -971,6 +971,7 @@ pub struct OptimizerConfig {
     pub enable_join_reorder: bool,
     pub enable_join_swap: bool,
     pub prefer_hash_join: bool,
+    pub hash_join_max_partition_build_bytes: usize,
     pub enable_window_topn: bool,
     pub share_cte_definitions: bool,
     pub expand_views_at_output: bool,

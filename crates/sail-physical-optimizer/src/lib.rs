@@ -26,6 +26,7 @@ pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::file_partition_prune::PruneFilePartitionsAtExecution;
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::first_row_partial::PartialFirstRowPerKey;
+use crate::hash_join_fallback::HashJoinFallback;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -49,6 +50,7 @@ mod explicit_repartition;
 mod file_partition_prune;
 mod filter_pushdown;
 mod first_row_partial;
+mod hash_join_fallback;
 mod input_file_name;
 mod join_reorder;
 mod key_distribution;
@@ -67,6 +69,9 @@ mod writer_input;
 pub struct PhysicalOptimizerOptions {
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
+    /// The size in bytes of the build side of a partitioned hash join in one partition
+    /// beyond which the partition runs as a sort-merge join. Zero keeps hash joins as they are.
+    pub hash_join_max_partition_build_bytes: usize,
 }
 
 pub fn get_physical_optimizers(
@@ -120,6 +125,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
     rules.push(Arc::new(PruneFilePartitionsAtExecution));
+    rules.push(Arc::new(HashJoinFallback::new(
+        options.hash_join_max_partition_build_bytes,
+    )));
 
     rules
 }

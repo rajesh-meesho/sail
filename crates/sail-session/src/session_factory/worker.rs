@@ -14,6 +14,7 @@ use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+use sail_common_datafusion::session::task_slots::WorkerTaskSlots;
 use sail_delta_lake::session_extension::DeltaTableCache;
 use sail_iceberg::IcebergMetadataCache;
 use sail_object_store::{DynamicObjectStoreRegistry, VendedObjectStores, VendedRegistryTarget};
@@ -136,7 +137,7 @@ impl SessionFactory<()> for WorkerSessionFactory {
             iceberg_metadata_cache,
             registry_target,
         } = self.runtime_env.create_with_registry(Ok)?;
-        Ok(Self::build_session(
+        let session = Self::build_session(
             &self.config,
             self.runtime_env.runtime(),
             runtime_env,
@@ -145,7 +146,18 @@ impl SessionFactory<()> for WorkerSessionFactory {
             file_range_cache,
             iceberg_metadata_cache,
             registry_target,
-        ))
+        );
+        // A worker process runs as many tasks at once as its task slots, on a memory pool of
+        // its own. The workers of a local cluster share the memory pool of their process
+        // (see `create_with_base_runtime`), so their sessions do not carry the task slots.
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(WorkerTaskSlots::new(
+                self.config.cluster.worker_task_slots,
+            )));
+        Ok(session)
     }
 }
 
@@ -194,6 +206,30 @@ mod tests {
         let context = session.task_ctx();
         let execution = &context.session_config().options().execution;
         assert_eq!(execution.spill_compression, SpillCompression::Lz4Frame);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_worker_processes_have_task_slots() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = AppConfig::load()?;
+        config.cluster.worker_task_slots = 3;
+        let process = worker_session(config.clone())?.task_ctx();
+        assert_eq!(process.extension::<WorkerTaskSlots>()?.slots(), 3);
+        let local = WorkerSessionFactory::create_with_base_runtime(
+            &config,
+            &RuntimeHandle::current(),
+            &Arc::new(RuntimeEnv::default()),
+            None,
+            None,
+            None,
+        )?
+        .task_ctx();
+        assert!(
+            local
+                .session_config()
+                .get_extension::<WorkerTaskSlots>()
+                .is_none()
+        );
         Ok(())
     }
 }

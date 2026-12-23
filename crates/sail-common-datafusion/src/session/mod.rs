@@ -11,6 +11,7 @@ pub mod plan;
 pub mod repartition;
 pub mod shared_cte;
 pub mod shuffle;
+pub mod task_slots;
 pub mod time_zone;
 
 pub use access_cleanup::{

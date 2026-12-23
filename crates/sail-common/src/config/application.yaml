@@ -1195,6 +1195,20 @@
     Hash join is generally faster but can require substantially more memory.
   experimental: true
 
+- key: optimizer.hash_join_max_partition_build_bytes
+  type: number
+  default: "0"
+  description: |
+    The size in bytes of the build side of a partitioned hash join in one partition beyond
+    which the partition runs as a sort-merge join, which can spill to disk.
+    With a memory pool that has a limit, the size is at most a quarter of the pool divided
+    by the number of partitions that run at once (the task slots of a worker process,
+    otherwise the target partitions). A partition whose build side does not fit in the
+    memory pool, or whose hash join runs out of memory as it builds, also runs as a
+    sort-merge join.
+    The value 0 keeps every partitioned hash join as a hash join.
+  experimental: true
+
 - key: optimizer.enable_window_topn
   type: boolean
   default: "true"
