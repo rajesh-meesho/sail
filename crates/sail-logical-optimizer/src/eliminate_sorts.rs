@@ -191,7 +191,7 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
     if is_ambiguous(&on, filter.as_ref(), input.schema(), right_schema) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
-    let mut plan = LogicalPlan::Join(Join::try_new(
+    let mut moved = Join::try_new(
         input,
         Arc::clone(&join.right),
         on,
@@ -200,7 +200,9 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
         join.join_constraint,
         join.null_equality,
         join.null_aware,
-    )?);
+    )?;
+    moved.null_aware_value_keys = join.null_aware_value_keys;
+    let mut plan = LogicalPlan::Join(moved);
     for node in path.into_iter().rev() {
         plan = node.with_new_exprs(node.expressions(), vec![plan])?;
     }
