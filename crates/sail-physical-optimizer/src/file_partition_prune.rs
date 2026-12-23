@@ -21,7 +21,7 @@ use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 /// A predicate pushed into a file scan is evaluated against the files' partition values
 /// when the scan is planned, unless it reads the result of a scalar subquery, which is
 /// known only when the query runs. For each scan whose pushed predicate has such a
-/// conjunct that refers to partition columns only, this rule adds a
+/// conjunct that refers to partition columns only, or to no column, this rule adds a
 /// [`FilePartitionPruneExec`] above the scan, which evaluates those conjuncts against
 /// the partition values of each file once the subquery results are available.
 ///
@@ -56,8 +56,8 @@ impl PhysicalOptimizerRule for PruneFilePartitionsAtExecution {
 }
 
 /// Returns the conjuncts of the predicate pushed into the file scan `plan` that read the
-/// result of a scalar subquery and refer to partition columns only, with each column
-/// referring to its position among the partition columns.
+/// result of a scalar subquery and refer to partition columns only, or to no column, with
+/// each column referring to its position among the partition columns.
 fn partition_subquery_predicate(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
@@ -68,9 +68,6 @@ fn partition_subquery_predicate(
         return Ok(None);
     };
     let partition_count = config.table_partition_cols().len();
-    if partition_count == 0 {
-        return Ok(None);
-    }
     let Some(filter) = config.file_source().filter() else {
         return Ok(None);
     };
@@ -95,11 +92,9 @@ fn partition_subquery_conjunct(
     partition_count: usize,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     let mut subquery = false;
-    let mut column = false;
     let mut supported = true;
     conjunct.apply(|expr| {
         if let Some(c) = expr.downcast_ref::<Column>() {
-            column = true;
             supported &= c.index() >= file_count && c.index() < file_count + partition_count;
         } else if expr.is::<ScalarSubqueryExpr>() {
             subquery = true;
@@ -112,7 +107,7 @@ fn partition_subquery_conjunct(
             TreeNodeRecursion::Stop
         })
     })?;
-    if !(supported && subquery && column) {
+    if !(supported && subquery) {
         return Ok(None);
     }
     let conjunct = Arc::clone(conjunct)
@@ -192,6 +187,23 @@ mod tests {
             prune.predicate().to_string(),
             "dt@0 = scalar_subquery(<pending>)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_conjuncts_with_subqueries_and_no_column_select_files() -> Result<()> {
+        let date = || Arc::new(Literal::new(ScalarValue::Date32(Some(1)))) as _;
+        let plan = optimize(scan(eq(date(), subquery())))?;
+        assert!(plan.is::<FilePartitionPruneExec>(), "{plan:?}");
+        let file_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let source = ParquetSource::new(TableSchema::from(file_schema))
+            .with_predicate(eq(date(), subquery()));
+        let unpartitioned = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .build(),
+        );
+        let plan = optimize(unpartitioned)?;
+        assert!(plan.is::<FilePartitionPruneExec>(), "{plan:?}");
         Ok(())
     }
 
