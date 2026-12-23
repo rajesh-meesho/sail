@@ -220,8 +220,9 @@ impl StatisticsProvider for WindowRankFilterStatisticsProvider {
 /// The conjuncts that interval analysis supports are analyzed together. An `IN` list of
 /// literals is estimated by [`in_list_selectivity`] within the column bounds that the
 /// analysis leaves, and `IN` lists on one column keep only their common values. The other
-/// conjuncts share one default selectivity, and conjuncts on different columns are taken
-/// as independent. The estimate only replaces a larger one.
+/// conjuncts, including lists that cannot be estimated, share one default selectivity, and
+/// conjuncts on different columns are taken as independent. The estimate only replaces a
+/// larger one.
 #[derive(Debug)]
 struct FilterConjunctStatisticsProvider;
 
@@ -369,9 +370,9 @@ fn in_list_values(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, Vec<ScalarValu
 /// The fraction of rows whose column holds one of `values`: the number of values within
 /// the column's bounds over the column's distinct count. As bounds that are not exact may
 /// be out of date, a list with values outside them counts at least one value. Without a
-/// distinct count, the span of integer or date bounds stands for it, and the fraction is
-/// at least `default_selectivity`, since the span does not tell how the rows spread over
-/// the values. Returns `None` for columns without such statistics.
+/// distinct count, the span of integer or date bounds stands for it, and a fraction below
+/// `default_selectivity` is not trusted, since the span does not tell how the rows spread
+/// over the values. Returns `None` for such fractions and for columns without statistics.
 fn in_list_selectivity(
     values: &[ScalarValue],
     stats: &ColumnStatistics,
@@ -395,11 +396,8 @@ fn in_list_selectivity(
         return Some((counted as f64 / ndv.max(1) as f64).min(1.0));
     }
     let span = scalar_integer_span(min?, max?)?;
-    Some(
-        (counted as f64 / span.max(1) as f64)
-            .max(default_selectivity)
-            .min(1.0),
-    )
+    let fraction = (counted as f64 / span.max(1) as f64).min(1.0);
+    (fraction >= default_selectivity).then_some(fraction)
 }
 
 /// Narrows column statistics to the intervals that analysis of a predicate leaves. The
@@ -1490,9 +1488,15 @@ mod tests {
         );
         // Values outside bounds that are not exact count as one value.
         assert_eq!(rows(in_list(&[5_000, 6_000])?)?, Some(100));
-        // Without a distinct count, a list keeps at least the default selectivity.
+        // Without a distinct count, lists share the default selectivity.
         let codes = rows(in_list_of(&code_col, &[1, 2, 3, 4])?)?.unwrap_or_default();
         assert!(codes >= 20_000, "{codes}");
+        let both_codes = rows(and(
+            in_list_of(&code_col, &[1, 2, 3, 4])?,
+            in_list_of(&n_col, &[1, 2, 3, 4])?,
+        ))?
+        .unwrap_or_default();
+        assert!(both_codes >= 20_000, "{both_codes}");
         let codes = rows(and(
             in_list_of(&code_col, &[1, 2, 3, 4])?,
             Arc::clone(&price_below_50),
