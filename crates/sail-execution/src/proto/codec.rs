@@ -355,6 +355,7 @@ use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
 use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
+use sail_physical_plan::hash_join_fallback::{HashJoinFallbackExec, HashJoinFallbackInputExec};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
@@ -2077,6 +2078,18 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     &schema,
                 )?;
                 Ok(Arc::new(FilePartitionPruneExec::new(input, predicate)))
+            }
+            NodeKind::HashJoinFallback(r#gen::HashJoinFallbackExecNode {
+                input,
+                max_build_bytes,
+            }) => Ok(Arc::new(HashJoinFallbackExec::new(
+                try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                usize::try_from(max_build_bytes).unwrap_or(usize::MAX),
+            ))),
+            NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input }) => {
+                Ok(Arc::new(HashJoinFallbackInputExec::new(
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                )))
             }
             NodeKind::MergeCardinalityCheck(r#gen::MergeCardinalityCheckExecNode {
                 input,
@@ -4002,6 +4015,23 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             let predicate =
                 try_encode_physical_expr_with_converter(self, proto_converter, prune.predicate())?;
             NodeKind::FilePartitionPrune(r#gen::FilePartitionPruneExecNode { input, predicate })
+        } else if let Some(fallback) = node.downcast_ref::<HashJoinFallbackExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                fallback.input().clone(),
+            )?;
+            NodeKind::HashJoinFallback(r#gen::HashJoinFallbackExecNode {
+                input,
+                max_build_bytes: fallback.max_build_bytes() as u64,
+            })
+        } else if let Some(fallback_input) = node.downcast_ref::<HashJoinFallbackInputExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                fallback_input.input().clone(),
+            )?;
+            NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input })
         } else if let Some(stream_source_adapter) = node.downcast_ref::<StreamSourceAdapterExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -10857,6 +10887,54 @@ mod tests {
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not a FilePartitionPruneExec"))?;
         assert_eq!(decoded.predicate().to_string(), predicate.to_string());
         assert!(decoded.input().is::<DataSourceExec>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_round_trip_hash_join_fallback() -> Result<()> {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::common::collect;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let input = || Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+        let join = Arc::new(HashJoinExec::try_new(
+            input(),
+            input(),
+            vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?) as Arc<dyn ExecutionPlan>;
+        let plan = Arc::new(
+            HashJoinFallbackExec::try_wrap(&join, 1 << 30)?
+                .ok_or_else(|| plan_datafusion_err!("the join is not wrapped"))?,
+        );
+        let codec = RemoteExecutionCodec;
+
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let context = Arc::new(TaskContext::default());
+        let decoded = crate::proto::decode_remote_physical_plan(&context, &codec, &bytes)?;
+        let fallback = decoded
+            .downcast_ref::<HashJoinFallbackExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a HashJoinFallbackExec"))?;
+        assert_eq!(fallback.max_build_bytes(), 1 << 30);
+        let join = fallback
+            .input()
+            .downcast_ref::<HashJoinExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded input is not a HashJoinExec"))?;
+        assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+        assert!(join.left().is::<HashJoinFallbackInputExec>());
+        assert!(join.right().is::<HashJoinFallbackInputExec>());
+        // The decoded node finds the streams of its inputs when it runs.
+        let rows = collect(decoded.execute(0, context)?).await?;
+        assert!(rows.iter().all(|batch| batch.num_rows() == 0));
         Ok(())
     }
 

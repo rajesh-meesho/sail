@@ -105,6 +105,8 @@ message ExtendedPhysicalPlanNode {
     CsvSinkExecNode csv_sink = 88;
     FirstRowPerKeyExecNode first_row_per_key = 89;
     FilePartitionPruneExecNode file_partition_prune = 90;
+    HashJoinFallbackExecNode hash_join_fallback = 91;
+    HashJoinFallbackInputExecNode hash_join_fallback_input = 92;
   }
 }
 
@@ -1323,6 +1325,15 @@ message StreamLimitExecNode {
 message FilePartitionPruneExecNode {
   bytes input = 1;
   bytes predicate = 2;
+}
+
+message HashJoinFallbackExecNode {
+  bytes input = 1;
+  uint64 max_build_bytes = 2;
+}
+
+message HashJoinFallbackInputExecNode {
+  bytes input = 1;
 }
 
 message StreamFilterExecNode {
