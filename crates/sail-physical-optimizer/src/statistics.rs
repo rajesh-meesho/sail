@@ -8,9 +8,14 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, JoinType, Result, ScalarValue, Statistics};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
+use datafusion::logical_expr::interval_arithmetic::cardinality_ratio;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CastExpr, Column, InListExpr, Literal, TryCastExpr,
+};
+use datafusion::physical_expr::intervals::utils::check_support;
+use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::window::StandardWindowExpr;
+use datafusion::physical_expr::{AnalysisContext, ExprBoundaries, PhysicalExpr, analyze};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -35,8 +40,9 @@ const JOIN_FILTER_SELECTIVITY: f64 = 0.25;
 const DEFAULT_VARIABLE_WIDTH_BYTES: usize = 32;
 
 /// Creates the default Sail [`StatisticsRegistry`] with custom providers for
-/// window byte-size preservation, `ROW_NUMBER` top-K filters, grouped
-/// aggregates, and hash joins.
+/// window byte-size preservation, `ROW_NUMBER` top-K filters, filters with
+/// conjuncts that interval analysis does not support, grouped aggregates, and
+/// hash joins.
 ///
 /// All providers emit [`Precision::Inexact`] estimates so correctness-sensitive
 /// optimizer rules (e.g. `AggregateStatistics`, `LimitPushdown`) never treat
@@ -44,6 +50,7 @@ const DEFAULT_VARIABLE_WIDTH_BYTES: usize = 32;
 pub fn sail_statistics_registry() -> StatisticsRegistry {
     let mut registry = StatisticsRegistry::new();
     registry.register(Arc::new(WindowStatisticsProvider));
+    registry.register(Arc::new(FilterConjunctStatisticsProvider));
     registry.register(Arc::new(WindowRankFilterStatisticsProvider));
     registry.register(Arc::new(AggregateStatisticsProvider));
     registry.register(Arc::new(HashJoinStatisticsProvider));
@@ -206,6 +213,205 @@ impl StatisticsProvider for WindowRankFilterStatisticsProvider {
     }
 }
 
+/// Estimates `FilterExec` rows conjunct by conjunct when interval analysis does not
+/// support the whole predicate, for which DataFusion applies one default selectivity to
+/// the predicate.
+///
+/// The conjuncts that interval analysis supports are analyzed together. An `IN` list of
+/// literals is estimated by [`in_list_selectivity`] within the column bounds that the
+/// analysis leaves, and `IN` lists on one column keep only their common values. The other
+/// conjuncts share one default selectivity, and conjuncts on different columns are taken
+/// as independent. The estimate only replaces a larger one.
+#[derive(Debug)]
+struct FilterConjunctStatisticsProvider;
+
+impl StatisticsProvider for FilterConjunctStatisticsProvider {
+    fn matches(&self, plan: &dyn ExecutionPlan) -> bool {
+        plan.downcast_ref::<FilterExec>().is_some()
+    }
+
+    fn compute_statistics(
+        &self,
+        plan: &dyn ExecutionPlan,
+        child_stats: &[ExtendedStatistics],
+    ) -> Result<StatisticsResult> {
+        let Some(filter) = plan.downcast_ref::<FilterExec>() else {
+            return Ok(StatisticsResult::Delegate);
+        };
+        let input_schema = filter.input().schema();
+        if check_support(filter.predicate(), &input_schema) {
+            return Ok(StatisticsResult::Delegate);
+        }
+        let Some(child) = child_stats
+            .first()
+            .map(|stats| Arc::clone(stats.base_arc()))
+        else {
+            return Ok(StatisticsResult::Delegate);
+        };
+        let Some(&input_rows) = child.num_rows.get_value() else {
+            return Ok(StatisticsResult::Delegate);
+        };
+        if input_rows == 0 {
+            return Ok(StatisticsResult::Delegate);
+        }
+
+        let mut analyzed = vec![];
+        let mut in_lists: Vec<(usize, Vec<ScalarValue>)> = vec![];
+        let mut selectivity = 1.0;
+        let mut estimated = false;
+        let mut unestimated = false;
+        for conjunct in split_conjunction(filter.predicate()) {
+            if check_support(conjunct, &input_schema) {
+                analyzed.push(Arc::clone(conjunct));
+            } else if let Some((index, values)) = in_list_values(conjunct) {
+                match in_lists.iter_mut().find(|(i, _)| *i == index) {
+                    Some((_, common)) => common.retain(|value| values.contains(value)),
+                    None => in_lists.push((index, values)),
+                }
+            } else {
+                unestimated = true;
+            }
+        }
+        let mut column_statistics = child.column_statistics.clone();
+        if !analyzed.is_empty() {
+            let analysis = AnalysisContext::try_from_statistics(&input_schema, &column_statistics)
+                .and_then(|initial| {
+                    let target = analyze(&conjunction(analyzed), initial.clone(), &input_schema)?;
+                    Ok((initial, target))
+                });
+            match analysis {
+                Ok((initial, target)) if target.selectivity.is_some() => {
+                    selectivity *= target.selectivity.unwrap_or(1.0);
+                    estimated = true;
+                    narrow_column_statistics(
+                        &mut column_statistics,
+                        &initial.boundaries,
+                        &target.boundaries,
+                    );
+                }
+                _ => unestimated = true,
+            }
+        }
+        for (index, values) in &in_lists {
+            match column_statistics
+                .get(*index)
+                .and_then(|stats| in_list_selectivity(values, stats))
+            {
+                Some(value) => {
+                    selectivity *= value;
+                    estimated = true;
+                }
+                None => unestimated = true,
+            }
+        }
+        if !estimated {
+            return Ok(StatisticsResult::Delegate);
+        }
+        if unestimated {
+            selectivity *= f64::from(filter.default_selectivity()) / 100.0;
+        }
+        let rows = ((input_rows as f64) * selectivity).ceil() as usize;
+
+        let mut base = filter
+            .statistics_from_inputs(&[Arc::clone(&child)], &StatisticsArgs::new())?
+            .as_ref()
+            .clone();
+        let builtin_rows = match base.num_rows.get_value() {
+            Some(&builtin) if builtin <= rows => return Ok(StatisticsResult::Delegate),
+            Some(&builtin) => builtin,
+            None => input_rows,
+        };
+        let ratio = (rows as f64) / (builtin_rows as f64);
+        base.num_rows = Precision::Inexact(rows);
+        base.total_byte_size = Precision::Inexact(scale_byte_size(&child, rows, &filter.schema()));
+        for column in &mut base.column_statistics {
+            if column
+                .distinct_count
+                .get_value()
+                .is_some_and(|&ndv| ndv > rows)
+            {
+                column.distinct_count = Precision::Inexact(rows);
+            }
+            if column
+                .null_count
+                .get_value()
+                .is_some_and(|&nulls| nulls > rows)
+            {
+                column.null_count = Precision::Inexact(rows);
+            }
+            if let Some(&bytes) = column.byte_size.get_value() {
+                column.byte_size = Precision::Inexact(((bytes as f64) * ratio).ceil() as usize);
+            }
+        }
+        Ok(StatisticsResult::Computed(ExtendedStatistics::new(base)))
+    }
+}
+
+/// The column index and the distinct non-null values of `column IN (literals)`. Returns
+/// `None` for `NOT IN` and for other expressions.
+fn in_list_values(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, Vec<ScalarValue>)> {
+    let in_list = expr.downcast_ref::<InListExpr>()?;
+    if in_list.negated() {
+        return None;
+    }
+    let column = in_list.expr().downcast_ref::<Column>()?;
+    let mut values: Vec<ScalarValue> = vec![];
+    for item in in_list.list() {
+        let value = item.downcast_ref::<Literal>()?.value();
+        if !value.is_null() && !values.contains(value) {
+            values.push(value.clone());
+        }
+    }
+    Some((column.index(), values))
+}
+
+/// The fraction of rows whose column holds one of `values`: the number of values within
+/// the column's bounds over the column's distinct count, or over the span of its integer
+/// or date bounds when the distinct count is unknown. Returns `None` for columns without
+/// such statistics.
+fn in_list_selectivity(values: &[ScalarValue], stats: &ColumnStatistics) -> Option<f64> {
+    let domain = column_domain_bound(stats)?;
+    let (min, max) = (stats.min_value.get_value(), stats.max_value.get_value());
+    let inside = values
+        .iter()
+        .filter(|value| {
+            !min.is_some_and(|min| *value < min) && !max.is_some_and(|max| *value > max)
+        })
+        .count();
+    Some((inside as f64 / domain as f64).min(1.0))
+}
+
+/// Narrows column statistics to the intervals that analysis of a predicate leaves. The
+/// distinct count of a narrowed column is scaled by the interval's cardinality ratio, and
+/// is one for a single value.
+fn narrow_column_statistics(
+    column_statistics: &mut [ColumnStatistics],
+    initial: &[ExprBoundaries],
+    target: &[ExprBoundaries],
+) {
+    for ((stats, initial), target) in column_statistics.iter_mut().zip(initial).zip(target) {
+        let (Some(initial), Some(target)) = (&initial.interval, &target.interval) else {
+            continue;
+        };
+        if initial == target {
+            continue;
+        }
+        let (lower, upper) = (target.lower(), target.upper());
+        if !lower.is_null() {
+            stats.min_value = Precision::Inexact(lower.clone());
+        }
+        if !upper.is_null() {
+            stats.max_value = Precision::Inexact(upper.clone());
+        }
+        if !lower.is_null() && lower == upper {
+            stats.distinct_count = Precision::Inexact(1);
+        } else if let Some(&ndv) = stats.distinct_count.get_value() {
+            let scaled = ((ndv as f64) * cardinality_ratio(initial, target)).ceil() as usize;
+            stats.distinct_count = Precision::Inexact(scaled.clamp(1, ndv.max(1)));
+        }
+    }
+}
+
 /// Estimates row count and byte size for grouped `AggregateExec` nodes when
 /// grouping columns lack `distinct_count` statistics.
 #[derive(Debug, Default)]
@@ -334,6 +540,8 @@ impl StatisticsProvider for AggregateStatisticsProvider {
 ///    so `JoinSelection` compares byte sizes consistently and uses the
 ///    byte-based `CollectLeft` threshold rather than falling back to the
 ///    row-count cap.
+/// 3. Scaling the byte sizes of the output columns to the estimated
+///    `total_byte_size`.
 #[derive(Debug, Default)]
 struct HashJoinStatisticsProvider;
 
@@ -394,6 +602,27 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
             };
             base.total_byte_size = Precision::Inexact(estimated_bytes);
             modified = true;
+        }
+
+        // The column byte sizes of a join's output describe its inputs at their own row
+        // counts. A join above sums them (DataFusion estimates the bytes of a semi or anti
+        // join that way), so they are scaled to the bytes estimated for this join.
+        if let Some(&total) = base.total_byte_size.get_value() {
+            let column_bytes: usize = base
+                .column_statistics
+                .iter()
+                .filter_map(|column| column.byte_size.get_value())
+                .sum();
+            if column_bytes > total {
+                let ratio = (total as f64) / (column_bytes as f64);
+                for column in &mut base.column_statistics {
+                    if let Some(&bytes) = column.byte_size.get_value() {
+                        column.byte_size =
+                            Precision::Inexact(((bytes as f64) * ratio).ceil() as usize);
+                    }
+                }
+                modified = true;
+            }
         }
 
         if modified {
@@ -829,6 +1058,7 @@ mod tests {
     use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_plan::aggregates::PhysicalGroupBy;
     use datafusion::physical_plan::joins::PartitionMode;
+    use datafusion::physical_plan::joins::utils::JoinOn;
     use datafusion::physical_plan::projection::ProjectionExpr;
     use datafusion::physical_plan::statistics::StatisticsContext;
     use datafusion::physical_plan::test::exec::StatisticsExec;
@@ -1137,6 +1367,93 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_with_in_list_estimates_each_conjunct() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("price", DataType::Int64, false),
+        ]));
+        let mut id = ColumnStatistics::new_unknown();
+        id.min_value = Precision::Inexact(ScalarValue::Int32(Some(1)));
+        id.max_value = Precision::Inexact(ScalarValue::Int32(Some(1_000)));
+        let mut price = ColumnStatistics::new_unknown();
+        price.min_value = Precision::Inexact(ScalarValue::Int64(Some(0)));
+        price.max_value = Precision::Inexact(ScalarValue::Int64(Some(99)));
+        let input = stats_exec(Arc::clone(&schema), 100_000, vec![id, price]);
+        let id_col = Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>;
+        let price_col = Arc::new(Column::new("price", 1)) as Arc<dyn PhysicalExpr>;
+        let in_list = |values: &[i32]| -> Result<Arc<dyn PhysicalExpr>> {
+            let list = values
+                .iter()
+                .map(|v| Arc::new(Literal::new(ScalarValue::Int32(Some(*v)))) as _)
+                .collect();
+            datafusion::physical_expr::expressions::in_list(
+                Arc::clone(&id_col),
+                list,
+                &false,
+                &schema,
+            )
+        };
+        let price_below_50 = Arc::new(BinaryExpr::new(
+            Arc::clone(&price_col),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(50)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let rows = |predicate: Arc<dyn PhysicalExpr>| -> Result<Option<usize>> {
+            let filter = FilterExec::try_new(predicate, Arc::clone(&input))?;
+            let stats = ctx.compute(&filter, &StatisticsArgs::new())?;
+            Ok(stats.num_rows.get_value().copied())
+        };
+
+        // Four of 1,000 ids, one of them repeated and one outside the bounds: 3/1000.
+        assert_eq!(rows(in_list(&[7, 8, 9, 9, 5_000])?)?, Some(300));
+        // Combined with a range that keeps about half of the rows.
+        let both = Arc::new(BinaryExpr::new(
+            in_list(&[7, 8, 9])?,
+            Operator::And,
+            Arc::clone(&price_below_50),
+        )) as Arc<dyn PhysicalExpr>;
+        let both_rows = rows(both)?.unwrap_or_default();
+        assert!((140..=160).contains(&both_rows), "{both_rows}");
+        // NOT IN keeps DataFusion's default estimate.
+        let not_in = datafusion::physical_expr::expressions::in_list(
+            Arc::clone(&id_col),
+            vec![Arc::new(Literal::new(ScalarValue::Int32(Some(7)))) as _],
+            &true,
+            &schema,
+        )?;
+        let default_rows = rows(not_in)?.unwrap_or_default();
+        assert!(default_rows >= 20_000, "{default_rows}");
+        // An IN list within an equality on its column keeps the rows of the equality.
+        let id_is = |value: i32, op: Operator| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&id_col),
+                op,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(value)))),
+            ))
+        };
+        let and = |l: Arc<dyn PhysicalExpr>, r: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(l, Operator::And, r))
+        };
+        assert_eq!(
+            rows(and(in_list(&[7, 8])?, id_is(8, Operator::Eq)))?,
+            Some(100)
+        );
+        // Values outside a range on the column are not counted: 2 of 99 ids below 100.
+        let ranged = rows(and(in_list(&[7, 8, 900])?, id_is(100, Operator::Lt)))?;
+        assert!(
+            ranged.is_some_and(|r| (190..=210).contains(&r)),
+            "{ranged:?}"
+        );
+        // IN lists on one column keep their common values.
+        assert_eq!(
+            rows(and(in_list(&[7, 8, 9])?, in_list(&[8, 9, 10])?))?,
+            Some(200)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_hash_join_populates_byte_size_and_applies_filter_selectivity() -> Result<()> {
         let left_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
         let right_schema = Arc::new(Schema::new(vec![
@@ -1210,6 +1527,82 @@ mod tests {
                 .get_value()
                 .is_some_and(|&b| b >= 150_000_000)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_semi_join_over_selective_inner_join_has_join_sized_bytes() -> Result<()> {
+        // 100 dimension rows join 10,000,000 fact rows whose keys span 1,000,000 values,
+        // so the inner join keeps about 1,000 rows of 16 bytes.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let key = |max: i64| {
+            let mut column = ColumnStatistics::new_unknown();
+            column.min_value = Precision::Inexact(ScalarValue::Int64(Some(1)));
+            column.max_value = Precision::Inexact(ScalarValue::Int64(Some(max)));
+            column
+        };
+        let with_bytes = |mut column: ColumnStatistics, rows: usize| {
+            column.byte_size = Precision::Inexact(rows * 8);
+            column
+        };
+        let dim = stats_exec(
+            Arc::clone(&schema),
+            100,
+            vec![with_bytes(key(1_000_000), 100), with_bytes(key(9), 100)],
+        );
+        let fact = stats_exec(
+            Arc::clone(&schema),
+            10_000_000,
+            vec![
+                with_bytes(key(1_000_000), 10_000_000),
+                with_bytes(key(9), 10_000_000),
+            ],
+        );
+        let on = || -> JoinOn {
+            vec![(
+                Arc::new(Column::new("k", 0)) as _,
+                Arc::new(Column::new("k", 0)) as _,
+            )]
+        };
+        let inner = Arc::new(HashJoinExec::try_new(
+            dim,
+            fact,
+            on(),
+            None,
+            &JoinType::Inner,
+            Some(vec![0, 3]),
+            PartitionMode::Auto,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let other = stats_exec(
+            Arc::clone(&schema),
+            10,
+            vec![with_bytes(key(1_000_000), 10), with_bytes(key(9), 10)],
+        );
+        let semi = HashJoinExec::try_new(
+            inner,
+            other,
+            on(),
+            None,
+            &JoinType::LeftSemi,
+            None,
+            PartitionMode::Auto,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let ctx = StatisticsContext::new_with_registry(sail_statistics_registry());
+        let stats = ctx.compute(&semi, &StatisticsArgs::new())?;
+        let rows = stats.num_rows.get_value().copied().unwrap_or_default();
+        let bytes = stats
+            .total_byte_size
+            .get_value()
+            .copied()
+            .unwrap_or_default();
+        assert!(rows > 0 && bytes <= rows * 32, "rows {rows}, bytes {bytes}");
         Ok(())
     }
 
