@@ -144,49 +144,14 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
     }
     // The condition refers to the columns of the left input, which become the columns
     // of the input of the lowest sort.
-    let mut on = join.on.clone();
-    let mut filter = join.filter.clone();
-    let mut computed = false;
+    let mut condition = (join.on.clone(), join.filter.clone());
     for &node in &path {
-        let mut rewrite = |expr: Expr| -> Result<Expr> {
-            expr.transform(|expr| {
-                let Expr::Column(column) = &expr else {
-                    return Ok(Transformed::no(expr));
-                };
-                if right_schema.has_column(column) {
-                    return Ok(Transformed::no(expr));
-                }
-                let Some(index) = node.schema().maybe_index_of_column(column) else {
-                    return Ok(Transformed::no(expr));
-                };
-                Ok(match node {
-                    LogicalPlan::Projection(projection) => {
-                        match column_or_literal(&projection.expr[index], projection.input.schema())
-                        {
-                            Some(expr) => Transformed::yes(expr),
-                            None => {
-                                computed = true;
-                                Transformed::no(expr)
-                            }
-                        }
-                    }
-                    LogicalPlan::SubqueryAlias(alias) => Transformed::yes(Expr::Column(
-                        Column::from(alias.input.schema().qualified_field(index)),
-                    )),
-                    _ => Transformed::no(expr),
-                })
-            })
-            .data()
+        let Some(below) = condition_below(node, condition, right_schema)? else {
+            return Ok(Transformed::no(LogicalPlan::Join(join)));
         };
-        on = on
-            .into_iter()
-            .map(|(left, right)| Ok((rewrite(left)?, right)))
-            .collect::<Result<_>>()?;
-        filter = filter.map(rewrite).transpose()?;
+        condition = below;
     }
-    if computed {
-        return Ok(Transformed::no(LogicalPlan::Join(join)));
-    }
+    let (on, filter) = condition;
     let input = Arc::new(lowest.inputs()[0].clone());
     if is_ambiguous(&on, filter.as_ref(), input.schema(), right_schema) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
@@ -207,6 +172,55 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
         plan = node.with_new_exprs(node.expressions(), vec![plan])?;
     }
     Ok(Transformed::yes(plan))
+}
+
+/// The equality pairs and filter of a join condition.
+pub(crate) type Condition = (Vec<(Expr, Expr)>, Option<Expr>);
+
+/// The condition of a left semi or anti join in terms of the input of `node`, a node that
+/// [`semi_join_pass_through`] accepts, or `None` if it refers to a column that a projection
+/// computes, which the join would compute again. Columns of `right` are kept.
+pub(crate) fn condition_below(
+    node: &LogicalPlan,
+    (on, filter): Condition,
+    right: &DFSchema,
+) -> Result<Option<Condition>> {
+    let mut computed = false;
+    let mut rewrite = |expr: Expr| -> Result<Expr> {
+        expr.transform(|expr| {
+            let Expr::Column(column) = &expr else {
+                return Ok(Transformed::no(expr));
+            };
+            if right.has_column(column) {
+                return Ok(Transformed::no(expr));
+            }
+            let Some(index) = node.schema().maybe_index_of_column(column) else {
+                return Ok(Transformed::no(expr));
+            };
+            Ok(match node {
+                LogicalPlan::Projection(projection) => {
+                    match column_or_literal(&projection.expr[index], projection.input.schema()) {
+                        Some(expr) => Transformed::yes(expr),
+                        None => {
+                            computed = true;
+                            Transformed::no(expr)
+                        }
+                    }
+                }
+                LogicalPlan::SubqueryAlias(alias) => Transformed::yes(Expr::Column(Column::from(
+                    alias.input.schema().qualified_field(index),
+                ))),
+                _ => Transformed::no(expr),
+            })
+        })
+        .data()
+    };
+    let on = on
+        .into_iter()
+        .map(|(left, right)| Ok((rewrite(left)?, right)))
+        .collect::<Result<Vec<_>>>()?;
+    let filter = filter.map(&mut rewrite).transpose()?;
+    Ok((!computed).then_some((on, filter)))
 }
 
 /// Returns the column or literal that a projected expression computes, if any. Like Spark,
@@ -241,7 +255,7 @@ fn column_or_literal(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
 }
 
 /// Returns whether a column of the join condition names a column of both inputs.
-fn is_ambiguous(
+pub(crate) fn is_ambiguous(
     on: &[(Expr, Expr)],
     filter: Option<&Expr>,
     left: &DFSchema,
@@ -256,7 +270,7 @@ fn is_ambiguous(
 
 /// Returns whether a left semi or anti join can be moved below the node, and if so,
 /// whether the node is a sort.
-fn semi_join_pass_through(plan: &LogicalPlan) -> Option<bool> {
+pub(crate) fn semi_join_pass_through(plan: &LogicalPlan) -> Option<bool> {
     if plan.expressions().iter().any(Expr::is_volatile) {
         return None;
     }
@@ -282,7 +296,7 @@ fn semi_join_pass_through(plan: &LogicalPlan) -> Option<bool> {
 
 /// Returns whether the expression contains a subquery or an outer reference, which must not
 /// be moved into a join condition.
-fn contains_subquery(expr: &Expr) -> bool {
+pub(crate) fn contains_subquery(expr: &Expr) -> bool {
     expr.exists(|expr| {
         Ok(matches!(
             expr,
@@ -363,7 +377,7 @@ fn remove_sorts(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
 }
 
 /// Returns whether the join condition is deterministic.
-fn is_deterministic(join: &Join) -> bool {
+pub(crate) fn is_deterministic(join: &Join) -> bool {
     !join
         .on
         .iter()
