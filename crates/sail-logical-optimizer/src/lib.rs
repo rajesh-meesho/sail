@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
@@ -24,6 +25,7 @@ mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
+mod semi_join_through_join;
 mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
@@ -87,6 +89,16 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         }
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {
             custom.push(Arc::new(deduplicate::SimplifyDeduplicate::default()));
+            continue;
+        }
+        if rule.name() == EliminateJoin::new().name() {
+            // The semi joins that `EliminateJoin` makes move in the same pass, so that the
+            // columns that only they read are pruned at the end of the pass, and the next
+            // pass rewrites the joins that are left without a consumer of their columns.
+            custom.push(rule);
+            custom.push(Arc::new(
+                semi_join_through_join::PushDownLeftSemiAntiJoinThroughJoin,
+            ));
             continue;
         }
         if rule.name() == DecorrelatePredicateSubquery::new().name() {
