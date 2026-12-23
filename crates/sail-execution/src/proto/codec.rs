@@ -353,6 +353,7 @@ use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
+use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
@@ -2089,6 +2090,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(StreamSourceAdapterExec::new(input)))
+            }
+            NodeKind::FilePartitionPrune(r#gen::FilePartitionPruneExecNode {
+                input,
+                predicate,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let schema = FilePartitionPruneExec::partition_schema(&input)?;
+                let predicate = try_decode_physical_expr_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &predicate,
+                    &schema,
+                )?;
+                Ok(Arc::new(FilePartitionPruneExec::new(input, predicate)))
             }
             NodeKind::MergeCardinalityCheck(r#gen::MergeCardinalityCheckExecNode {
                 input,
@@ -4022,6 +4039,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 stream_filter.predicate(),
             )?;
             NodeKind::StreamFilter(r#gen::StreamFilterExecNode { input, predicate })
+        } else if let Some(prune) = node.downcast_ref::<FilePartitionPruneExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                prune.input().clone(),
+            )?;
+            let predicate =
+                try_encode_physical_expr_with_converter(self, proto_converter, prune.predicate())?;
+            NodeKind::FilePartitionPrune(r#gen::FilePartitionPruneExecNode { input, predicate })
         } else if let Some(stream_source_adapter) = node.downcast_ref::<StreamSourceAdapterExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -11033,6 +11059,41 @@ mod tests {
                 parquet_source.clone().with_metadata_size_hint(12345)
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_file_partition_prune() -> Result<()> {
+        use datafusion::datasource::table_schema::TableSchema;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+
+        let file_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let table_schema = TableSchema::builder(file_schema)
+            .with_table_partition_cols(vec![Arc::new(Field::new("dt", DataType::Date32, true))])
+            .build();
+        let file_scan = FileScanConfigBuilder::new(
+            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(table_schema)),
+        )
+        .build();
+        let scan = DataSourceExec::from_data_source(file_scan) as Arc<dyn ExecutionPlan>;
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("dt", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Date32(Some(1)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let plan = Arc::new(FilePartitionPruneExec::new(scan, Arc::clone(&predicate)));
+        let codec = RemoteExecutionCodec;
+
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<FilePartitionPruneExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a FilePartitionPruneExec"))?;
+        assert_eq!(decoded.predicate().to_string(), predicate.to_string());
+        assert!(decoded.input().is::<DataSourceExec>());
         Ok(())
     }
 
