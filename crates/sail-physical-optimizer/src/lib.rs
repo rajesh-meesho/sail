@@ -23,6 +23,7 @@ use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 pub use crate::explicit_repartition::SharedCteQueryPartitions;
+use crate::file_partition_prune::PruneFilePartitionsAtExecution;
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::first_row_partial::PartialFirstRowPerKey;
 use crate::input_file_name::{
@@ -45,6 +46,7 @@ mod barrier;
 mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
+mod file_partition_prune;
 mod filter_pushdown;
 mod first_row_partial;
 mod input_file_name;
@@ -117,6 +119,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    rules.push(Arc::new(PruneFilePartitionsAtExecution));
 
     rules
 }

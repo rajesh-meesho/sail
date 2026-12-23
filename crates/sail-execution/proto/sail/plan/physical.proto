@@ -104,6 +104,7 @@ message ExtendedPhysicalPlanNode {
     IcebergTableStatsExecNode iceberg_table_stats = 87;
     CsvSinkExecNode csv_sink = 88;
     FirstRowPerKeyExecNode first_row_per_key = 89;
+    FilePartitionPruneExecNode file_partition_prune = 90;
   }
 }
 
@@ -1316,6 +1317,12 @@ message StreamLimitExecNode {
   bytes input = 1;
   uint64 skip = 2;
   optional uint64 fetch = 3;
+}
+
+// The predicate refers to the partition columns of the file scan below the input.
+message FilePartitionPruneExecNode {
+  bytes input = 1;
+  bytes predicate = 2;
 }
 
 message StreamFilterExecNode {

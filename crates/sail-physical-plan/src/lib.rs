@@ -4,6 +4,7 @@ pub mod barrier;
 pub mod catalog_command;
 pub mod coalesce;
 pub mod data_source;
+pub mod file_partition_prune;
 pub mod first_row_per_key;
 pub mod identity_generate;
 pub mod key_distribution;
