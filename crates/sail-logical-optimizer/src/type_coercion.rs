@@ -1554,8 +1554,8 @@ fn coerce_case_expression(
 /// resolved (see `coerce_conditional_values` in `sail-plan`), so that the resolved expression has
 /// this type, which DataFusion would otherwise type by its first non-null value.
 // TODO: Unlike Spark, the common type keeps the scale of DECIMAL values that exceed the maximum
-//  precision instead of their integral digits, and it is DECIMAL rather than DOUBLE for FLOAT or
-//  DOUBLE with DECIMAL values. The type coercion of `coalesce` and UNION shares this.
+//  precision instead of their integral digits. The type coercion of `coalesce` and UNION shares
+//  this.
 pub fn case_result_type(then_types: &[DataType], else_type: Option<&DataType>) -> Option<DataType> {
     let (first_type, other_types) = match else_type {
         Some(else_type) => (else_type, then_types),
@@ -3242,7 +3242,8 @@ mod test {
     }
 
     /// The common type of CASE values is the same as in DataFusion, except for DECIMAL types whose
-    /// common precision overflows `i8` in DataFusion (e.g. with negative scales), which are excluded.
+    /// common precision overflows `i8` in DataFusion (e.g. with negative scales), which are excluded,
+    /// and for DECIMAL with FLOAT or DOUBLE values, which are DOUBLE as in Spark.
     #[test]
     fn test_case_result_type_matches_datafusion() {
         use arrow::datatypes::{Fields, IntervalUnit};
@@ -3323,9 +3324,16 @@ mod test {
                         Some(_) => vec![first.clone()],
                         None => vec![first.clone(), second.clone()],
                     };
+                    let expected = if (first.is_decimal() && second.is_floating())
+                        || (first.is_floating() && second.is_decimal())
+                    {
+                        Some(DataType::Float64)
+                    } else {
+                        get_coerce_type_for_case_expression(&then_types, else_type)
+                    };
                     assert_eq!(
                         case_result_type(&then_types, else_type),
-                        get_coerce_type_for_case_expression(&then_types, else_type),
+                        expected,
                         "{first} and {second}"
                     );
                 }
