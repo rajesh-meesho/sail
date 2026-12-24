@@ -107,6 +107,7 @@ message ExtendedPhysicalPlanNode {
     FilePartitionPruneExecNode file_partition_prune = 90;
     HashJoinFallbackExecNode hash_join_fallback = 91;
     HashJoinFallbackInputExecNode hash_join_fallback_input = 92;
+    GroupingSetExpandExecNode grouping_set_expand = 93;
   }
 }
 
@@ -1027,6 +1028,16 @@ message PartitionedTopKExecNode {
   uint64 fetch = 3;
   PartitionedTopKWindowFnKind window_fn_kind = 4;
   optional bytes ranking_field = 5;
+}
+
+message GroupingSetExpandExecNode {
+  bytes input = 1;
+  // The grouping keys, with their names.
+  repeated PhysicalProjectionExpr keys = 2;
+  // The values of the keys that a grouping set leaves out, with their names.
+  repeated PhysicalProjectionExpr null_keys = 3;
+  // For each grouping set in order, one flag per key that is set when the set leaves the key out.
+  repeated bool groups = 4;
 }
 
 message FirstRowPerKeyExecNode {

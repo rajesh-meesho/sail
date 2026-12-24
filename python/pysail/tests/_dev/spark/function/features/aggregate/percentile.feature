@@ -146,3 +146,18 @@ Feature: percentile() aggregate function computes percentiles
       Then query result
         | percentiles                |
         | [0.0, 2.5, 5.0, 7.5, 10.0] |
+
+  Rule: Grouping sets
+
+    Scenario: percentile, median and mode of computed values under ROLLUP
+      When query
+        """
+        SELECT k, percentile(x + 1, 0.5) AS p, median(x * 2) AS m, mode(x + 10) AS o
+        FROM VALUES (1, 1), (1, 1), (1, 3), (2, 5), (2, 5), (2, 5), (2, 9) AS t(k, x)
+        GROUP BY ROLLUP (k) ORDER BY k
+        """
+      Then query result ordered
+        | k    | p   | m    | o  |
+        | NULL | 6.0 | 10.0 | 15 |
+        | 1    | 2.0 | 2.0  | 11 |
+        | 2    | 6.0 | 10.0 | 15 |

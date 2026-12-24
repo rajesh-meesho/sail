@@ -23,6 +23,7 @@ use datafusion::physical_plan::joins::{
     SortMergeJoinExec,
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use sail_physical_plan::grouping_set_expand::GroupingSetExpandExec;
 use sail_physical_plan::guarded_boolean::{GuardedBooleanExpr, GuardedConjunctExpr};
 
 use crate::correlation_cast::same_properties;
@@ -113,6 +114,9 @@ fn rewrite_plan(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
         return guard_aggregate(aggregate, Arc::clone(&plan));
+    }
+    if let Some(expand) = plan.downcast_ref::<GroupingSetExpandExec>() {
+        return guard_grouping_set_expand(expand, Arc::clone(&plan));
     }
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         let Some(filter) = guard_join_filter(join.filter())? else {
@@ -279,6 +283,41 @@ fn guard_aggregate(
     Ok(if_same_properties(plan, result))
 }
 
+/// Guards the grouping keys that a [`GroupingSetExpandExec`] computes for the partial aggregate
+/// above it.
+fn guard_grouping_set_expand(
+    expand: &GroupingSetExpandExec,
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let schema = expand.input().schema();
+    let group_by = expand.group_by();
+    let mut changed = false;
+    let mut guard_group = |exprs: &[(Arc<dyn PhysicalExpr>, String)]| {
+        exprs
+            .iter()
+            .map(|(expr, name)| {
+                let expr = guard_expr(expr, &schema)?;
+                changed |= expr.transformed;
+                Ok((expr.data, name.clone()))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let group_expr = guard_group(group_by.expr())?;
+    let null_expr = guard_group(group_by.null_expr())?;
+    if !changed {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(Arc::new(GroupingSetExpandExec::try_new(
+        Arc::clone(expand.input()),
+        Arc::new(PhysicalGroupBy::new(
+            group_expr,
+            null_expr,
+            group_by.groups().to_vec(),
+            true,
+        )),
+    )?)))
+}
+
 fn guard_join_filter(filter: Option<&JoinFilter>) -> Result<Option<JoinFilter>> {
     let Some(filter) = filter else {
         return Ok(None);
@@ -339,7 +378,7 @@ fn guard_conjuncts(
 /// Replaces the AND and OR expressions in `expr` whose sides may raise an error with
 /// [`GuardedBooleanExpr`]s. Those with a volatile side are kept, since evaluating a side again
 /// would give other values.
-fn guard_expr(
+pub(crate) fn guard_expr(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {

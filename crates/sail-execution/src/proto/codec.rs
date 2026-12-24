@@ -356,6 +356,7 @@ use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
 use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
+use sail_physical_plan::grouping_set_expand::GroupingSetExpandExec;
 use sail_physical_plan::guarded_boolean::{GuardedBooleanExpr, GuardedConjunctExpr};
 use sail_physical_plan::hash_join_fallback::{HashJoinFallbackExec, HashJoinFallbackInputExec};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
@@ -2092,6 +2093,46 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(HashJoinFallbackInputExec::new(
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
                 )))
+            }
+            NodeKind::GroupingSetExpand(r#gen::GroupingSetExpandExecNode {
+                input,
+                keys,
+                null_keys,
+                groups,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let schema = input.schema();
+                let decode_keys = |keys: &[r#gen::PhysicalProjectionExpr]| -> Result<Vec<_>> {
+                    Ok(self
+                        .try_decode_physical_projection_exprs(
+                            keys,
+                            schema.as_ref(),
+                            ctx,
+                            proto_converter,
+                        )?
+                        .into_iter()
+                        .flat_map(|exprs| {
+                            exprs
+                                .iter()
+                                .map(|x| (Arc::clone(&x.expr), x.alias.clone()))
+                                .collect::<Vec<_>>()
+                        })
+                        .collect())
+                };
+                let keys = decode_keys(&keys)?;
+                let null_keys = decode_keys(&null_keys)?;
+                if keys.is_empty()
+                    || keys.len() != null_keys.len()
+                    || groups.len() % keys.len() != 0
+                {
+                    return plan_err!("invalid grouping sets in GroupingSetExpandExec");
+                }
+                let groups = groups.chunks(keys.len()).map(<[bool]>::to_vec).collect();
+                Ok(Arc::new(GroupingSetExpandExec::try_new(
+                    input,
+                    Arc::new(PhysicalGroupBy::new(keys, null_keys, groups, true)),
+                )?))
             }
             NodeKind::MergeCardinalityCheck(r#gen::MergeCardinalityCheckExecNode {
                 input,
@@ -4034,6 +4075,26 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 fallback_input.input().clone(),
             )?;
             NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input })
+        } else if let Some(expand) = node.downcast_ref::<GroupingSetExpandExec>() {
+            let group_by = expand.group_by();
+            let encode_keys = |keys: &[(Arc<dyn PhysicalExpr>, String)]| {
+                let exprs = ProjectionExprs::new(
+                    keys.iter()
+                        .map(|(expr, name)| ProjectionExpr::new(Arc::clone(expr), name.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                self.try_encode_physical_projection_exprs(Some(&exprs), proto_converter)
+            };
+            NodeKind::GroupingSetExpand(r#gen::GroupingSetExpandExecNode {
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    Arc::clone(expand.input()),
+                )?,
+                keys: encode_keys(group_by.expr())?,
+                null_keys: encode_keys(group_by.null_expr())?,
+                groups: group_by.groups().iter().flatten().copied().collect(),
+            })
         } else if let Some(stream_source_adapter) = node.downcast_ref::<StreamSourceAdapterExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -9714,6 +9775,52 @@ mod tests {
         assert!(projection_references_input_file_metadata(
             source.metadata_projection()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_grouping_set_expand() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let a = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let b = Arc::new(Column::new("b", 1)) as Arc<dyn PhysicalExpr>;
+        let null_a = Arc::new(datafusion::physical_expr::expressions::Literal::new(
+            ScalarValue::Int64(None),
+        )) as Arc<dyn PhysicalExpr>;
+        let null_b = Arc::new(datafusion::physical_expr::expressions::Literal::new(
+            ScalarValue::Utf8(None),
+        )) as Arc<dyn PhysicalExpr>;
+        let groups = vec![vec![false, true], vec![true, false], vec![false, true]];
+        let group_by = PhysicalGroupBy::new(
+            vec![(a, "a".to_string()), (b, "b".to_string())],
+            vec![(null_a, "a".to_string()), (null_b, "b".to_string())],
+            groups.clone(),
+            true,
+        );
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let plan = Arc::new(GroupingSetExpandExec::try_new(input, Arc::new(group_by))?);
+        let expected_schema = plan.schema();
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<GroupingSetExpandExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a GroupingSetExpandExec"))?;
+        assert_eq!(decoded.schema(), expected_schema);
+        assert_eq!(decoded.group_by().groups(), groups.as_slice());
+        assert_eq!(
+            decoded
+                .group_by()
+                .expr()
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
         Ok(())
     }
 
