@@ -16,11 +16,13 @@ use datafusion_functions::utils::make_scalar_function;
 use crate::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 
 /// Spark's non-ANSI cast of a string to TINYINT, SMALLINT, BIGINT, FLOAT or DOUBLE, which gives
-/// NULL for a string that is not a number of the target type.
+/// NULL for a string that is not a number of the target type. The ANSI cast to FLOAT or DOUBLE
+/// parses the same strings and raises `CAST_INVALID_INPUT` for the others.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CastStringToNumber {
     signature: Signature,
     target: DataType,
+    ansi: bool,
 }
 
 impl CastStringToNumber {
@@ -29,6 +31,8 @@ impl CastStringToNumber {
     pub const INT64: &'static str = "spark_cast_string_to_int64";
     pub const FLOAT32: &'static str = "spark_cast_string_to_float32";
     pub const FLOAT64: &'static str = "spark_cast_string_to_float64";
+    pub const ANSI_FLOAT32: &'static str = "spark_ansi_cast_string_to_float32";
+    pub const ANSI_FLOAT64: &'static str = "spark_ansi_cast_string_to_float64";
 
     /// Returns `None` unless `target` is `Int8`, `Int16`, `Int64`, `Float32` or `Float64`.
     pub fn try_new(target: &DataType) -> Option<Self> {
@@ -44,7 +48,19 @@ impl CastStringToNumber {
                     Volatility::Immutable,
                 ),
                 target: target.clone(),
+                ansi: false,
             }),
+            _ => None,
+        }
+    }
+
+    /// The ANSI cast, which raises an error for a string that is not a number.
+    /// Returns `None` unless `target` is `Float32` or `Float64`.
+    pub fn try_new_ansi(target: &DataType) -> Option<Self> {
+        match target {
+            DataType::Float32 | DataType::Float64 => {
+                Self::try_new(target).map(|udf| Self { ansi: true, ..udf })
+            }
             _ => None,
         }
     }
@@ -61,6 +77,8 @@ impl CastStringToNumber {
             Self::INT64 => DataType::Int64,
             Self::FLOAT32 => DataType::Float32,
             Self::FLOAT64 => DataType::Float64,
+            Self::ANSI_FLOAT32 => return Self::try_new_ansi(&DataType::Float32),
+            Self::ANSI_FLOAT64 => return Self::try_new_ansi(&DataType::Float64),
             _ => return None,
         };
         Self::try_new(&target)
@@ -69,12 +87,14 @@ impl CastStringToNumber {
 
 impl ScalarUDFImpl for CastStringToNumber {
     fn name(&self) -> &str {
-        match self.target {
-            DataType::Int8 => Self::INT8,
-            DataType::Int16 => Self::INT16,
-            DataType::Int64 => Self::INT64,
-            DataType::Float32 => Self::FLOAT32,
-            _ => Self::FLOAT64,
+        match (&self.target, self.ansi) {
+            (DataType::Int8, _) => Self::INT8,
+            (DataType::Int16, _) => Self::INT16,
+            (DataType::Int64, _) => Self::INT64,
+            (DataType::Float32, false) => Self::FLOAT32,
+            (DataType::Float32, true) => Self::ANSI_FLOAT32,
+            (_, false) => Self::FLOAT64,
+            (_, true) => Self::ANSI_FLOAT64,
         }
     }
 
@@ -94,13 +114,15 @@ impl ScalarUDFImpl for CastStringToNumber {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let target = self.target.clone();
-        make_scalar_function(move |args: &[ArrayRef]| cast_strings(args, &target), vec![])(
-            &args.args,
-        )
+        let ansi = self.ansi;
+        make_scalar_function(
+            move |args: &[ArrayRef]| cast_strings(args, &target, ansi),
+            vec![],
+        )(&args.args)
     }
 }
 
-fn cast_strings(args: &[ArrayRef], target: &DataType) -> Result<ArrayRef> {
+fn cast_strings(args: &[ArrayRef], target: &DataType, ansi: bool) -> Result<ArrayRef> {
     let [array] = args else {
         return exec_err!(
             "string to number cast expects 1 argument, got {}",
@@ -128,17 +150,36 @@ fn cast_strings(args: &[ArrayRef], target: &DataType) -> Result<ArrayRef> {
         DataType::Int64 => Arc::new(values.map(integer).collect::<Int64Array>()),
         DataType::Float32 => Arc::new(
             values
-                .map(|v| v.and_then(parse_spark_string_to_f32))
-                .collect::<Float32Array>(),
+                .map(|v| parse_or_raise(v, parse_spark_string_to_f32, ansi, "FLOAT"))
+                .collect::<Result<Float32Array>>()?,
         ),
         DataType::Float64 => Arc::new(
             values
-                .map(|v| v.and_then(parse_spark_string_to_f64))
-                .collect::<Float64Array>(),
+                .map(|v| parse_or_raise(v, parse_spark_string_to_f64, ansi, "DOUBLE"))
+                .collect::<Result<Float64Array>>()?,
         ),
         other => return internal_err!("string to number cast does not support {other}"),
     };
     Ok(result)
+}
+
+/// Parses a string, giving NULL for a string that is not a number, or an error in ANSI mode.
+fn parse_or_raise<T>(
+    value: Option<&str>,
+    parse: fn(&str) -> Option<T>,
+    ansi: bool,
+    target: &str,
+) -> Result<Option<T>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match parse(value) {
+        Some(number) => Ok(Some(number)),
+        None if ansi => exec_err!(
+            "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+        ),
+        None => Ok(None),
+    }
 }
 
 /// Spark's non-ANSI string to DOUBLE cast, which is Java's `Double.parseDouble` followed by the
@@ -269,6 +310,51 @@ mod tests {
     }
 
     #[test]
+    fn test_ansi_cast_strings_to_doubles_raises_for_malformed_input() -> Result<()> {
+        let input: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![
+            Some(" 1d "),
+            Some("2F"),
+            Some("-inf"),
+            None,
+        ]));
+        let output = cast_strings(&[input], &DataType::Float64, true)?;
+        let expected: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(1.0),
+            Some(2.0),
+            Some(f64::NEG_INFINITY),
+            None,
+        ]));
+        assert_eq!(&output, &expected);
+        let malformed: ArrayRef =
+            Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(
+                "1x",
+            )]));
+        let error = cast_strings(&[Arc::clone(&malformed)], &DataType::Float32, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("[CAST_INVALID_INPUT] The value '1x' of the type \"STRING\" cannot be cast to \"FLOAT\""),
+            "{error}"
+        );
+        let output = cast_strings(&[malformed], &DataType::Float32, false)?;
+        assert_eq!(output.null_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ansi_cast_names_round_trip() {
+        for target in [DataType::Float32, DataType::Float64] {
+            let udf = CastStringToNumber::try_new_ansi(&target);
+            let decoded = udf
+                .as_ref()
+                .and_then(|udf| CastStringToNumber::from_name(udf.name()));
+            assert_eq!(decoded, udf);
+        }
+        assert_eq!(CastStringToNumber::try_new_ansi(&DataType::Int64), None);
+    }
+
+    #[test]
     fn test_cast_strings_to_integers() -> Result<()> {
         let input: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![
             Some("12"),
@@ -277,11 +363,11 @@ mod tests {
             Some(" -7.9 "),
             None,
         ]));
-        let output = cast_strings(&[Arc::clone(&input)], &DataType::Int8)?;
+        let output = cast_strings(&[Arc::clone(&input)], &DataType::Int8, false)?;
         let expected: ArrayRef =
             Arc::new(Int8Array::from(vec![Some(12), None, None, Some(-7), None]));
         assert_eq!(&output, &expected);
-        let output = cast_strings(&[input], &DataType::Int64)?;
+        let output = cast_strings(&[input], &DataType::Int64, false)?;
         let expected: ArrayRef = Arc::new(Int64Array::from(vec![
             Some(12),
             Some(300),
