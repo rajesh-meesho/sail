@@ -11,6 +11,7 @@ use sail_function::scalar::predicate::rlike::RLike;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::scalar::string::with_string_arguments;
 
 fn extract_escape_char(escape_expr: expr::Expr) -> PlanResult<Option<char>> {
     match escape_expr {
@@ -101,7 +102,10 @@ pub(super) fn list_built_in_predicate_functions() -> Vec<(&'static str, ScalarFu
         (">", F::binary_op(Operator::Gt)),
         (">=", F::binary_op(Operator::GtEq)),
         ("and", F::binary_op(Operator::And)),
-        ("ilike", F::custom(|input| build_like_expr(input, true))),
+        (
+            "ilike",
+            with_string_arguments(|i| i < 2, F::custom(|input| build_like_expr(input, true))),
+        ),
         // TODO:
         //  If we want to prevent `IN` as a function in SQL,
         //  we can remove that from the built-in functions,
@@ -117,11 +121,23 @@ pub(super) fn list_built_in_predicate_functions() -> Vec<(&'static str, ScalarFu
             F::unary(|x| expr::Expr::IsNotNull(Box::new(x))),
         ),
         ("isnull", F::unary(|x| expr::Expr::IsNull(Box::new(x)))),
-        ("like", F::custom(|input| build_like_expr(input, false))),
+        (
+            "like",
+            with_string_arguments(|i| i < 2, F::custom(|input| build_like_expr(input, false))),
+        ),
         ("not", F::unary(not)),
         ("or", F::binary_op(Operator::Or)),
-        ("regexp", F::udf(RLike::default())),
-        ("regexp_like", F::udf(RLike::default())),
-        ("rlike", F::udf(RLike::default())),
+        (
+            "regexp",
+            with_string_arguments(|_| true, F::udf(RLike::default())),
+        ),
+        (
+            "regexp_like",
+            with_string_arguments(|_| true, F::udf(RLike::default())),
+        ),
+        (
+            "rlike",
+            with_string_arguments(|_| true, F::udf(RLike::default())),
+        ),
     ]
 }

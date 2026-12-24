@@ -188,21 +188,27 @@ fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     .call(vec![cast(value, DataType::Float64), lit(precision)]);
             }
         }
-        // Java writes a FLOAT or DOUBLE for `%s` as `CAST(value AS STRING)` does, such as `1.0E10`.
+        // Java writes a FLOAT, DOUBLE or BOOLEAN for `%s` as `CAST(value AS STRING)` does, such as
+        // `1.0E10`, and a DECIMAL as `BigDecimal.toString` does in both ANSI modes, such as `0E-10`.
         for (index, argument) in arguments.iter_mut().enumerate().skip(1) {
             let mut uses = conversions.iter().filter(|c| c.argument == Some(index));
             let Some(first) = uses.next() else {
                 continue;
             };
-            if first.string
-                && uses.all(|c| c.string)
-                && matches!(
-                    argument.get_type(function_context.schema)?,
-                    DataType::Float32 | DataType::Float64
-                )
-            {
-                let value = std::mem::replace(argument, lit(ScalarValue::Null));
-                *argument = implicit_string_argument(value, &function_context)?;
+            if !(first.string && uses.all(|c| c.string)) {
+                continue;
+            }
+            match argument.get_type(function_context.schema)? {
+                DataType::Float32 | DataType::Float64 | DataType::Boolean => {
+                    let value = std::mem::replace(argument, lit(ScalarValue::Null));
+                    *argument = implicit_string_argument(value, &function_context)?;
+                }
+                DataType::Decimal128(..) | DataType::Decimal256(..) => {
+                    let value = std::mem::replace(argument, lit(ScalarValue::Null));
+                    *argument = ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(true))
+                        .call(vec![value]);
+                }
+                _ => {}
             }
         }
     }
@@ -346,7 +352,10 @@ fn int_argument(
 
 /// Wraps a function whose arguments Spark takes as strings where `is_string` holds for their
 /// index, so that those arguments are cast with [`atomic_string_argument`].
-fn with_string_arguments(is_string: fn(usize) -> bool, function: ScalarFunction) -> ScalarFunction {
+pub(super) fn with_string_arguments(
+    is_string: fn(usize) -> bool,
+    function: ScalarFunction,
+) -> ScalarFunction {
     Arc::new(move |input: ScalarFunctionInput| {
         let ScalarFunctionInput {
             arguments,
@@ -956,7 +965,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ),
         ("len", F::custom(length)),
         ("length", F::custom(length)),
-        ("levenshtein", F::udf(Levenshtein::new())),
+        (
+            "levenshtein",
+            with_string_arguments(|i| i < 2, F::udf(Levenshtein::new())),
+        ),
         ("locate", F::custom(position)),
         ("lower", F::custom(lower)),
         (
@@ -984,7 +996,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("printf", F::custom(format_string)),
         ("quote", F::udf(Quote::new())),
         ("randstr", F::udf(Randstr::new())),
-        ("regexp_count", F::udf(RegexpCountFunc::new())),
+        (
+            "regexp_count",
+            with_string_arguments(|i| i < 2, F::udf(RegexpCountFunc::new())),
+        ),
         (
             "regexp_extract",
             with_string_arguments(|i| i < 2, F::udf(RegexpExtract::new())),
@@ -993,12 +1008,18 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             "regexp_extract_all",
             with_string_arguments(|i| i < 2, F::udf(RegexpExtractAll::new())),
         ),
-        ("regexp_instr", F::custom(regexp_instr)),
+        (
+            "regexp_instr",
+            with_string_arguments(|i| i < 2, F::custom(regexp_instr)),
+        ),
         (
             "regexp_replace",
             with_string_arguments(|i| i < 3, F::ternary(regexp_replace)),
         ),
-        ("regexp_substr", F::custom(regexp_substr)),
+        (
+            "regexp_substr",
+            with_string_arguments(|i| i < 2, F::custom(regexp_substr)),
+        ),
         (
             "repeat",
             with_int_arguments(
