@@ -80,6 +80,26 @@ Feature: Strings with dates and timestamps
         | 3 | 24    | 1    | 2024-01-06 00:00:00 |
         | 4 | NULL  | NULL | NULL                |
 
+    Scenario: a DATE subtracted from a string with ANSI mode off
+      When query
+        """
+        SELECT i, CAST(s - DATE '2023-12-31' AS STRING) AS d
+        FROM date_strings WHERE i <= 4 ORDER BY i
+        """
+      Then query result ordered
+        | i | d                |
+        | 1 | INTERVAL '5' DAY |
+        | 2 | INTERVAL '5' DAY |
+        | 3 | INTERVAL '5' DAY |
+        | 4 | NULL             |
+
+    Scenario: a string subtracted from a DATE with ANSI mode off
+      When query
+        """
+        SELECT DATE '2024-02-01' - s AS d FROM date_strings
+        """
+      Then query error .*
+
   Rule: ANSI mode on
 
     Background:
@@ -100,5 +120,22 @@ Feature: Strings with dates and timestamps
       When query
         """
         SELECT s = DATE '2024-01-05' AS r FROM VALUES ('bad') AS t(s)
+        """
+      Then query error CAST_INVALID_INPUT
+
+    Scenario: a string subtracted from a DATE with ANSI mode on
+      When query
+        """
+        SELECT CAST(DATE '2024-02-01' - s AS STRING) AS d, CAST(s - DATE '2023-12-31' AS STRING) AS e
+        FROM VALUES ('2024-01-05 10:20:30') AS t(s)
+        """
+      Then query result
+        | d                 | e                |
+        | INTERVAL '27' DAY | INTERVAL '5' DAY |
+
+    Scenario: a string that is not a date raises an error in a subtraction with a DATE
+      When query
+        """
+        SELECT DATE '2024-02-01' - s AS d FROM VALUES ('bad') AS t(s)
         """
       Then query error CAST_INVALID_INPUT

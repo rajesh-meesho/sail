@@ -16,6 +16,7 @@ use sail_common::spec;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::DayTimeIntervalToCalendarInterval;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -445,6 +446,24 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
         );
+        let ansi_mode = function_context.plan_config.ansi_mode;
+        // Spark subtracts a DATE from a string as two dates, and with ANSI mode on, a string from
+        // a DATE as well. The string is cast to DATE.
+        let (left, right, left_type, right_type) = match (&left_type, &right_type) {
+            (Ok(left_type), Ok(DataType::Date32)) if left_type.is_string() => (
+                ScalarUDF::from(Date::new(!ansi_mode)).call(vec![left]),
+                right,
+                Ok(DataType::Date32),
+                right_type,
+            ),
+            (Ok(DataType::Date32), Ok(right_type)) if ansi_mode && right_type.is_string() => (
+                left,
+                ScalarUDF::from(Date::new(false)).call(vec![right]),
+                left_type,
+                Ok(DataType::Date32),
+            ),
+            _ => (left, right, left_type, right_type),
+        };
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
                 &left,
