@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
 use datafusion_spark::function::bitmap::expr_fn as bitmap_fn;
 use sail_catalog::manager::CatalogManager;
@@ -118,10 +119,16 @@ fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let service = function_context
         .session_context
         .extension::<PlanService>()?;
-    let type_of = service
+    let type_of = lit(service
         .plan_formatter()
-        .data_type_to_simple_string(&data_type)?;
-    Ok(lit(type_of))
+        .data_type_to_simple_string(&data_type)?);
+    // The argument stays in the expression when it holds an aggregate, so that the query is
+    // still an aggregation and gives one row per group.
+    if expr.exists(|e| Ok(matches!(e, expr::Expr::AggregateFunction(_))))? {
+        Ok(when(expr.is_null(), type_of.clone()).otherwise(type_of)?)
+    } else {
+        Ok(type_of)
+    }
 }
 
 fn bitmap_bit_position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
