@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, SchemaRef};
@@ -267,7 +267,10 @@ impl StatisticsProvider for FilterConjunctStatisticsProvider {
                 analyzed.push(Arc::clone(conjunct));
             } else if let Some((index, values)) = in_list_values(conjunct) {
                 match in_lists.iter_mut().find(|(i, _)| *i == index) {
-                    Some((_, common)) => common.retain(|value| values.contains(value)),
+                    Some((_, common)) => {
+                        let values: HashSet<&ScalarValue> = values.iter().collect();
+                        common.retain(|value| values.contains(value))
+                    }
                     None => in_lists.push((index, values)),
                 }
             } else {
@@ -357,10 +360,11 @@ fn in_list_values(expr: &Arc<dyn PhysicalExpr>) -> Option<(usize, Vec<ScalarValu
         return None;
     }
     let column = in_list.expr().downcast_ref::<Column>()?;
-    let mut values: Vec<ScalarValue> = vec![];
+    let mut seen: HashSet<&ScalarValue> = HashSet::with_capacity(in_list.list().len());
+    let mut values: Vec<ScalarValue> = Vec::with_capacity(in_list.list().len());
     for item in in_list.list() {
         let value = item.downcast_ref::<Literal>()?.value();
-        if !value.is_null() && !values.contains(value) {
+        if !value.is_null() && seen.insert(value) {
             values.push(value.clone());
         }
     }
