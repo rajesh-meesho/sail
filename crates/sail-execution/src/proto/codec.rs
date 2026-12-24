@@ -5259,7 +5259,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             | CastStringToNumber::INT16
             | CastStringToNumber::INT64
             | CastStringToNumber::FLOAT32
-            | CastStringToNumber::FLOAT64 => match CastStringToNumber::from_name(name) {
+            | CastStringToNumber::FLOAT64
+            | CastStringToNumber::ANSI_FLOAT32
+            | CastStringToNumber::ANSI_FLOAT64 => match CastStringToNumber::from_name(name) {
                 Some(udf) => Ok(Arc::new(ScalarUDF::from(udf))),
                 None => plan_err!("could not decode {name}"),
             },

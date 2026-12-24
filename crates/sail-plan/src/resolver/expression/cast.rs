@@ -13,6 +13,7 @@ use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
+use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -266,6 +267,23 @@ impl PlanResolver<'_> {
                 if !self.config.ansi_mode && is_legacy_string_number_target(&to) =>
             {
                 legacy_cast_string_to_number(expr, &to)
+            }
+            // Spark parses a string to FLOAT or DOUBLE as Java does in every mode, so `try_cast`
+            // gives NULL where the non-ANSI cast does, and the ANSI cast raises an error there.
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                to @ (DataType::Float32 | DataType::Float64),
+                is_try,
+            ) => {
+                let udf = if is_try {
+                    CastStringToNumber::try_new(&to)
+                } else {
+                    CastStringToNumber::try_new_ansi(&to)
+                };
+                match udf {
+                    Some(udf) => ScalarUDF::new_from_impl(udf).call(vec![expr]),
+                    None => return Err(PlanError::internal(format!("no string cast to {to}"))),
+                }
             }
             (from, DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), _)
                 if from.is_numeric() =>
