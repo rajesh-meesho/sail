@@ -16,6 +16,7 @@ use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
+use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -423,6 +424,28 @@ pub(super) fn coerce_comparison_predicate(
                 expr_type = targets[0].clone();
                 list_types = targets[1..].to_vec();
                 data_types = targets;
+            }
+
+            // With ANSI mode on, Spark's common type of strings and DECIMAL values in an IN list
+            // is DOUBLE.
+            if config.ansi_mode
+                && data_types.iter().any(|t| t.is_decimal())
+                && data_types.iter().any(is_string_type)
+                && data_types
+                    .iter()
+                    .all(|t| t.is_decimal() || is_string_type(t) || t.is_null())
+            {
+                let expr = ansi_double_operand(*expr, &expr_type);
+                let list = list
+                    .into_iter()
+                    .zip(&list_types)
+                    .map(|(value, data_type)| ansi_double_operand(value, data_type))
+                    .collect();
+                return Ok(expr::Expr::InList(InList::new(
+                    Box::new(expr),
+                    list,
+                    negated,
+                )));
             }
 
             // With ANSI mode off, Spark's common type of strings and numbers in an IN list is
@@ -945,6 +968,17 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
+/// Casts an operand of a comparison of strings and DECIMAL values with ANSI mode on to DOUBLE,
+/// the type Spark compares them as. A string that is not a number raises an error.
+fn ansi_double_operand(expression: expr::Expr, data_type: &DataType) -> expr::Expr {
+    match CastStringToNumber::try_new_ansi(&DataType::Float64) {
+        Some(udf) if is_string_type(data_type) => {
+            ScalarUDF::new_from_impl(udf).call(vec![expression])
+        }
+        _ => cast_comparison_operand(expression, data_type, &DataType::Float64),
+    }
+}
+
 fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
     if from == to {
         expression
@@ -1054,6 +1088,18 @@ fn coerce_comparison_pair(
         return Ok((
             cast_comparison_operand(left, &left_type, &DataType::Float64),
             cast_comparison_operand(right, &right_type, &DataType::Float64),
+        ));
+    }
+
+    // With ANSI mode on, Spark compares a string with a DECIMAL as DOUBLE as well, and a string
+    // that is not a number raises an error.
+    if config.ansi_mode
+        && ((is_decimal(&left_type) && is_string_type(&right_type))
+            || (is_string_type(&left_type) && is_decimal(&right_type)))
+    {
+        return Ok((
+            ansi_double_operand(left, &left_type),
+            ansi_double_operand(right, &right_type),
         ));
     }
 
