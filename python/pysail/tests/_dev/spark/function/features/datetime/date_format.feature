@@ -74,3 +74,14 @@ Feature: date_format with an argument coming from a column
         root
          |-- result: string (nullable = true)
         """
+
+  Rule: NULL values
+
+    Scenario: date_format of an untyped NULL is NULL
+      When query
+        """
+        SELECT date_format(NULL, 'yyyy') AS a, date_format(NULL, NULL) AS b
+        """
+      Then query result
+        | a    | b    |
+        | NULL | NULL |

@@ -853,13 +853,19 @@ pub(super) fn date_format(
     context: &FunctionContextInput,
 ) -> PlanResult<Expr> {
     let timezone = &context.plan_config.session_timezone;
-    let value = if matches!(
-        value.get_type(context.schema)?,
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
-    ) {
-        session_timestamp(value, context)?
-    } else {
-        value
+    let value = match value.get_type(context.schema)? {
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
+            session_timestamp(value, context)?
+        }
+        // An untyped NULL formats as a NULL TIMESTAMP, as in Spark.
+        DataType::Null => cast(
+            value,
+            DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some(context.plan_config.session_timezone_label()),
+            ),
+        ),
+        _ => value,
     };
     Ok(ScalarUDF::from(DateFormat::new(Arc::clone(timezone))).call(vec![value, format]))
 }
