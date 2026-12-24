@@ -5401,6 +5401,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_get_json_object" => Ok(Arc::new(ScalarUDF::from(GetJsonObject::new()))),
             "spark_initcap" => Ok(Arc::new(ScalarUDF::from(InitCap::new()))),
             "spark_round_double" => Ok(Arc::new(ScalarUDF::from(RoundDouble::new()))),
+            "spark_format_round_double" => {
+                Ok(Arc::new(ScalarUDF::from(RoundDouble::keeping_zero_sign())))
+            }
             "regexp_extract" => Ok(Arc::new(ScalarUDF::from(RegexpExtract::new()))),
             "regexp_extract_all" => Ok(Arc::new(ScalarUDF::from(RegexpExtractAll::new()))),
             "sentences" => Ok(Arc::new(ScalarUDF::from(Sentences::new()))),
@@ -14574,6 +14577,9 @@ mod tests {
         downcast_udf::<InitCap>(&decoded, "InitCap")?;
         let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::new()))?;
         downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
+        let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::keeping_zero_sign()))?;
+        let round = downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
+        assert_eq!(round, &RoundDouble::keeping_zero_sign());
         let decoded = round_trip_udf(ScalarUDF::from(SparkDecimalHashBytes::new()))?;
         downcast_udf::<SparkDecimalHashBytes>(&decoded, "SparkDecimalHashBytes")?;
         Ok(())

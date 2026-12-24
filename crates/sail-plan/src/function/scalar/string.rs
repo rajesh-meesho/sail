@@ -153,8 +153,9 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 /// `format_string`, whose FLOAT and DOUBLE arguments for a `%f` conversion are first rounded
-/// half up at the conversion's precision from their shortest decimal digits, as Java's formatter
-/// rounds them. This applies to a literal format in which each such argument has one conversion.
+/// half up at the conversion's precision from their shortest decimal digits, keeping the sign of
+/// a zero result, as Java's formatter rounds them. This applies to a literal format in which each
+/// such argument has one conversion.
 fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         mut arguments,
@@ -184,7 +185,7 @@ fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 )
             {
                 let value = std::mem::replace(argument, lit(ScalarValue::Null));
-                *argument = ScalarUDF::from(RoundDouble::new())
+                *argument = ScalarUDF::from(RoundDouble::keeping_zero_sign())
                     .call(vec![cast(value, DataType::Float64), lit(precision)]);
             }
         }
