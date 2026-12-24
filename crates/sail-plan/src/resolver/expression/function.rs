@@ -117,8 +117,14 @@ impl PlanResolver<'_> {
             )
             .await?
         } else {
-            self.resolve_expressions_and_names(arguments, schema, state)
-                .await?
+            let (names, arguments) = self
+                .resolve_expressions_and_names(arguments, schema, state)
+                .await?;
+            if canonical_function_name == "count" {
+                (names, arguments)
+            } else {
+                self.expand_wildcard_arguments(names, arguments, schema, state)?
+            }
         };
 
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));
@@ -366,10 +372,11 @@ impl PlanResolver<'_> {
     ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
         fn column_display_name(
             column: &datafusion_common::Column,
+            qualified: bool,
             state: &PlanResolverState,
         ) -> PlanResult<Option<String>> {
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
+            if info.is_metadata() || (info.is_hidden() && !qualified) {
                 return Ok(None);
             }
             Ok(Some(info.name().to_string()))
@@ -415,11 +422,11 @@ impl PlanResolver<'_> {
             };
 
             match expr {
-                // Expand wildcard inside `struct(...)` only, to match Spark behavior:
-                // - struct(*) expands to all visible columns
-                // - struct(alias.*) expands to all visible columns from that qualifier
+                // `struct(*)` expands to the visible columns and `struct(alias.*)` to the columns
+                // of that qualifier, as in a select list.
                 #[expect(deprecated)]
                 Expr::Wildcard { qualifier, options } => {
+                    let qualified = qualifier.is_some();
                     let schema = &Self::local_schema(schema, state);
                     let plan = LogicalPlan::EmptyRelation(EmptyRelation {
                         produce_one_row: false,
@@ -437,7 +444,8 @@ impl PlanResolver<'_> {
                                 "column expected for expanded wildcard expression in struct, got: {e:?}"
                             )));
                         };
-                        if let Some(display_name) = column_display_name(&column, state)? {
+                        if let Some(display_name) = column_display_name(&column, qualified, state)?
+                        {
                             names.push(display_name);
                             exprs.push(Expr::Column(column));
                         }
@@ -483,6 +491,58 @@ impl PlanResolver<'_> {
         }
 
         Ok((names, exprs))
+    }
+
+    /// Expands each `*` argument into the visible columns it stands for, as Spark does for the
+    /// arguments of a function such as `hash(*)`. `count(*)` keeps its `*`.
+    #[expect(deprecated)]
+    fn expand_wildcard_arguments(
+        &self,
+        names: Vec<String>,
+        arguments: Vec<expr::Expr>,
+        schema: &DFSchemaRef,
+        state: &PlanResolverState,
+    ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
+        if !arguments
+            .iter()
+            .any(|x| matches!(x, expr::Expr::Wildcard { .. }))
+        {
+            return Ok((names, arguments));
+        }
+        let mut expanded_names = vec![];
+        let mut expanded_arguments = vec![];
+        for (name, argument) in names.into_iter().zip(arguments) {
+            let expr::Expr::Wildcard { qualifier, options } = argument else {
+                expanded_names.push(name);
+                expanded_arguments.push(argument);
+                continue;
+            };
+            let schema = &Self::local_schema(schema, state);
+            let plan = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: schema.clone(),
+            });
+            let qualified = qualifier.is_some();
+            let columns = match qualifier {
+                Some(q) => expand_qualified_wildcard(&q, schema, Some(&options))?,
+                None => expand_wildcard(schema, &plan, Some(&options))?,
+            };
+            for column in columns {
+                let expr::Expr::Column(column) = column else {
+                    return Err(PlanError::internal(format!(
+                        "column expected for an expanded wildcard argument, got: {column:?}"
+                    )));
+                };
+                // As in a select list, a qualified star keeps the hidden key of a USING join.
+                let info = state.get_field_info(column.name())?;
+                if info.is_metadata() || (info.is_hidden() && !qualified) {
+                    continue;
+                }
+                expanded_names.push(info.name().to_string());
+                expanded_arguments.push(expr::Expr::Column(column));
+            }
+        }
+        Ok((expanded_names, expanded_arguments))
     }
 
     /// For `mode() WITHIN GROUP (ORDER BY col)`, move the sort expression into the
