@@ -337,6 +337,16 @@ impl InputFileMetadataSource {
     }
 }
 
+/// Returns the source that reads the files of a scan: the source that an
+/// [`InputFileMetadataSource`] wraps, or the scan's own source. Its table schema holds the
+/// partition columns of the scan, and the filter pushed into the scan refers to that schema.
+pub fn file_reading_source(config: &FileScanConfig) -> &Arc<dyn FileSource> {
+    match config.file_source.downcast_ref::<InputFileMetadataSource>() {
+        Some(source) => source.file_source(),
+        None => &config.file_source,
+    }
+}
+
 fn projected_source_schema(source: &dyn FileSource) -> Result<SchemaRef> {
     match source.projection() {
         Some(projection) => Ok(Arc::new(

@@ -19,6 +19,7 @@ use datafusion::physical_plan::{
     replace_children_if_necessary,
 };
 use datafusion_common::{Result, ScalarValue, Statistics, plan_datafusion_err, plan_err};
+use sail_common_datafusion::input_file::file_reading_source;
 
 /// Reads only the files of a file scan whose partition values satisfy a predicate.
 ///
@@ -140,7 +141,8 @@ impl FilePartitionPruneExec {
 
 fn partition_schema_of(config: &FileScanConfig) -> SchemaRef {
     Arc::new(Schema::new(
-        config
+        file_reading_source(config)
+            .table_schema()
             .table_partition_cols()
             .iter()
             .cloned()
@@ -379,6 +381,34 @@ mod tests {
         assert_eq!(
             selected_groups(&exec),
             vec![vec!["b".to_string()], vec!["c".to_string()], vec![]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_files_of_scans_with_input_file_metadata_are_selected() -> Result<()> {
+        use datafusion::datasource::physical_plan::FileSource;
+        use sail_common_datafusion::input_file::InputFileMetadataSource;
+
+        let input = day_scan(vec![
+            vec![day("a", Some(1)), day("b", Some(2))],
+            vec![day("c", Some(2)), day("d", None)],
+        ]);
+        let config = find_file_scan(&input)
+            .ok_or_else(|| plan_datafusion_err!("expected a file scan"))?
+            .clone();
+        let source = Arc::new(InputFileMetadataSource::try_new(Arc::clone(
+            &config.file_source,
+        ))?) as Arc<dyn FileSource>;
+        let input = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::from(config)
+                .with_source(source)
+                .build(),
+        );
+        let exec = FilePartitionPruneExec::new(input, day_equals(2));
+        assert_eq!(
+            selected_groups(&exec),
+            vec![vec!["b".to_string()], vec!["c".to_string()]]
         );
         Ok(())
     }
