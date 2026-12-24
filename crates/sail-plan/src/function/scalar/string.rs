@@ -493,12 +493,14 @@ fn concat_ws(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let arguments = arguments
         .into_iter()
-        .map(|arg| concat_ws_argument(arg, &function_context))
+        .map(|arg| string_or_string_array_argument(arg, &function_context))
         .collect::<PlanResult<Vec<_>>>()?;
     Ok(ScalarUDF::from(ConcatWs::new()).call(arguments))
 }
 
-fn concat_ws_argument(
+/// Casts an argument that is not a string to a string, and the elements of an array argument
+/// that are not strings to strings, as Spark does for `concat_ws` and `array_join`.
+pub(super) fn string_or_string_array_argument(
     arg: expr::Expr,
     function_context: &FunctionContextInput,
 ) -> PlanResult<expr::Expr> {
@@ -515,19 +517,19 @@ fn concat_ws_argument(
     {
         return Ok(arg);
     }
-    let parameter = "__sail_concat_ws_element".to_string();
+    let parameter = "__sail_string_element".to_string();
     let variable = expr::Expr::LambdaVariable(LambdaVariable::new(
         parameter.clone(),
         Some(Arc::clone(&element)),
     ));
     let body = implicit_string_argument(variable, function_context)?;
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-        Arc::clone(&SPARK_CONCAT_WS_ARRAY_TRANSFORM_UDF),
+        Arc::clone(&SPARK_STRING_ARRAY_TRANSFORM_UDF),
         vec![arg, expr::Expr::Lambda(Lambda::new(vec![parameter], body))],
     )))
 }
 
-static SPARK_CONCAT_WS_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
+static SPARK_STRING_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
     LazyLock::new(|| Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())));
 
 /// Spark implicitly casts an atomic argument of a string function, such as `trim` or `replace`,
