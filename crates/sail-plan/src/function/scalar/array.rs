@@ -571,6 +571,27 @@ where
     }
 }
 
+/// Spark casts the elements of an array that are not strings to strings in `array_join`, as
+/// `CAST(value AS STRING)` does.
+fn array_join(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let mut arguments = arguments.into_iter();
+    let Some(array) = arguments.next() else {
+        return Err(PlanError::invalid("array_join requires an array argument"));
+    };
+    let array = match array.get_type(function_context.schema)? {
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+            super::string::string_or_string_array_argument(array, &function_context)?
+        }
+        _ => array,
+    };
+    let arguments = std::iter::once(array).chain(arguments).collect();
+    Ok(ScalarUDF::from(ArrayToString::new()).call(arguments))
+}
+
 pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
@@ -612,7 +633,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
                 Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
             })),
         ),
-        ("array_join", F::udf(ArrayToString::new())),
+        ("array_join", F::custom(array_join)),
         ("array_max", F::udf(ArrayMax::new())),
         ("array_min", F::udf(ArrayMin::new())),
         (
