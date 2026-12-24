@@ -483,6 +483,11 @@ impl PlanFormatter for SparkPlanFormatter {
                     }
                 }
             },
+            // Spark names a quantified LIKE after its value only, such as `likeany(s)`.
+            "likeall" | "likeany" | "notlikeall" | "notlikeany" => {
+                let (value, _) = arguments.at_least_one()?;
+                Ok(format!("{name}({value})"))
+            }
             "isnull" => Ok(format!("({} IS NULL)", arguments.one()?)),
             "isnotnull" => Ok(format!("({} IS NOT NULL)", arguments.one()?)),
             "in" => {
