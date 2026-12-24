@@ -88,6 +88,15 @@ fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<
     }
 }
 
+/// Spark implicitly casts a string argument of a function that takes a TIMESTAMP to TIMESTAMP.
+fn string_session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
+    if value.get_type(context.schema)?.is_string() {
+        session_timestamp(value, context)
+    } else {
+        Ok(value)
+    }
+}
+
 /// A string implicitly cast to DATE contributes its written calendar date, even when its
 /// optional time and offset would place the instant on a different day.
 fn calendar_date_argument(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
@@ -371,6 +380,7 @@ fn timestampadd_with_name(input: ScalarFunctionInput, function_name: &str) -> Pl
         }
     };
     let interval = timestampadd_interval(function_name, &unit, quantity)?;
+    let timestamp = string_session_timestamp(timestamp, &input.function_context)?;
     // Spark adds to a TIMESTAMP_NTZ value as a wall-clock time, and keeps its type.
     if let DataType::Timestamp(_, None) = timestamp.get_type(input.function_context.schema)? {
         return Ok(timestamp + interval);
@@ -597,6 +607,8 @@ fn datediff(input: ScalarFunctionInput) -> PlanResult<Expr> {
         3 => {
             let [unit, start, end] = <[Expr; 3]>::try_from(args)
                 .map_err(|_| PlanError::invalid("datediff requires 2 or 3 arguments"))?;
+            let start = string_session_timestamp(start, &function_context)?;
+            let end = string_session_timestamp(end, &function_context)?;
             let unit_str = match &unit {
                 Expr::Literal(ScalarValue::Utf8(Some(s)), _)
                 | Expr::Literal(ScalarValue::LargeUtf8(Some(s)), _) => s.to_uppercase(),
