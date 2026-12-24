@@ -53,6 +53,7 @@ use sail_common_datafusion::uuid::is_uuid_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_common_spark::data_type::JsonDataType;
 
+use super::reader::drop_float_maximums_below_nan;
 use crate::listing::source::{ListingFileMeta, ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{SchemaSampling, parquet_path_sort_key};
 use crate::options::r#gen::ParquetReadOptions;
@@ -608,6 +609,7 @@ impl ReadFormat for ParquetReadFormat {
             None,
         )
         .await?;
+        let metadata = drop_float_maximums_below_nan(metadata)?;
         // Read integer statistics with their physical signedness before converting
         // bounds to the scan type. UINT32 and UINT64 can exceed the signed range.
         let file_metadata = metadata.file_metadata();
@@ -697,7 +699,6 @@ impl ReadFormat for ParquetReadFormat {
                 }
                 *column = converted;
             }
-            // TODO: Row-group and page pruning still use the float maximum, which leaves out NaN.
             if field.data_type().is_floating() {
                 let non_null_count = match (num_rows, &column.null_count) {
                     (Some(num_rows), Precision::Exact(null_count)) => {
