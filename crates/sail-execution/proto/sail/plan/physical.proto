@@ -172,8 +172,19 @@ message ExtendedPhysicalExprNode {
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
     ZOrderKeyExprNode zorder_key = 10;
     IcebergZOrderExprNode iceberg_zorder = 11;
+    GuardedBooleanExprNode guarded_boolean = 12;
+    GuardedConjunctExprNode guarded_conjunct = 13;
   }
 }
+
+// An AND or OR whose two sides are the children of the expression.
+message GuardedBooleanExprNode {
+  bool is_and = 1;
+}
+
+// A conjunct of a filter predicate and the guarded predicate, which are the children of the
+// expression in that order.
+message GuardedConjunctExprNode {}
 
 message ScalarUdfMetadataExprNode {
   map<string, string> metadata = 1;

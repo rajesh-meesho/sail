@@ -50,6 +50,7 @@ mod explicit_repartition;
 mod file_partition_prune;
 mod filter_pushdown;
 mod first_row_partial;
+mod guarded_boolean;
 mod hash_join_fallback;
 mod input_file_name;
 mod join_reorder;
@@ -128,6 +129,8 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(HashJoinFallback::new(
         options.hash_join_max_partition_build_bytes,
     )));
+    // Runs last, since the other rules match the native AND and OR expressions.
+    rules.push(Arc::new(guarded_boolean::GuardBooleanEvaluation));
 
     rules
 }

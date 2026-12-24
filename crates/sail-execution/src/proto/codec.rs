@@ -355,6 +355,7 @@ use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::data_source::RemoteDataSourceExec;
 use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
+use sail_physical_plan::guarded_boolean::{GuardedBooleanExpr, GuardedConjunctExpr};
 use sail_physical_plan::hash_join_fallback::{HashJoinFallbackExec, HashJoinFallbackInputExec};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
@@ -6521,6 +6522,36 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 node.var_length,
                 node.max_output_size,
             )?)),
+            ExprKind::GuardedConjunct(_) => {
+                let [conjunct, predicate] = inputs else {
+                    return plan_err!(
+                        "GuardedConjunctExpr expects two inputs, got {}",
+                        inputs.len()
+                    );
+                };
+                Ok(Arc::new(GuardedConjunctExpr::new(
+                    Arc::clone(conjunct),
+                    Arc::clone(predicate),
+                )))
+            }
+            ExprKind::GuardedBoolean(node) => {
+                let [left, right] = inputs else {
+                    return plan_err!(
+                        "GuardedBooleanExpr expects two inputs, got {}",
+                        inputs.len()
+                    );
+                };
+                let op = if node.is_and {
+                    datafusion::logical_expr::Operator::And
+                } else {
+                    datafusion::logical_expr::Operator::Or
+                };
+                Ok(Arc::new(GuardedBooleanExpr::try_new(
+                    Arc::clone(left),
+                    op,
+                    Arc::clone(right),
+                )?))
+            }
             ExprKind::IcebergPartitionTransform(node) => {
                 if inputs.len() != 1 {
                     return plan_err!(
@@ -6623,6 +6654,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             })?;
             let field = try_encode_field_ref(var.field())?;
             ExprKind::LambdaVariable(LambdaVariableExprNode { index, field })
+        } else if node.is::<GuardedConjunctExpr>() {
+            ExprKind::GuardedConjunct(r#gen::GuardedConjunctExprNode {})
+        } else if let Some(expr) = node.downcast_ref::<GuardedBooleanExpr>() {
+            ExprKind::GuardedBoolean(r#gen::GuardedBooleanExprNode {
+                is_and: matches!(expr.op(), datafusion::logical_expr::Operator::And),
+            })
         } else if let Some(expr) = node.downcast_ref::<IcebergZOrderExpr>() {
             ExprKind::IcebergZorder(r#gen::IcebergZOrderExprNode {
                 var_length: expr.var_length(),
@@ -11677,6 +11714,86 @@ mod tests {
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_guarded_boolean_expr() -> Result<()> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_plan::filter::FilterExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        for op in [Operator::And, Operator::Or] {
+            let expr = Arc::new(GuardedBooleanExpr::try_new(
+                Arc::new(Column::new("a", 0)),
+                op,
+                Arc::new(Column::new("b", 1)),
+            )?) as Arc<dyn PhysicalExpr>;
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+                Arc::clone(&expr),
+                Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            )?);
+            let codec = RemoteExecutionCodec;
+            let bytes = try_encode_physical_plan(&codec, plan)?;
+            let decoded_plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let filter = decoded_plan
+                .downcast_ref::<FilterExec>()
+                .ok_or_else(|| plan_datafusion_err!("expected FilterExec after decode"))?;
+            let decoded = filter
+                .predicate()
+                .downcast_ref::<GuardedBooleanExpr>()
+                .ok_or_else(|| plan_datafusion_err!("expected GuardedBooleanExpr after decode"))?;
+            assert_eq!(decoded.op(), &op);
+            assert_eq!(decoded.to_string(), expr.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_guarded_conjunct_expr() -> Result<()> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::BinaryExpr;
+        use datafusion::physical_plan::filter::FilterExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+        let guarded: Arc<dyn PhysicalExpr> = Arc::new(GuardedBooleanExpr::try_new(
+            Arc::clone(&a),
+            Operator::And,
+            Arc::clone(&b),
+        )?);
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            a,
+            Operator::And,
+            Arc::new(GuardedConjunctExpr::new(b, guarded)),
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(
+            Arc::clone(&predicate),
+            Arc::new(EmptyExec::new(schema)),
+        )?);
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded_plan = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let filter = decoded_plan
+            .downcast_ref::<FilterExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected FilterExec after decode"))?;
+        let decoded = filter
+            .predicate()
+            .downcast_ref::<BinaryExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected BinaryExpr after decode"))?;
+        let conjunct = decoded
+            .right()
+            .downcast_ref::<GuardedConjunctExpr>()
+            .ok_or_else(|| plan_datafusion_err!("expected GuardedConjunctExpr after decode"))?;
+        assert!(conjunct.predicate().is::<GuardedBooleanExpr>());
+        assert_eq!(filter.predicate().to_string(), predicate.to_string());
         Ok(())
     }
 
