@@ -39,3 +39,15 @@ Feature: chr output schema
         root
          |-- result: string (nullable = true)
         """
+
+  Rule: Values
+
+    Scenario: chr takes the low 8 bits of the code and gives an empty string for a negative code
+      When query
+        """
+        SELECT chr(321) AS a, chr(-1) AS b, length(chr(0)) AS c, ascii(char(8217)) AS d, chr(65.7D) AS e,
+          chr('66') AS f, chr(CAST(67 AS DECIMAL(5,1))) AS g, chr(CAST(NULL AS BIGINT)) AS h
+        """
+      Then query result
+        | a | b | c | d  | e | f | g | h    |
+        | A |   | 1 | 25 | A | B | C | NULL |
