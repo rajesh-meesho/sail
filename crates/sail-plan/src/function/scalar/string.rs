@@ -174,6 +174,14 @@ fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     };
     let format = format.clone();
     let conversions = format_conversions(&format);
+    // A conversion without an argument raises as in Java. Arguments added below must not take
+    // its place.
+    if conversions
+        .iter()
+        .any(|c| c.argument.is_some_and(|index| index >= arguments.len()))
+    {
+        return Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments));
+    }
     let mut added = vec![];
     let mut rewritten = Vec::with_capacity(conversions.len());
     for conversion in &conversions {
