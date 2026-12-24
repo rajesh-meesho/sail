@@ -175,6 +175,19 @@ impl PlanResolver<'_> {
             self.resolve_named_expression(expr, schema, state).await?;
         let expr_field = expr.to_field(schema)?.1;
         let expr_type = expr_field.data_type().clone();
+        // An integer cast of a day-time interval counts its trailing field, as Spark does: the
+        // `INTERVAL DAY` of two dates' difference is cast to a number of days.
+        let day_time_end_field_micros = match expr_field
+            .metadata()
+            .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+            .map(|value| spec::SparkIntervalMetadata::from_json(value))
+            .transpose()?
+        {
+            Some(spec::SparkIntervalMetadata::DayTime { end_field, .. }) => {
+                Some(day_time_field_to_microseconds(end_field.into()))
+            }
+            _ => None,
+        };
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         let name = if need_rename_cast(naming, &expr) {
             let service = self.ctx.extension::<PlanService>()?;
@@ -293,6 +306,17 @@ impl PlanResolver<'_> {
                     _ => time_unit_to_multiplier(&time_unit),
                 };
                 cast(expr.mul(lit(multiplier)), cast_to_type)
+            }
+            (DataType::Duration(TimeUnit::Microsecond), to, is_try)
+                if to.is_integer() && day_time_end_field_micros.is_some() =>
+            {
+                let micros = day_time_end_field_micros.unwrap_or(1);
+                let value = cast(expr, DataType::Int64) / lit(micros);
+                if is_try {
+                    try_cast(value, to)
+                } else {
+                    cast(value, to)
+                }
             }
             (DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), to, _)
                 if to.is_numeric() =>
