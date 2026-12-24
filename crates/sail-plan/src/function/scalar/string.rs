@@ -188,6 +188,23 @@ fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     .call(vec![cast(value, DataType::Float64), lit(precision)]);
             }
         }
+        // Java writes a FLOAT or DOUBLE for `%s` as `CAST(value AS STRING)` does, such as `1.0E10`.
+        for (index, argument) in arguments.iter_mut().enumerate().skip(1) {
+            let mut uses = conversions.iter().filter(|c| c.argument == Some(index));
+            let Some(first) = uses.next() else {
+                continue;
+            };
+            if first.string
+                && uses.all(|c| c.string)
+                && matches!(
+                    argument.get_type(function_context.schema)?,
+                    DataType::Float32 | DataType::Float64
+                )
+            {
+                let value = std::mem::replace(argument, lit(ScalarValue::Null));
+                *argument = implicit_string_argument(value, &function_context)?;
+            }
+        }
     }
     Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments))
 }
@@ -198,6 +215,8 @@ struct FormatConversion {
     argument: Option<usize>,
     /// The argument position and the precision of a `%f` conversion.
     fixed_precision: Option<(usize, i32)>,
+    /// Whether it is a `%s` or `%S` conversion.
+    string: bool,
 }
 
 /// The conversions of a Java format string, with the arguments they refer to.
@@ -260,6 +279,7 @@ fn format_conversions(format: &str) -> Vec<FormatConversion> {
                 (b'f', Some(index)) => Some((index, precision.unwrap_or(6))),
                 _ => None,
             },
+            string: matches!(conversion, b's' | b'S'),
         });
     }
     conversions
@@ -324,6 +344,47 @@ fn int_argument(
     })
 }
 
+/// Wraps a function whose arguments Spark takes as strings where `is_string` holds for their
+/// index, so that those arguments are cast with [`atomic_string_argument`].
+fn with_string_arguments(is_string: fn(usize) -> bool, function: ScalarFunction) -> ScalarFunction {
+    Arc::new(move |input: ScalarFunctionInput| {
+        let ScalarFunctionInput {
+            arguments,
+            function_context,
+        } = input;
+        let arguments = arguments
+            .into_iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                if is_string(index) {
+                    atomic_string_argument(arg, &function_context)
+                } else {
+                    Ok(arg)
+                }
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        function(ScalarFunctionInput {
+            arguments,
+            function_context,
+        })
+    })
+}
+
+/// Casts a number, BOOLEAN, date, time, timestamp or interval argument of a string function to
+/// a string as `CAST(value AS STRING)` does, so `1.0E10` is `1.0E10`. Strings, binary values and
+/// other types are left as they are.
+fn atomic_string_argument(
+    arg: expr::Expr,
+    function_context: &FunctionContextInput,
+) -> PlanResult<expr::Expr> {
+    let data_type = arg.get_type(function_context.schema)?;
+    if data_type.is_numeric() || data_type.is_temporal() || data_type == DataType::Boolean {
+        implicit_string_argument(arg, function_context)
+    } else {
+        Ok(arg)
+    }
+}
+
 fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         mut arguments,
@@ -333,7 +394,11 @@ fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (string, position) = arguments
         .two()
         .map_err(|_| PlanError::invalid("substr requires 2 or 3 arguments"))?;
-    let string = cast_to_logical_string_or_try(string, function_context.schema, false)?;
+    let string = cast_to_logical_string_or_try(
+        atomic_string_argument(string, &function_context)?,
+        function_context.schema,
+        false,
+    )?;
     // Spark takes the characters from `start` to `start + length`, both 0-based, where `start` is
     // `position - 1` for a positive position, 0 for position 0, and counts from the end of the
     // string for a negative position. Both ends are clamped to the string, so a negative length
@@ -370,6 +435,18 @@ fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // TODO: Spark client throws "UNEXPECTED EXCEPTION: ArrowInvalid('Unrecognized type: 24')"
     //  when the return type is Utf8View.
     Ok(cast(substr_res, DataType::Utf8))
+}
+
+/// `lpad` or `rpad` with a negative length clamped to 0, which gives an empty string as in Spark.
+fn pad(
+    function: fn(Vec<expr::Expr>) -> expr::Expr,
+    mut args: Vec<expr::Expr>,
+) -> PlanResult<expr::Expr> {
+    if let Some(length) = args.get_mut(1) {
+        let value = std::mem::replace(length, lit(ScalarValue::Null));
+        *length = non_negative(value)?;
+    }
+    Ok(function(args))
 }
 
 fn integer_literal(expr: &expr::Expr) -> Option<i64> {
@@ -411,7 +488,13 @@ fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let start_opt = (arguments.len() == 3).then(|| arguments.pop()).flatten();
     let (substr, str) = arguments
         .into_iter()
-        .map(|expr| cast_to_logical_string_or_try(expr, function_context.schema, false))
+        .map(|expr| {
+            cast_to_logical_string_or_try(
+                atomic_string_argument(expr, &function_context)?,
+                function_context.schema,
+                false,
+            )
+        })
         .collect::<PlanResult<Vec<_>>>()?
         .two()
         .map_err(|_| PlanError::invalid("position requires 2 or 3 arguments"))?;
@@ -455,7 +538,7 @@ fn replace(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 /// sequence replaced by U+FFFD, and non-null input stays non-null.
 fn case_conversion_argument(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
-    let arg = input.arguments.one()?;
+    let arg = atomic_string_argument(input.arguments.one()?, &input.function_context)?;
     match arg.get_type(schema)? {
         DataType::Binary
         | DataType::LargeBinary
@@ -704,7 +787,13 @@ fn in_str_str_out_bool(
         let (arg1, arg2) = input
             .arguments
             .into_iter()
-            .map(|expr| cast_to_logical_string_or_try(expr, input.function_context.schema, false))
+            .map(|expr| {
+                cast_to_logical_string_or_try(
+                    atomic_string_argument(expr, &input.function_context)?,
+                    input.function_context.schema,
+                    false,
+                )
+            })
             .collect::<PlanResult<Vec<_>>>()?
             .two()?;
         Ok(func(arg1, arg2))
@@ -805,7 +894,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("ascii", F::custom(ascii)),
+        ("ascii", with_string_arguments(|_| true, F::custom(ascii))),
         ("base64", F::udf(Base64::new())),
         ("bit_length", F::custom(bit_length)),
         ("btrim", F::custom(btrim)),
@@ -818,24 +907,33 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("concat_ws", F::custom(concat_ws)),
         ("contains", F::custom(contains)),
         ("decode", F::custom(decode)),
-        ("elt", F::udf(SparkElt::new())),
+        (
+            "elt",
+            with_string_arguments(|i| i > 0, F::udf(SparkElt::new())),
+        ),
         ("encode", F::udf(Encode::new())),
         ("endswith", F::custom(endswith)),
         ("find_in_set", F::binary(expr_fn::find_in_set)),
         ("format_number", F::udf(FormatNumber::new())),
         ("format_string", F::custom(format_string)),
         ("from_base32", F::udf(FromBase32::new())),
-        ("initcap", F::udf(InitCap::new())),
+        (
+            "initcap",
+            with_string_arguments(|_| true, F::udf(InitCap::new())),
+        ),
         (
             "instr",
-            F::custom(|input| match input.arguments.len() {
-                2 => {
-                    let (string, substring) = input.arguments.two()?;
-                    Ok(expr_fn::instr(string, substring))
-                }
-                3 | 4 => Err(PlanError::todo("function: instr with start or occurrence")),
-                _ => Err(PlanError::invalid("instr requires 2, 3, or 4 arguments")),
-            }),
+            with_string_arguments(
+                |_| true,
+                F::custom(|input| match input.arguments.len() {
+                    2 => {
+                        let (string, substring) = input.arguments.two()?;
+                        Ok(expr_fn::instr(string, substring))
+                    }
+                    3 | 4 => Err(PlanError::todo("function: instr with start or occurrence")),
+                    _ => Err(PlanError::invalid("instr requires 2, 3, or 4 arguments")),
+                }),
+            ),
         ),
         ("is_valid_utf8", F::custom(is_valid_utf8)),
         (
@@ -848,9 +946,12 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             // Spark gives an empty string for a negative length.
             with_int_arguments(
                 &[1],
-                F::binary(|string, length| {
-                    non_negative(length).map(|length| expr_fn::left(string, length))
-                }),
+                with_string_arguments(
+                    |i| i == 0,
+                    F::binary(|string, length| {
+                        non_negative(length).map(|length| expr_fn::left(string, length))
+                    }),
+                ),
             ),
         ),
         ("len", F::custom(length)),
@@ -858,7 +959,13 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("levenshtein", F::udf(Levenshtein::new())),
         ("locate", F::custom(position)),
         ("lower", F::custom(lower)),
-        ("lpad", with_int_arguments(&[1], F::var_arg(expr_fn::lpad))),
+        (
+            "lpad",
+            with_int_arguments(
+                &[1],
+                with_string_arguments(|i| i != 1, F::var_arg(|args| pad(expr_fn::lpad, args))),
+            ),
+        ),
         (
             "ltrim",
             F::custom(trim_function(|args| {
@@ -869,20 +976,35 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("make_valid_utf8", F::udf(MakeValidUtf8::new())),
         ("mask", F::udf(Mask::new())),
         ("octet_length", F::custom(octet_length)),
-        ("overlay", F::var_arg(overlay)),
+        (
+            "overlay",
+            with_string_arguments(|i| i < 2, F::var_arg(overlay)),
+        ),
         ("position", F::custom(position)),
         ("printf", F::custom(format_string)),
         ("quote", F::udf(Quote::new())),
         ("randstr", F::udf(Randstr::new())),
         ("regexp_count", F::udf(RegexpCountFunc::new())),
-        ("regexp_extract", F::udf(RegexpExtract::new())),
-        ("regexp_extract_all", F::udf(RegexpExtractAll::new())),
+        (
+            "regexp_extract",
+            with_string_arguments(|i| i < 2, F::udf(RegexpExtract::new())),
+        ),
+        (
+            "regexp_extract_all",
+            with_string_arguments(|i| i < 2, F::udf(RegexpExtractAll::new())),
+        ),
         ("regexp_instr", F::custom(regexp_instr)),
-        ("regexp_replace", F::ternary(regexp_replace)),
+        (
+            "regexp_replace",
+            with_string_arguments(|i| i < 3, F::ternary(regexp_replace)),
+        ),
         ("regexp_substr", F::custom(regexp_substr)),
         (
             "repeat",
-            with_int_arguments(&[1], F::binary(expr_fn::repeat)),
+            with_int_arguments(
+                &[1],
+                with_string_arguments(|i| i == 0, F::binary(expr_fn::repeat)),
+            ),
         ),
         ("replace", F::custom(replace)),
         (
@@ -890,12 +1012,21 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             // Spark gives an empty string for a negative length.
             with_int_arguments(
                 &[1],
-                F::binary(|string, length| {
-                    non_negative(length).map(|length| expr_fn::right(string, length))
-                }),
+                with_string_arguments(
+                    |i| i == 0,
+                    F::binary(|string, length| {
+                        non_negative(length).map(|length| expr_fn::right(string, length))
+                    }),
+                ),
             ),
         ),
-        ("rpad", with_int_arguments(&[1], F::var_arg(expr_fn::rpad))),
+        (
+            "rpad",
+            with_int_arguments(
+                &[1],
+                with_string_arguments(|i| i != 1, F::var_arg(|args| pad(expr_fn::rpad, args))),
+            ),
+        ),
         (
             "rtrim",
             F::custom(trim_function(|args| {
@@ -905,24 +1036,36 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("sentences", F::udf(Sentences::new())),
         ("soundex", F::udf(Soundex::new())),
         ("space", with_int_arguments(&[0], F::unary(space))),
-        ("split", F::udf(Split::new())),
+        (
+            "split",
+            with_string_arguments(|i| i < 2, F::udf(Split::new())),
+        ),
         (
             "split_part",
-            with_int_arguments(&[2], F::ternary(expr_fn::split_part)),
+            with_int_arguments(
+                &[2],
+                with_string_arguments(|i| i < 2, F::ternary(expr_fn::split_part)),
+            ),
         ),
         ("startswith", F::custom(startswith)),
         ("substr", with_int_arguments(&[1, 2], F::custom(substr))),
         ("substring", with_int_arguments(&[1, 2], F::custom(substr))),
         (
             "substring_index",
-            with_int_arguments(&[2], F::ternary(expr_fn::substr_index)),
+            with_int_arguments(
+                &[2],
+                with_string_arguments(|i| i < 2, F::ternary(expr_fn::substr_index)),
+            ),
         ),
         ("to_base32", F::udf(ToBase32::new())),
         ("to_binary", F::udf(ToBinary::new())),
         ("to_char", F::custom(to_char)),
         ("to_number", F::udf(ToNumber::new(false))),
         ("to_varchar", F::custom(to_char)),
-        ("translate", F::ternary(expr_fn::translate)),
+        (
+            "translate",
+            with_string_arguments(|_| true, F::ternary(expr_fn::translate)),
+        ),
         (
             "trim",
             F::custom(trim_function(|args| {
