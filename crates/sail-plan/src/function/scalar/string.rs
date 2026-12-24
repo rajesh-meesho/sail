@@ -363,6 +363,16 @@ fn int_argument(
     arg: expr::Expr,
     function_context: &FunctionContextInput,
 ) -> PlanResult<expr::Expr> {
+    integer_argument(arg, function_context, DataType::Int32)
+}
+
+/// Casts a FLOAT, DOUBLE, DECIMAL or string argument to the integer type `to` as `CAST` does.
+/// Integer arguments are left as they are.
+fn integer_argument(
+    arg: expr::Expr,
+    function_context: &FunctionContextInput,
+    to: DataType,
+) -> PlanResult<expr::Expr> {
     let ansi_mode = function_context.plan_config.ansi_mode;
     let from = arg.get_type(function_context.schema)?;
     Ok(match from {
@@ -373,18 +383,38 @@ fn int_argument(
         | DataType::Decimal64(..)
         | DataType::Decimal128(..)
         | DataType::Decimal256(..) => {
-            if !ansi_mode && LegacyCastToInteger::applies(&from, &DataType::Int32) {
-                ScalarUDF::new_from_impl(LegacyCastToInteger::new(DataType::Int32)).call(vec![arg])
+            if !ansi_mode && LegacyCastToInteger::applies(&from, &to) {
+                ScalarUDF::new_from_impl(LegacyCastToInteger::new(to)).call(vec![arg])
             } else {
-                cast(arg, DataType::Int32)
+                cast(arg, to)
             }
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View if !ansi_mode => {
-            legacy_cast_string_to_number(arg, &DataType::Int32)
+            legacy_cast_string_to_number(arg, &to)
         }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => cast(arg, DataType::Int32),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => cast(arg, to),
         _ => arg,
     })
+}
+
+/// Spark's `chr`: the character of the low 8 bits of the BIGINT code, such as `A` for 321, or
+/// an empty string for a negative code.
+fn chr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let code = integer_argument(arguments.one()?, &function_context, DataType::Int64)?;
+    let code = cast(code, DataType::Int64);
+    Ok(
+        when(code.clone().lt(lit(0_i64)), lit("")).otherwise(expr_fn::chr(
+            expr::Expr::BinaryExpr(expr::BinaryExpr::new(
+                Box::new(code),
+                Operator::BitwiseAnd,
+                Box::new(lit(255_i64)),
+            )),
+        ))?,
+    )
 }
 
 /// Wraps a function whose arguments Spark takes as strings where `is_string` holds for their
@@ -944,10 +974,10 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("base64", F::udf(Base64::new())),
         ("bit_length", F::custom(bit_length)),
         ("btrim", F::custom(btrim)),
-        ("char", F::unary(expr_fn::chr)),
+        ("char", F::custom(chr)),
         ("char_length", F::custom(length)),
         ("character_length", F::custom(length)),
-        ("chr", F::unary(expr_fn::chr)),
+        ("chr", F::custom(chr)),
         ("collate", F::unknown("collate")),
         ("collation", F::unknown("collation")),
         ("concat_ws", F::custom(concat_ws)),
