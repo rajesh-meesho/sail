@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DataFusionError, Result, ToDFSchema};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -17,6 +18,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::schema_evolution::SchemaEvolutionCastColumnExpr;
+use sail_python_udf::udf::pyspark_udf::PySparkUDF;
 
 use crate::datasource::pruning::{partition_filter_mask, select_files_for_limit};
 use crate::datasource::scan::{
@@ -180,6 +182,16 @@ pub(crate) async fn plan_delta_scan(
         let df_schema = full_logical_schema.clone().to_dfschema()?;
         parquet_pushdown_filters.retain(|filter| !predicate_uses_struct_value(filter, &df_schema));
     }
+    // Inexact filters that read only partition columns, such as a cast of a partition column,
+    // are also evaluated on the partition values of each file, and a file is dropped where they
+    // are false. They still run on the scan output, so a file keeps its place when they are null
+    // for its values or cannot be evaluated here.
+    let partition_value_filter = conjunction(
+        parquet_pushdown_filters
+            .iter()
+            .filter(|filter| reads_only_columns(filter, partition_cols))
+            .cloned(),
+    );
 
     let stats_source_schema = Arc::new(snapshot.schema().clone());
 
@@ -219,6 +231,19 @@ pub(crate) async fn plan_delta_scan(
                 )
             } else {
                 files
+            };
+            let files = match partition_value_filter.map(|predicate| {
+                partition_filter_mask(session, snapshot, &logical_schema, &files, predicate)
+            }) {
+                Some(Ok(values)) => Arc::new(
+                    files
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| !values.is_valid(*index) || values.value(*index))
+                        .map(|(_, add)| add.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                Some(Err(_)) | None => files,
             };
             if let Some(predicate) = pruning_predicate.as_ref() {
                 let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
@@ -558,6 +583,24 @@ async fn build_replayed_adds_input(
     )?))
 }
 
+/// Whether a filter reads at least one column, all of them in `columns`, and can be evaluated
+/// when the scan is planned: it is deterministic and calls no Python function, whose user code
+/// runs only on the rows of a scan.
+fn reads_only_columns(filter: &Expr, columns: &[String]) -> bool {
+    let references = filter.column_refs();
+    !references.is_empty()
+        && references
+            .iter()
+            .all(|column| columns.contains(&column.name))
+        && !filter.is_volatile()
+        && !filter
+            .exists(|expr| {
+                Ok(matches!(expr, Expr::ScalarFunction(function)
+                    if function.func.inner().is::<PySparkUDF>()))
+            })
+            .unwrap_or(true)
+}
+
 pub(crate) fn build_eager_adds_input(
     adds: &[Add],
     target_partitions: usize,
@@ -675,6 +718,34 @@ mod tests {
     use datafusion::physical_plan::empty::EmptyExec;
 
     use super::*;
+
+    #[test]
+    fn partition_value_filters_are_deterministic_and_call_no_python_function() {
+        use datafusion::functions::math::expr_fn::random;
+        use datafusion::logical_expr::{ScalarUDF, col, lit};
+        use sail_python_udf::config::PySparkUdfConfig;
+        use sail_python_udf::udf::pyspark_udf::PySparkUdfKind;
+
+        let columns = vec!["dt".to_string()];
+        let day = || col("dt").eq(lit("2026-11-02"));
+        assert!(reads_only_columns(&day(), &columns));
+        assert!(!reads_only_columns(&col("id").eq(lit(1)), &columns));
+        assert!(!reads_only_columns(&lit(true), &columns));
+        assert!(!reads_only_columns(
+            &day().and(random().lt(lit(0.5))),
+            &columns
+        ));
+        let udf = ScalarUDF::from(PySparkUDF::new(
+            PySparkUdfKind::Batch,
+            "is_day".to_string(),
+            vec![],
+            true,
+            vec![DataType::Utf8],
+            DataType::Boolean,
+            Arc::new(PySparkUdfConfig::default()),
+        ));
+        assert!(!reads_only_columns(&udf.call(vec![col("dt")]), &columns));
+    }
 
     #[test]
     fn align_delta_scan_output_reuses_exact_input() -> Result<()> {

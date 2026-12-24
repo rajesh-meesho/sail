@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+
 import pytest
 from pyspark.sql.types import Row
 
@@ -570,3 +572,33 @@ def test_delta_pruning_basic_scenarios(spark, tmp_path, filter_condition, expect
     actual_count = filtered_df.count()
 
     assert actual_count == expected_count, f"{description}: expected {expected_count} records, got {actual_count}"
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected_ids", "expected_partitions"),
+    [
+        ("CAST(dt AS DATE) = DATE'2026-11-02'", [1], {"2026-11-02", "__HIVE_DEFAULT_PARTITION__"}),
+        (
+            "to_date(dt) >= DATE'2026-11-02'",
+            [1, 2],
+            {"2026-11-02", "2026-11-03", "__HIVE_DEFAULT_PARTITION__"},
+        ),
+        ("CAST(dt AS DATE) IS NULL", [3], {"__HIVE_DEFAULT_PARTITION__"}),
+    ],
+)
+def test_delta_pruning_with_casts_of_string_partitions(spark, tmp_path, condition, expected_ids, expected_partitions):
+    """Filters that cast a string partition column select the files to read by partition value.
+
+    A file whose partition value makes the filter null is read, and the filter removes its rows.
+    """
+    delta_path = tmp_path / "delta_cast_partition"
+    days = ["2026-11-01", "2026-11-02", "2026-11-03", None]
+    df = spark.createDataFrame([Row(id=i, dt=day) for i, day in enumerate(days)], "id INT, dt STRING")
+    df.write.format("delta").mode("overwrite").partitionBy("dt").save(str(delta_path))
+    spark.read.format("delta").load(str(delta_path)).createOrReplaceTempView("cast_partition")
+
+    query = f"SELECT id FROM cast_partition WHERE {condition}"  # noqa: S608
+    assert sorted(row.id for row in spark.sql(query).collect()) == expected_ids
+    plan = "\n".join(row[0] for row in spark.sql(f"EXPLAIN {query}").collect())
+    scans = [line for line in plan.splitlines() if "DataSourceExec" in line]
+    assert {p for line in scans for p in re.findall(r"dt=([^/]+)/", line)} == expected_partitions
