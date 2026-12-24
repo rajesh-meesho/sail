@@ -494,9 +494,22 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
                     }
                 })
                 .collect();
-            return Ok(Transformed::yes(replace_children_if_necessary(
-                plan, children,
-            )?));
+            // A join above may rely on the hash partitioning of this join's output, which a
+            // single probe partition no longer gives, so the partitioning is restored.
+            let partitioning = plan.output_partitioning().clone();
+            let joined = replace_children_if_necessary(plan, children)?;
+            let joined = match partitioning {
+                Partitioning::Hash(exprs, count)
+                    if count > 1 && joined.output_partitioning().partition_count() != count =>
+                {
+                    Arc::new(RepartitionExec::try_new(
+                        joined,
+                        Partitioning::Hash(exprs, count),
+                    )?) as Arc<dyn ExecutionPlan>
+                }
+                _ => joined,
+            };
+            return Ok(Transformed::yes(joined));
         }
 
         if !matches!(
@@ -3532,6 +3545,72 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn null_aware_hash_join_keeps_hash_partitioning_for_partitioned_parent() {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let key = || col("id", &schema()).unwrap();
+        let hashed = || -> Arc<dyn ExecutionPlan> {
+            Arc::new(
+                RepartitionExec::try_new(
+                    UnionExec::try_new(vec![empty_plan(); 4]).unwrap(),
+                    Partitioning::Hash(vec![key()], 4),
+                )
+                .unwrap(),
+            )
+        };
+        let plan = || -> Arc<dyn ExecutionPlan> {
+            let not_in = HashJoinExec::try_new(
+                empty_plan(),
+                hashed(),
+                vec![(key(), key())],
+                None,
+                &JoinType::RightAnti,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                true,
+            )
+            .unwrap();
+            Arc::new(
+                HashJoinExec::try_new(
+                    hashed(),
+                    Arc::new(not_in),
+                    vec![(key(), key())],
+                    None,
+                    &JoinType::Inner,
+                    None,
+                    PartitionMode::Partitioned,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
+            let graph = JobGraph::try_new(plan(), options).unwrap();
+            let mut partitioned = 0;
+            for stage in &graph.stages {
+                stage
+                    .plan
+                    .apply(|plan| {
+                        if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+                            && *join.partition_mode() == PartitionMode::Partitioned
+                        {
+                            partitioned += 1;
+                            assert_eq!(
+                                join.left().output_partitioning().partition_count(),
+                                join.right().output_partitioning().partition_count()
+                            );
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .unwrap();
+            }
+            assert_eq!(partitioned, 1);
         }
     }
 
