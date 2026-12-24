@@ -115,8 +115,6 @@ def test_format_string_scientific_uppercase(spark):
     pd.testing.assert_frame_equal(actual, expected)
 
 
-# Java's %g keeps 6 significant digits (`1234.50`); Sail trims to `1234.5`.
-@pytest.mark.xfail(not is_jvm_spark(), reason="Known Sail bug", strict=True)
 def test_format_string_compact_lowercase(spark):
     actual = spark.sql("SELECT format_string('Compact: %g', 1234.5D) AS result").toPandas()
     expected = pd.DataFrame({"result": ["Compact: 1234.50"]})

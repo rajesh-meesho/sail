@@ -24,12 +24,12 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::ToUtf8;
-use sail_function::scalar::math::round_double::RoundDouble;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
 use sail_function::scalar::string::base64::{Base64, Unbase64};
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
+use sail_function::scalar::string::format_float::{FloatConversion, FormatFloatConversion};
 use sail_function::scalar::string::format_number::FormatNumber;
 use sail_function::scalar::string::initcap::InitCap;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
@@ -152,81 +152,107 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     ))
 }
 
-/// `format_string`, whose FLOAT and DOUBLE arguments for a `%f` conversion are first rounded
-/// half up at the conversion's precision from their shortest decimal digits, keeping the sign of
-/// a zero result, as Java's formatter rounds them. This applies to a literal format in which each
-/// such argument has one conversion.
+/// `format_string` with a literal format. Java writes a FLOAT or DOUBLE for `%e`, `%f` and `%g`
+/// from the digits of `Double.toString` rounded half up, which [`FormatFloatConversion`] does,
+/// and writes a FLOAT, DOUBLE or BOOLEAN for `%s` as `CAST(value AS STRING)` does, such as
+/// `1.0E10`, and a DECIMAL as `BigDecimal.toString` does in both ANSI modes, such as `0E-10`.
+/// Each such conversion is planned as a `%s` conversion of a string computed for it, added as a
+/// new argument; the other conversions are given explicit argument indexes.
 fn format_string(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         mut arguments,
         function_context,
     } = input;
-    if let Some(expr::Expr::Literal(
+    let Some(expr::Expr::Literal(
         ScalarValue::Utf8(Some(format))
         | ScalarValue::LargeUtf8(Some(format))
         | ScalarValue::Utf8View(Some(format)),
         _,
     )) = arguments.first()
-    {
-        let conversions = format_conversions(format);
-        for (index, precision) in conversions.iter().filter_map(|c| c.fixed_precision) {
-            let single = conversions
-                .iter()
-                .filter(|c| c.argument == Some(index))
-                .count()
-                == 1;
-            let Some(argument) = arguments.get_mut(index) else {
-                continue;
-            };
-            if single
-                && matches!(
-                    argument.get_type(function_context.schema)?,
-                    DataType::Float32 | DataType::Float64
-                )
+    else {
+        return Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments));
+    };
+    let format = format.clone();
+    let conversions = format_conversions(&format);
+    let mut added = vec![];
+    let mut rewritten = Vec::with_capacity(conversions.len());
+    for conversion in &conversions {
+        let Some(index) = conversion.argument.filter(|&index| index > 0) else {
+            rewritten.push(None);
+            continue;
+        };
+        let Some(argument) = arguments.get(index) else {
+            rewritten.push(None);
+            continue;
+        };
+        let body = format[conversion.body.clone()].replace('<', "");
+        let data_type = argument.get_type(function_context.schema)?;
+        let text = match (conversion.conversion, data_type) {
+            (b'e' | b'E' | b'f' | b'g' | b'G', DataType::Float32 | DataType::Float64)
+                if FloatConversion::parse(&body).is_some() =>
             {
-                let value = std::mem::replace(argument, lit(ScalarValue::Null));
-                *argument = ScalarUDF::from(RoundDouble::keeping_zero_sign())
-                    .call(vec![cast(value, DataType::Float64), lit(precision)]);
+                Some((
+                    ScalarUDF::from(FormatFloatConversion::new()).call(vec![
+                        cast(argument.clone(), DataType::Float64),
+                        lit(body.clone()),
+                    ]),
+                    "s".to_string(),
+                ))
             }
-        }
-        // Java writes a FLOAT, DOUBLE or BOOLEAN for `%s` as `CAST(value AS STRING)` does, such as
-        // `1.0E10`, and a DECIMAL as `BigDecimal.toString` does in both ANSI modes, such as `0E-10`.
-        for (index, argument) in arguments.iter_mut().enumerate().skip(1) {
-            let mut uses = conversions.iter().filter(|c| c.argument == Some(index));
-            let Some(first) = uses.next() else {
-                continue;
-            };
-            if !(first.string && uses.all(|c| c.string)) {
-                continue;
+            (b's' | b'S', DataType::Float32 | DataType::Float64 | DataType::Boolean) => Some((
+                implicit_string_argument(argument.clone(), &function_context)?,
+                body,
+            )),
+            (b's' | b'S', DataType::Decimal128(..) | DataType::Decimal256(..)) => Some((
+                ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(true))
+                    .call(vec![argument.clone()]),
+                body,
+            )),
+            _ => None,
+        };
+        rewritten.push(text.map(|(argument, body)| {
+            added.push(argument);
+            format!("%{}${body}", arguments.len() + added.len() - 1)
+        }));
+    }
+    if added.is_empty() {
+        return Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments));
+    }
+    let mut planned = String::with_capacity(format.len());
+    let mut end = 0;
+    for (conversion, text) in conversions.iter().zip(rewritten) {
+        planned.push_str(&format[end..conversion.start]);
+        end = conversion.end;
+        match (text, conversion.argument) {
+            (Some(text), _) => planned.push_str(&text),
+            (None, Some(index)) => {
+                let body = format[conversion.body.clone()].replace('<', "");
+                planned.push_str(&format!("%{index}${body}"));
             }
-            match argument.get_type(function_context.schema)? {
-                DataType::Float32 | DataType::Float64 | DataType::Boolean => {
-                    let value = std::mem::replace(argument, lit(ScalarValue::Null));
-                    *argument = implicit_string_argument(value, &function_context)?;
-                }
-                DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                    let value = std::mem::replace(argument, lit(ScalarValue::Null));
-                    *argument = ScalarUDF::from(ToUtf8::new().with_java_decimal_notation(true))
-                        .call(vec![value]);
-                }
-                _ => {}
-            }
+            (None, None) => planned.push_str(&format[conversion.start..conversion.end]),
         }
     }
+    planned.push_str(&format[end..]);
+    arguments[0] = lit(planned);
+    arguments.extend(added);
     Ok(ScalarUDF::from(FormatStringFunc::new()).call(arguments))
 }
 
 /// A conversion of a `format_string` format.
 struct FormatConversion {
+    /// The byte range of the conversion, from its `%`.
+    start: usize,
+    end: usize,
+    /// The byte range of the flags, width, precision and conversion, after any `n$` index.
+    body: std::ops::Range<usize>,
     /// The position of the argument in the function call, where the format is at 0.
     argument: Option<usize>,
-    /// The argument position and the precision of a `%f` conversion.
-    fixed_precision: Option<(usize, i32)>,
-    /// Whether it is a `%s` or `%S` conversion.
-    string: bool,
+    /// The conversion character, such as `s` or `f`.
+    conversion: u8,
 }
 
-/// The conversions of a Java format string, with the arguments they refer to.
+/// The conversions of a Java format string that take an argument, with the arguments they refer
+/// to.
 fn format_conversions(format: &str) -> Vec<FormatConversion> {
     let bytes = format.as_bytes();
     let mut conversions = Vec::new();
@@ -238,14 +264,17 @@ fn format_conversions(format: &str) -> Vec<FormatConversion> {
             i += 1;
             continue;
         }
+        let start = i;
         i += 1;
         let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
         let mut explicit = None;
         let n = digits(i);
         if n > 0 && bytes.get(i + n) == Some(&b'$') {
-            explicit = format[i..i + n].parse::<usize>().ok();
+            // An index too large to parse refers to no argument.
+            explicit = Some(format[i..i + n].parse::<usize>().ok());
             i += n + 1;
         }
+        let body_start = i;
         let mut relative = false;
         while let Some(&b) = bytes.get(i) {
             if !b"-#+ 0,(<".contains(&b) {
@@ -255,11 +284,8 @@ fn format_conversions(format: &str) -> Vec<FormatConversion> {
             i += 1;
         }
         i += digits(i);
-        let mut precision = None;
         if bytes.get(i) == Some(&b'.') {
-            let n = digits(i + 1);
-            precision = format[i + 1..i + 1 + n].parse::<i32>().ok();
-            i += n + 1;
+            i += digits(i + 1) + 1;
         }
         let Some(&conversion) = bytes.get(i) else {
             break;
@@ -271,22 +297,24 @@ fn format_conversions(format: &str) -> Vec<FormatConversion> {
         if matches!(conversion, b't' | b'T') {
             i += 1;
         }
+        let Some(end) = (i <= bytes.len() && format.is_char_boundary(i)).then_some(i) else {
+            break;
+        };
         let argument = if relative {
             previous
         } else if let Some(index) = explicit {
-            Some(index)
+            index
         } else {
             next += 1;
             Some(next - 1)
         };
         previous = argument;
         conversions.push(FormatConversion {
+            start,
+            end,
+            body: body_start..end,
             argument,
-            fixed_precision: match (conversion, argument) {
-                (b'f', Some(index)) => Some((index, precision.unwrap_or(6))),
-                _ => None,
-            },
-            string: matches!(conversion, b's' | b'S'),
+            conversion,
         });
     }
     conversions

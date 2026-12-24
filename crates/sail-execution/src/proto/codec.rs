@@ -287,6 +287,7 @@ use sail_function::scalar::string::base64::{Base64, Unbase64};
 use sail_function::scalar::string::btrim::BTrimFunc;
 use sail_function::scalar::string::concat_ws::ConcatWs;
 use sail_function::scalar::string::encode_decode::{Decode, Encode};
+use sail_function::scalar::string::format_float::FormatFloatConversion;
 use sail_function::scalar::string::format_number::FormatNumber;
 use sail_function::scalar::string::initcap::InitCap;
 use sail_function::scalar::string::jaro_winkler::JaroWinklerSimilarity;
@@ -5401,8 +5402,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_get_json_object" => Ok(Arc::new(ScalarUDF::from(GetJsonObject::new()))),
             "spark_initcap" => Ok(Arc::new(ScalarUDF::from(InitCap::new()))),
             "spark_round_double" => Ok(Arc::new(ScalarUDF::from(RoundDouble::new()))),
-            "spark_format_round_double" => {
-                Ok(Arc::new(ScalarUDF::from(RoundDouble::keeping_zero_sign())))
+            "spark_format_float_conversion" => {
+                Ok(Arc::new(ScalarUDF::from(FormatFloatConversion::new())))
             }
             "regexp_extract" => Ok(Arc::new(ScalarUDF::from(RegexpExtract::new()))),
             "regexp_extract_all" => Ok(Arc::new(ScalarUDF::from(RegexpExtractAll::new()))),
@@ -5681,6 +5682,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<GetJsonObject>()
             || node_inner.is::<InitCap>()
             || node_inner.is::<RoundDouble>()
+            || node_inner.is::<FormatFloatConversion>()
             || node_inner.is::<ToBinary>()
             || node_inner.is::<WithMetadataFunc>()
             || node_inner.is::<TryAdd>()
@@ -14577,9 +14579,8 @@ mod tests {
         downcast_udf::<InitCap>(&decoded, "InitCap")?;
         let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::new()))?;
         downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
-        let decoded = round_trip_udf(ScalarUDF::from(RoundDouble::keeping_zero_sign()))?;
-        let round = downcast_udf::<RoundDouble>(&decoded, "RoundDouble")?;
-        assert_eq!(round, &RoundDouble::keeping_zero_sign());
+        let decoded = round_trip_udf(ScalarUDF::from(FormatFloatConversion::new()))?;
+        downcast_udf::<FormatFloatConversion>(&decoded, "FormatFloatConversion")?;
         let decoded = round_trip_udf(ScalarUDF::from(SparkDecimalHashBytes::new()))?;
         downcast_udf::<SparkDecimalHashBytes>(&decoded, "SparkDecimalHashBytes")?;
         Ok(())

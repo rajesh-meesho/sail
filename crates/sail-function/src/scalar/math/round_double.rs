@@ -14,13 +14,9 @@ use sail_common_datafusion::display::spark_f64_to_string;
 /// Spark's `round` of a DOUBLE: the decimal of `Double.toString` rounded half up at the scale,
 /// then read back as a DOUBLE. `round(1.005D, 2)` is `1.01`, although the nearest double to
 /// `1.005` is slightly below it.
-///
-/// [`RoundDouble::keeping_zero_sign`] gives a zero result the sign of the value, as Java's
-/// formatter writes `-0.0` for `%.1f` of `-0.04`, where `round` gives `0.0`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RoundDouble {
     signature: Signature,
-    keep_zero_sign: bool,
 }
 
 impl Default for RoundDouble {
@@ -31,7 +27,6 @@ impl Default for RoundDouble {
 
 impl RoundDouble {
     pub const NAME: &'static str = "spark_round_double";
-    pub const NAME_KEEPING_ZERO_SIGN: &'static str = "spark_format_round_double";
 
     pub fn new() -> Self {
         Self {
@@ -39,14 +34,6 @@ impl RoundDouble {
                 vec![DataType::Float64, DataType::Int32],
                 Volatility::Immutable,
             ),
-            keep_zero_sign: false,
-        }
-    }
-
-    pub fn keeping_zero_sign() -> Self {
-        Self {
-            keep_zero_sign: true,
-            ..Self::new()
         }
     }
 
@@ -59,15 +46,7 @@ impl RoundDouble {
         let output: Float64Array = values
             .iter()
             .zip(scales.iter())
-            .map(|(value, scale)| {
-                let value = value?;
-                let rounded = spark_round_f64(value, scale?, false);
-                if self.keep_zero_sign && rounded == 0.0 {
-                    Some(rounded.copysign(value))
-                } else {
-                    Some(rounded)
-                }
-            })
+            .map(|(value, scale)| Some(spark_round_f64(value?, scale?, false)))
             .collect();
         Ok(Arc::new(output))
     }
@@ -75,11 +54,7 @@ impl RoundDouble {
 
 impl ScalarUDFImpl for RoundDouble {
     fn name(&self) -> &str {
-        if self.keep_zero_sign {
-            Self::NAME_KEEPING_ZERO_SIGN
-        } else {
-            Self::NAME
-        }
+        Self::NAME
     }
 
     fn signature(&self) -> &Signature {

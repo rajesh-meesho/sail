@@ -105,8 +105,8 @@ fn push_digits(result: &mut String, digits: &[u8]) {
 pub(crate) fn format_f64(value: f64) -> String {
     let bits = value.to_bits();
     let negative = bits >> 63 != 0;
-    let mut exponent = ((bits >> 52) & DOUBLE_EXPONENT_MASK) as i32;
-    let mut fraction = bits & DOUBLE_SIGNIFICAND_MASK;
+    let exponent = ((bits >> 52) & DOUBLE_EXPONENT_MASK) as i32;
+    let fraction = bits & DOUBLE_SIGNIFICAND_MASK;
 
     if exponent == DOUBLE_EXPONENT_MASK as i32 {
         return if fraction != 0 {
@@ -120,7 +120,28 @@ pub(crate) fn format_f64(value: f64) -> String {
     if exponent == 0 && fraction == 0 {
         return if negative { "-0.0" } else { "0.0" }.to_string();
     }
+    nonzero_f64_digits(negative, exponent, fraction).render()
+}
 
+/// The decimal digits of `Double.toString` for the magnitude of a finite `value`, each from 0 to
+/// 9, and the exponent `e` for which the magnitude is `0.d1d2...` times `10^e`. Zero has the
+/// single digit 0 and the exponent 0, as in Java's `FloatingDecimal`.
+pub fn f64_decimal_digits(value: f64) -> Option<(Vec<u8>, i32)> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value == 0.0 {
+        return Some((vec![0], 0));
+    }
+    let bits = value.abs().to_bits();
+    let exponent = ((bits >> 52) & DOUBLE_EXPONENT_MASK) as i32;
+    let fraction = bits & DOUBLE_SIGNIFICAND_MASK;
+    let digits = nonzero_f64_digits(false, exponent, fraction);
+    Some((digits.digits, digits.decimal_exponent))
+}
+
+/// The digits of a finite nonzero double from its biased exponent and its stored fraction bits.
+fn nonzero_f64_digits(negative: bool, mut exponent: i32, mut fraction: u64) -> DecimalDigits {
     let significant_bits;
     if exponent == 0 {
         let leading_zeros = fraction.leading_zeros();
@@ -139,7 +160,6 @@ pub(crate) fn format_f64(value: f64) -> String {
         fraction,
         significant_bits,
     )
-    .render()
 }
 
 pub(crate) fn format_f32(value: f32) -> String {
