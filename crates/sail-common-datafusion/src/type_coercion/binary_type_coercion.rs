@@ -1201,8 +1201,17 @@ pub fn binary_numeric_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Opti
 pub fn decimal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
 
-    // Prefer decimal data type over floating point for comparison operation
     match (lhs_type, rhs_type) {
+        // Spark compares and unifies a DECIMAL with a FLOAT or DOUBLE as DOUBLE, which holds
+        // NaN, infinity and values beyond the range of a DECIMAL.
+        (
+            Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _) | Decimal256(_, _),
+            Float16 | Float32 | Float64,
+        )
+        | (
+            Float16 | Float32 | Float64,
+            Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _) | Decimal256(_, _),
+        ) => Some(Float64),
         // Same decimal types
         (lhs_type, rhs_type)
             if lhs_type.is_decimal()
@@ -2258,5 +2267,38 @@ fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::DataType;
+
+    use super::{
+        comparison_coercion, comparison_coercion_with_session_timezone, type_union_coercion,
+    };
+
+    #[test]
+    fn test_decimal_with_float_is_double() {
+        for decimal in [DataType::Decimal128(10, 2), DataType::Decimal256(40, 5)] {
+            for float in [DataType::Float32, DataType::Float64] {
+                for (lhs, rhs) in [(&decimal, &float), (&float, &decimal)] {
+                    assert_eq!(comparison_coercion(lhs, rhs), Some(DataType::Float64));
+                    assert_eq!(
+                        comparison_coercion_with_session_timezone(lhs, rhs, Some("UTC")),
+                        Some(DataType::Float64)
+                    );
+                    assert_eq!(type_union_coercion(lhs, rhs), Some(DataType::Float64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_decimal_with_integer_is_decimal() {
+        assert_eq!(
+            comparison_coercion(&DataType::Decimal128(10, 2), &DataType::Int32),
+            Some(DataType::Decimal128(12, 2))
+        );
     }
 }

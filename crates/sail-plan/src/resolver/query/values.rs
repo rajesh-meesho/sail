@@ -36,7 +36,7 @@ impl PlanResolver<'_> {
                 .into_iter()
                 .map(|row| row.into_iter().map(|value| value.expr).collect())
                 .collect::<Vec<Vec<Expr>>>();
-            let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
+            Self::resolve_values_float_types(&mut results, &schema)?;
             let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
@@ -136,64 +136,37 @@ impl PlanResolver<'_> {
         Ok(())
     }
 
-    fn resolve_values_nan_types(
-        values: &mut Vec<Vec<Expr>>,
+    /// Casts the values of a column to DOUBLE when it has DECIMAL with FLOAT or DOUBLE values.
+    /// This is Spark's common type of the values, and native coercion gives a DECIMAL, which
+    /// cannot hold NaN, infinity or values beyond its range.
+    fn resolve_values_float_types(
+        values: &mut [Vec<Expr>],
         schema: &DFSchemaRef,
-    ) -> PlanResult<HashSet<usize>> {
-        let mut nan_positions = HashSet::new();
-        for value in values.iter() {
-            value.iter().enumerate().for_each(|(idx, expr)| {
-                if let Expr::Cast(cast) = expr
-                    && let Expr::Literal(sv, _) = cast.expr.as_ref()
-                    && let Some(true) = sv
-                        .try_as_str()
-                        .flatten()
-                        .map(|s| s.to_uppercase() == "NAN" && cast.field.data_type().is_numeric())
-                {
-                    nan_positions.insert(idx);
-                }
-            });
+    ) -> PlanResult<()> {
+        let Some(column_count) = values.first().map(Vec::len) else {
+            return Ok(());
+        };
+        if values.iter().any(|row| row.len() != column_count) {
+            return Ok(());
         }
-
-        for idx in nan_positions.clone() {
-            let override_types = values
+        for column_index in 0..column_count {
+            let types = values
                 .iter()
-                .map(|result| {
-                    Ok(match result[idx].get_type(&schema)? {
-                        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8,
-                        DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                            DataType::Float64
-                        }
-                        _ => DataType::Float32,
-                    })
-                })
-                .collect::<Result<Vec<_>, PlanError>>()?;
-
-            let target_type = override_types
-                .iter()
-                .try_fold(false, |has_float64, t| match t {
-                    DataType::Utf8 | DataType::LargeUtf8 => Err(PlanError::invalid(format!(
-                        "Found incompatible types in column number {idx:?}"
-                    ))),
-                    DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => {
-                        Ok(true)
+                .map(|row| row[column_index].get_type(schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            if types.iter().all(|t| t.is_null() || t.is_numeric())
+                && types.iter().any(|t| t.is_decimal())
+                && types.iter().any(|t| t.is_floating())
+            {
+                for (row, data_type) in values.iter_mut().zip(&types) {
+                    if data_type != &DataType::Float64 {
+                        let value = std::mem::take(&mut row[column_index]);
+                        row[column_index] = cast(value, DataType::Float64);
                     }
-                    _ => Ok(has_float64),
-                })
-                .map(|has_float64| {
-                    if has_float64 {
-                        DataType::Float64
-                    } else {
-                        DataType::Float32
-                    }
-                })?;
-
-            for value in &mut *values {
-                value[idx] = cast(value[idx].clone(), target_type.clone());
+                }
             }
         }
-
-        Ok(nan_positions)
+        Ok(())
     }
 
     fn resolve_values_map_types(
