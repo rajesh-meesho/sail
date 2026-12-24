@@ -37,3 +37,19 @@ Feature: like output schema
         root
          |-- result: boolean (nullable = true)
         """
+
+  Rule: Column names
+
+    Scenario: like is named after its operator
+      When query
+        """
+        SELECT s LIKE 'a%', s NOT LIKE 'b%', s LIKE 'a!%' ESCAPE '!'
+        FROM VALUES ('a%c'), (CAST(NULL AS STRING)) AS t(s)
+        """
+      Then query schema
+        """
+        root
+         |-- s LIKE a%: boolean (nullable = true)
+         |-- (NOT s LIKE b%): boolean (nullable = true)
+         |-- s LIKE a!% ESCAPE '!': boolean (nullable = true)
+        """

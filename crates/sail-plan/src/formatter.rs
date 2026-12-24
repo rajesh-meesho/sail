@@ -468,6 +468,21 @@ impl PlanFormatter for SparkPlanFormatter {
                 let (left, right) = arguments.two()?;
                 Ok(format!("({left} {} {right})", name.to_uppercase()))
             }
+            // Spark names `like` after its operator, with the escape character unless it is `\`.
+            "like" => match arguments.len() {
+                2 => {
+                    let (value, pattern) = arguments.two()?;
+                    Ok(format!("{value} LIKE {pattern}"))
+                }
+                _ => {
+                    let (value, pattern, escape) = arguments.three()?;
+                    if escape == "\\" {
+                        Ok(format!("{value} LIKE {pattern}"))
+                    } else {
+                        Ok(format!("{value} LIKE {pattern} ESCAPE '{escape}'"))
+                    }
+                }
+            },
             "isnull" => Ok(format!("({} IS NULL)", arguments.one()?)),
             "isnotnull" => Ok(format!("({} IS NOT NULL)", arguments.one()?)),
             "in" => {
