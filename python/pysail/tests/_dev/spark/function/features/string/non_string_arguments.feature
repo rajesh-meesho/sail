@@ -66,6 +66,34 @@ Feature: String functions with arguments that are not strings
         | f   | ts                  | sp     | b    | dt         | lpi   | dec  | ii |
         | 1.5 | 2024-01-05 10:20:30 | [1, 3] | TRUE | 2024-01-05 | 00012 | 12.5 | 3  |
 
+    Scenario: pattern, reverse, distance and position functions with number and date arguments
+      When query
+        """
+        SELECT x LIKE '1%' AS l1, x ILIKE '%e10' AS l2, x NOT LIKE '1%' AS l3, x RLIKE '0' AS r1,
+          regexp_like(x, 0) AS r2, i LIKE 4 AS l4, regexp_count(x, '0') AS rc, regexp_instr(x, 'E') AS ri,
+          regexp_substr(x, '[0-9]E') AS rs, reverse(x) AS rv, reverse(i) AS rvi, reverse(dt) AS rvd,
+          levenshtein(x, i) AS lv, position('0' IN x) AS p1, position(4 IN i) AS p2
+        FROM VALUES (1.0E10D, 42, DATE'2024-01-05') AS t(x, i, dt)
+        """
+      Then query result
+        | l1   | l2   | l3    | r1   | r2   | l4    | rc | ri | rs | rv     | rvi | rvd        | lv | p1 | p2 |
+        | true | true | false | true | true | false | 2  | 4  | 0E | 01E0.1 | 24  | 50-10-4202 | 6  | 3  | 1  |
+
+    Scenario: concat writes a TIMESTAMP_NTZ as CAST does
+      When query
+        """
+        SELECT concat(t, '#') AS c, t || '#' AS o
+        FROM VALUES (1, TIMESTAMP_NTZ '2024-01-05 10:20:30.5'), (2, TIMESTAMP_NTZ '2024-01-05 10:20:30'),
+          (3, TIMESTAMP_NTZ '2024-01-05 10:20:30.123456'), (4, NULL) AS v(i, t)
+        ORDER BY i
+        """
+      Then query result ordered
+        | c                           | o                           |
+        | 2024-01-05 10:20:30.5#      | 2024-01-05 10:20:30.5#      |
+        | 2024-01-05 10:20:30#        | 2024-01-05 10:20:30#        |
+        | 2024-01-05 10:20:30.123456# | 2024-01-05 10:20:30.123456# |
+        | NULL                        | NULL                        |
+
   Rule: format_string
 
     Scenario: format_string writes a DOUBLE or FLOAT for %s as CAST does
@@ -92,6 +120,47 @@ Feature: String functions with arguments that are not strings
         | c                        |
         | 1.0E10 and 10000000000.0 |
         | 1.0E-5 and 0.0           |
+
+    Scenario: format_string writes a DECIMAL for %s as Java's BigDecimal.toString does
+      When query
+        """
+        SELECT format_string('%s', d) AS a, format_string('%S#[%12s]', d, d) AS b
+        FROM VALUES (1, CAST(100.5 AS DECIMAL(20,10))), (2, CAST(0 AS DECIMAL(20,10))),
+          (3, CAST(0.0000000123 AS DECIMAL(20,10))), (4, CAST(-0.01 AS DECIMAL(20,10))), (5, NULL) AS t(i, d)
+        ORDER BY i
+        """
+      Then query result ordered
+        | a              | b                               |
+        | 100.5000000000 | 100.5000000000#[100.5000000000] |
+        | 0E-10          | 0E-10#[       0E-10]            |
+        | 1.23E-8        | 1.23E-8#[     1.23E-8]          |
+        | -0.0100000000  | -0.0100000000#[-0.0100000000]   |
+        | null           | NULL#[        null]             |
+
+    Scenario: format_string writes a DECIMAL with a small scale and a precision
+      When query
+        """
+        SELECT format_string('%s', d) AS a, format_string('%.3s', d) AS b
+        FROM VALUES (1, CAST(100.50 AS DECIMAL(10,2))), (2, CAST(-0.01 AS DECIMAL(10,2))), (3, NULL) AS t(i, d)
+        ORDER BY i
+        """
+      Then query result ordered
+        | a      | b   |
+        | 100.50 | 100 |
+        | -0.01  | -0. |
+        | null   | nul |
+
+    Scenario: format_string writes a NULL BOOLEAN as null for %s and false for %b
+      When query
+        """
+        SELECT format_string('%s#%S#%b', b, b, b) AS a FROM VALUES (1, true), (2, false), (3, NULL) AS t(i, b)
+        ORDER BY i
+        """
+      Then query result ordered
+        | a                 |
+        | true#TRUE#true    |
+        | false#FALSE#false |
+        | null#NULL#false   |
 
   Rule: lpad and rpad lengths
 

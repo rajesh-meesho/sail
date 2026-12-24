@@ -18,6 +18,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::scalar::string::with_string_arguments;
 use crate::resolver::spark_interval_metadata_for_expression;
 
 /// Spark concatenates arrays with different element types by casting them to the common
@@ -59,6 +60,8 @@ fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                     ToUtf8::new().with_java_decimal_notation(java_decimal_notation),
                 )
                 .call(vec![arg])),
+                // A TIMESTAMP_NTZ is written without trailing zeros in the fraction, as CAST does.
+                DataType::Timestamp(_, None) => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![arg])),
                 // An interval is written as its literal, such as `INTERVAL '3' DAY`.
                 DataType::Duration(_) | DataType::Interval(_) => {
                     match spark_interval_metadata_for_expression(&arg, function_context.schema)? {
@@ -229,7 +232,10 @@ pub(super) fn list_built_in_collection_functions() -> Vec<(&'static str, ScalarF
         ("size", F::custom(size)),
         ("array_concat", F::udf(Concat::new())),
         ("concat", F::custom(concat)),
-        ("reverse", F::udf(Reverse::new())),
+        (
+            "reverse",
+            with_string_arguments(|_| true, F::udf(Reverse::new())),
+        ),
         ("try_element_at", F::custom(|input| element_at(input, true))),
     ]
 }
