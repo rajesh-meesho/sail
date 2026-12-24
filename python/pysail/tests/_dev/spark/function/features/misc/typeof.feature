@@ -60,3 +60,15 @@ Feature: typeof output schema
         | g | t      | n |
         | 1 | double | 2 |
         | 2 | double | 1 |
+
+    Scenario: typeof names an interval by its fields
+      When query
+        """
+        SELECT typeof(d1 - d2) AS a, typeof(INTERVAL '3' HOUR) AS b, typeof(INTERVAL '1 2' DAY TO HOUR) AS c,
+          typeof(INTERVAL '1-2' YEAR TO MONTH) AS d, typeof(t1 - t2) AS e
+        FROM VALUES (DATE'2024-03-10', DATE'2024-03-01', TIMESTAMP'2024-03-10 10:00:00',
+          TIMESTAMP'2024-03-01 00:00:00') AS t(d1, d2, t1, t2)
+        """
+      Then query result
+        | a            | b             | c                   | d                      | e                      |
+        | interval day | interval hour | interval day to hour | interval year to month | interval day to second |

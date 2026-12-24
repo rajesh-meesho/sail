@@ -8,6 +8,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, not_impl_err, plan_err};
 use half::f16;
+use sail_common::spec;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::formatter::{
     Date32Formatter, Date64Formatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
@@ -34,12 +35,48 @@ impl SparkPlanFormatter {
     }
 }
 
+/// The Spark interval type recorded in the metadata of an interval field, such as
+/// `INTERVAL DAY` for the difference of two dates.
+fn interval_field_metadata(field: &Field) -> Option<spec::SparkIntervalMetadata> {
+    if !matches!(
+        field.data_type(),
+        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
+    ) {
+        return None;
+    }
+    field
+        .metadata()
+        .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+        .and_then(|value| spec::SparkIntervalMetadata::from_json(value).ok())
+}
+
+/// Spark's name of an interval type: `interval day` for one field, `interval day to second` for
+/// a range of fields.
+fn interval_type_name(interval: spec::SparkIntervalMetadata) -> String {
+    let name = |field: spec::IntervalFieldType| match field {
+        spec::IntervalFieldType::Year => "year",
+        spec::IntervalFieldType::Month => "month",
+        spec::IntervalFieldType::Day => "day",
+        spec::IntervalFieldType::Hour => "hour",
+        spec::IntervalFieldType::Minute => "minute",
+        spec::IntervalFieldType::Second => "second",
+    };
+    let (start, end) = (interval.start_field(), interval.end_field());
+    if start == end {
+        format!("interval {}", name(start))
+    } else {
+        format!("interval {} to {}", name(start), name(end))
+    }
+}
+
 impl PlanFormatter for SparkPlanFormatter {
     fn field_to_simple_string(&self, field: &Field) -> Result<String> {
         if sail_common_datafusion::uuid::is_uuid_field(field) {
             Ok("uuid".to_string())
         } else if sail_common_datafusion::variant::is_variant_storage_field(field) {
             Ok("variant".to_string())
+        } else if let Some(interval) = interval_field_metadata(field) {
+            Ok(interval_type_name(interval))
         } else {
             self.data_type_to_simple_string(field.data_type())
         }
