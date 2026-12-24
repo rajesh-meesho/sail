@@ -109,15 +109,23 @@ Feature: concat_ws function
         | <result> |
 
       Examples:
-        | case                                                             | args                                                   | result |
-        | concat_ws skips a whole-NULL array argument                      | ',', CAST(NULL AS ARRAY<STRING>), 'z'                  | z      |
-        | concat_ws coerces binary to string                               | ',', X'4869'                                           | Hi     |
-        | concat_ws does not skip empty-string arguments (only NULLs)      | ',', '', 'a', '', 'b'                                  | ,a,,b  |
-        | concat_ws with all-NULL arguments returns empty string           | ',', CAST(NULL AS STRING), CAST(NULL AS STRING)        |        |
-        | concat_ws with empty separator concatenates with nothing between | '', 'a', 'b', 'c'                                      | abc    |
-        | concat_ws with an all-NULL array returns empty string            | ',', array(CAST(NULL AS STRING), CAST(NULL AS STRING)) |        |
-        | concat_ws coerces a numeric separator to string                  | 1, 'a', 'b'                                            | a1b    |
-        | concat_ws with an empty array returns empty string               | ',', array()                                           |        |
+        | case                                                             | args                                                   | result              |
+        | concat_ws skips a whole-NULL array argument                      | ',', CAST(NULL AS ARRAY<STRING>), 'z'                  | z                   |
+        | concat_ws coerces binary to string                               | ',', X'4869'                                           | Hi                  |
+        | concat_ws does not skip empty-string arguments (only NULLs)      | ',', '', 'a', '', 'b'                                  | ,a,,b               |
+        | concat_ws with all-NULL arguments returns empty string           | ',', CAST(NULL AS STRING), CAST(NULL AS STRING)        |                     |
+        | concat_ws with empty separator concatenates with nothing between | '', 'a', 'b', 'c'                                      | abc                 |
+        | concat_ws with an all-NULL array returns empty string            | ',', array(CAST(NULL AS STRING), CAST(NULL AS STRING)) |                     |
+        | concat_ws coerces a numeric separator to string                  | 1, 'a', 'b'                                            | a1b                 |
+        | concat_ws with an empty array returns empty string               | ',', array()                                           |                     |
+        | concat_ws casts the elements of an INT array to strings          | ',', array(1, 2, 3)                                    | 1,2,3               |
+        | concat_ws skips NULL elements of a BIGINT array                  | ',', array(1L, NULL, 3L)                               | 1,3                 |
+        | concat_ws casts DOUBLE elements as CAST does                     | '-', array(1.5D, 1.0E10D)                              | 1.5-1.0E10          |
+        | concat_ws casts BOOLEAN elements to strings                      | ',', array(true, false)                                | true,false          |
+        | concat_ws casts DATE elements to strings                         | ',', array(DATE '2024-01-05')                          | 2024-01-05          |
+        | concat_ws casts DECIMAL elements to strings                      | ',', array(1.50BD, 2BD)                                | 1.50,2.00           |
+        | concat_ws casts TIMESTAMP elements in the session time zone      | ',', array(TIMESTAMP '2024-01-05 10:20:30')            | 2024-01-05 10:20:30 |
+        | concat_ws casts a DOUBLE argument as CAST does                   | ',', 1.0E10D, 'a'                                      | 1.0E10,a            |
 
     Scenario Outline: Validation: <case>
       When query
@@ -129,6 +137,7 @@ Feature: concat_ws function
       Examples:
         | case                                 | args                      |
         | concat_ws rejects struct arguments   | ',', named_struct('a', 1) |
+        | concat_ws rejects nested arrays      | ',', array(array(1))      |
         | concat_ws with zero arguments errors |                           |
 
     Scenario: concat_ws nested inside concat_ws

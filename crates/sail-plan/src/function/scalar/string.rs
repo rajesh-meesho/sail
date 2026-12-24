@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
@@ -8,6 +8,7 @@ use datafusion::functions::regex::expr_fn as regex_fn;
 use datafusion::functions::regex::regexpcount::RegexpCountFunc;
 use datafusion_common::types::NativeType;
 use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, expr, lit, try_cast, when,
 };
@@ -19,6 +20,7 @@ use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::math::round_double::RoundDouble;
@@ -482,6 +484,52 @@ fn trim_function(
     }
 }
 
+/// Spark casts each argument of `concat_ws` that is not a string to a string, and the elements
+/// of an array argument to strings, so `concat_ws(',', array(1, 2))` is `1,2`.
+fn concat_ws(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let arguments = arguments
+        .into_iter()
+        .map(|arg| concat_ws_argument(arg, &function_context))
+        .collect::<PlanResult<Vec<_>>>()?;
+    Ok(ScalarUDF::from(ConcatWs::new()).call(arguments))
+}
+
+fn concat_ws_argument(
+    arg: expr::Expr,
+    function_context: &FunctionContextInput,
+) -> PlanResult<expr::Expr> {
+    let element = match arg.get_type(function_context.schema)? {
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            field
+        }
+        _ => return implicit_string_argument(arg, function_context),
+    };
+    // An array of strings is joined as it is, and the function rejects nested elements.
+    if element.data_type().is_null()
+        || element.data_type().is_nested()
+        || NativeType::from(element.data_type()) == NativeType::String
+    {
+        return Ok(arg);
+    }
+    let parameter = "__sail_concat_ws_element".to_string();
+    let variable = expr::Expr::LambdaVariable(LambdaVariable::new(
+        parameter.clone(),
+        Some(Arc::clone(&element)),
+    ));
+    let body = implicit_string_argument(variable, function_context)?;
+    Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+        Arc::clone(&SPARK_CONCAT_WS_ARRAY_TRANSFORM_UDF),
+        vec![arg, expr::Expr::Lambda(Lambda::new(vec![parameter], body))],
+    )))
+}
+
+static SPARK_CONCAT_WS_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
+    LazyLock::new(|| Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())));
+
 /// Spark implicitly casts an atomic argument of a string function, such as `trim` or `replace`,
 /// to a string in both ANSI modes (`ImplicitCastInputTypes`, where `Cast.canANSIStoreAssign`
 /// accepts any atomic type for a string). A value is cast like `CAST(value AS STRING)`, and binary
@@ -678,7 +726,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("chr", F::unary(expr_fn::chr)),
         ("collate", F::unknown("collate")),
         ("collation", F::unknown("collation")),
-        ("concat_ws", F::udf(ConcatWs::new())),
+        ("concat_ws", F::custom(concat_ws)),
         ("contains", F::custom(contains)),
         ("decode", F::custom(decode)),
         ("elt", F::udf(SparkElt::new())),
