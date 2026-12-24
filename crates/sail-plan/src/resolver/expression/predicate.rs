@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use chrono::{Datelike, NaiveDate};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
@@ -16,6 +17,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_boolean::CastStringToBoolean;
 use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
@@ -143,8 +145,12 @@ fn find_timestamp_string_in_coercion(
     let has_timestamp = non_null_types
         .iter()
         .any(|data_type| matches!(data_type, DataType::Timestamp(_, _)));
+    let has_date = non_null_types
+        .iter()
+        .any(|data_type| matches!(data_type, DataType::Date32 | DataType::Date64));
     let has_string = non_null_types.iter().any(is_string_type);
-    if !has_timestamp || !has_string {
+    // With ANSI mode off, Spark's common type of strings with dates or timestamps is STRING.
+    if !has_string || !(has_timestamp || (has_date && !ansi_mode)) {
         return None;
     }
 
@@ -451,6 +457,24 @@ pub(super) fn coerce_comparison_predicate(
                     list,
                     negated,
                 )));
+            }
+
+            // With ANSI mode off, Spark compares a DATE with strings in an IN list as strings. A
+            // string literal matches only the DATE whose string form it is, so it is compared as
+            // that DATE.
+            if !config.ansi_mode
+                && expr_type == DataType::Date32
+                && list_types.iter().any(is_string_type)
+                && let Some(dates) = list
+                    .iter()
+                    .zip(&list_types)
+                    .map(|(value, data_type)| match data_type {
+                        DataType::Date32 | DataType::Null => Some(value.clone()),
+                        _ => date_of_string_literal(value),
+                    })
+                    .collect::<Option<Vec<_>>>()
+            {
+                return Ok(expr::Expr::InList(InList::new(expr, dates, negated)));
             }
 
             let Some(coercion) = find_timestamp_string_in_coercion(
@@ -1012,6 +1036,14 @@ fn coerce_comparison_pair(
         return Ok((cast_string_to_boolean(left, config.ansi_mode), right));
     }
 
+    // Spark compares a DATE with a string by casting the string to DATE.
+    if left_type == DataType::Date32 && is_string_type(&right_type) {
+        return Ok((left, cast_string_to_date(right, config.ansi_mode)));
+    }
+    if is_string_type(&left_type) && right_type == DataType::Date32 {
+        return Ok((cast_string_to_date(left, config.ansi_mode), right));
+    }
+
     // Spark compares a DECIMAL with a FLOAT or DOUBLE as DOUBLE.
     let is_decimal =
         |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Decimal256(..));
@@ -1114,6 +1146,29 @@ fn date_to_session_timestamp(expression: expr::Expr, session_timezone: &Arc<str>
 
 fn cast_string_to_boolean(expression: expr::Expr, ansi_mode: bool) -> expr::Expr {
     ScalarUDF::from(CastStringToBoolean::new(!ansi_mode)).call(vec![expression])
+}
+
+fn cast_string_to_date(expression: expr::Expr, ansi_mode: bool) -> expr::Expr {
+    ScalarUDF::from(Date::new(!ansi_mode)).call(vec![expression])
+}
+
+/// The DATE a string literal is the string form of, as Spark writes a DATE as a string.
+fn date_of_string_literal(expression: &expr::Expr) -> Option<expr::Expr> {
+    let (ScalarValue::Utf8(Some(value))
+    | ScalarValue::LargeUtf8(Some(value))
+    | ScalarValue::Utf8View(Some(value))) = (match expression {
+        expr::Expr::Literal(value, _) => value,
+        _ => return None,
+    })
+    else {
+        return None;
+    };
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    if !(1..=9999).contains(&date.year()) || date.format("%Y-%m-%d").to_string() != *value {
+        return None;
+    }
+    let days = (date - NaiveDate::from_ymd_opt(1970, 1, 1)?).num_days();
+    Some(lit(ScalarValue::Date32(Some(i32::try_from(days).ok()?))))
 }
 
 fn coerce_string_to_timestamp(
