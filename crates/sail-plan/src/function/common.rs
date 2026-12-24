@@ -422,11 +422,12 @@ pub(crate) fn normalize_range_floats(argument: expr::Expr, data_type: &DataType)
     }
 }
 
-/// Normalizes NaN and `-0.0` in a window partitioning key, so that all NaNs are one partition
-/// and both zeros are one partition, as in Spark. The values in the output are kept.
+/// Normalizes `-0.0` to `0.0` in a window partitioning key, so that both zeros are one
+/// partition, as in Spark and in grouping. A NaN keeps its bits, so windows split NaN values as
+/// grouping does. The values in the output are kept.
 /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/optimizer/NormalizeFloatingNumbers.scala>
 pub(crate) fn normalize_partition_floats(argument: expr::Expr, data_type: &DataType) -> expr::Expr {
-    normalize_range_floats(argument, data_type)
+    normalize_distinct_floats(argument, data_type)
 }
 
 pub(crate) fn get_null_treatment(ignore_nulls: Option<bool>) -> Option<NullTreatment> {
