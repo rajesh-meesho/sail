@@ -13,7 +13,7 @@ pub mod extension;
 pub mod float_semantics;
 pub mod formatter;
 pub mod input_file;
-mod java_float;
+pub mod java_float;
 pub mod lakeprocedure;
 pub mod lakerelation;
 pub mod lakesource;
