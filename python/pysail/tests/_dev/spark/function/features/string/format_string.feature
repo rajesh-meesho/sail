@@ -75,3 +75,16 @@ Feature: format_string and printf
         | 1.25 1.3              | 1.250e+00#1.25   | [1.25e+00][1.25000][     1.3]        |
         | null n                | nul#null         | [nu][NULL  ][       n]               |
         | 1.0E10 10000000000.0  | 1.000e+10#1.0E10 | [1.00e+10][1.00000E+10][10000000000.0] |
+
+    Scenario Outline: a conversion without an argument raises
+      When query
+        """
+        SELECT format_string('<format>', x) FROM VALUES (1.5D) AS t(x)
+        """
+      Then query error (?i)format specifier|out of bounds
+
+      Examples:
+        | format       |
+        | %s %s        |
+        | %.1f %s      |
+        | %1$s %2$s    |
