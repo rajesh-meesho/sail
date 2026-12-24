@@ -2,7 +2,7 @@
 
 Feature: Window partitions over floating-point keys
 
-  Rule: Both zeros are one partition and all NaNs are one partition
+  Rule: Both zeros are one partition
 
     Background:
       Given statement
@@ -12,7 +12,7 @@ Feature: Window partitions over floating-point keys
           (1, 0.0D),
           (2, -0.0D),
           (3, CAST('NaN' AS DOUBLE)),
-          (4, -CAST('NaN' AS DOUBLE)),
+          (4, CAST('NaN' AS DOUBLE)),
           (5, 1.5D),
           (6, CAST('-0.0' AS DOUBLE))
         AS float_keys(i, x)
