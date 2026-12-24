@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::common_subexpr_eliminate::CommonSubexprEliminate;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
@@ -32,6 +33,7 @@ mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
 pub mod type_coercion;
+mod unshared_conjunct_first;
 
 use cast_function_keys::ProjectPredicateSubqueryCastKeys;
 pub use correlated_limit::exists_by_count;
@@ -47,6 +49,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+use unshared_conjunct_first::UnsharedConjunctFirst;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -135,6 +138,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 deduplicate::OptimizeProjectionsWithGroupingKeys::default(),
             ));
             custom.push(Arc::new(PruneSeededRandomColumns));
+            continue;
+        }
+        if rule.name() == CommonSubexprEliminate::new().name() {
+            custom.push(Arc::new(UnsharedConjunctFirst));
+            custom.push(rule);
             continue;
         }
         if rule.name() == SingleDistinctToGroupBy::new().name() {
