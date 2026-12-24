@@ -78,6 +78,28 @@ fn build_like_expr(input: ScalarFunctionInput, case_insensitive: bool) -> PlanRe
     }
 }
 
+/// Spark's `LIKE ANY`, `LIKE ALL` and their `NOT` forms match the value against each pattern and
+/// combine the results with OR for ANY and AND for ALL, so a NULL match decides the result only
+/// when no other pattern does.
+fn quantified_like(all: bool, negated: bool) -> ScalarFunction {
+    Arc::new(move |input: ScalarFunctionInput| {
+        let (value, patterns) = input.arguments.at_least_one()?;
+        patterns
+            .into_iter()
+            .map(|pattern| {
+                expr::Expr::Like(expr::Like {
+                    negated,
+                    expr: Box::new(value.clone()),
+                    pattern: Box::new(pattern),
+                    case_insensitive: false,
+                    escape_char: None,
+                })
+            })
+            .reduce(|left, right| if all { left.and(right) } else { left.or(right) })
+            .ok_or_else(|| PlanError::invalid("a quantified LIKE requires at least one pattern"))
+    })
+}
+
 fn is_in_list(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let (value, list) = arguments.at_least_one()?;
@@ -125,7 +147,23 @@ pub(super) fn list_built_in_predicate_functions() -> Vec<(&'static str, ScalarFu
             "like",
             with_string_arguments(|i| i < 2, F::custom(|input| build_like_expr(input, false))),
         ),
+        (
+            "likeall",
+            with_string_arguments(|_| true, quantified_like(true, false)),
+        ),
+        (
+            "likeany",
+            with_string_arguments(|_| true, quantified_like(false, false)),
+        ),
         ("not", F::unary(not)),
+        (
+            "notlikeall",
+            with_string_arguments(|_| true, quantified_like(true, true)),
+        ),
+        (
+            "notlikeany",
+            with_string_arguments(|_| true, quantified_like(false, true)),
+        ),
         ("or", F::binary_op(Operator::Or)),
         (
             "regexp",

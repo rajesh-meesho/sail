@@ -412,7 +412,17 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
         }
         Expr::Like(expr, not, _, quantifier, pattern, escape) => {
             let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
+            if let Some(quantifier) = quantifier {
+                return from_ast_quantified_like(
+                    expr,
+                    not.is_some(),
+                    quantifier,
+                    *pattern,
+                    escape,
+                    false,
+                );
+            }
+            let pattern = from_ast_expression(*pattern)?;
             let mut arguments = vec![expr, pattern];
             if let Some(escape) = from_ast_pattern_escape_string(escape)? {
                 arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
@@ -438,7 +448,17 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
         }
         Expr::ILike(expr, not, _, quantifier, pattern, escape) => {
             let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
+            if let Some(quantifier) = quantifier {
+                return from_ast_quantified_like(
+                    expr,
+                    not.is_some(),
+                    quantifier,
+                    *pattern,
+                    escape,
+                    true,
+                );
+            }
+            let pattern = from_ast_expression(*pattern)?;
             let mut arguments = vec![expr, pattern];
             if let Some(escape) = from_ast_pattern_escape_string(escape)? {
                 arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
@@ -1152,41 +1172,82 @@ pub(crate) fn from_ast_identifier_list(identifiers: IdentList) -> SqlResult<Vec<
     Ok(names.into_items().map(|x| x.value.into()).collect())
 }
 
-fn from_ast_quantified_pattern(
-    quantifier: Option<PatternQuantifier>,
-    pattern: Expr,
+/// Spark parses `value [NOT] LIKE|ILIKE ANY|SOME|ALL (pattern, ...)` with string literal patterns
+/// as `LikeAny`, `LikeAll`, `NotLikeAny` or `NotLikeAll` over the value and the patterns, both
+/// lowercased for ILIKE. Other patterns give an OR (ANY) or AND (ALL) of the single matches.
+fn from_ast_quantified_like(
+    value: spec::Expr,
+    not: bool,
+    quantifier: PatternQuantifier,
+    patterns: Expr,
+    escape: Option<PatternEscape>,
+    case_insensitive: bool,
 ) -> SqlResult<spec::Expr> {
-    let Some(quantifier) = quantifier else {
-        return from_ast_expression(pattern);
+    if escape.is_some() {
+        return Err(SqlError::invalid("ESCAPE with a quantified LIKE pattern"));
+    }
+    let all = matches!(quantifier, PatternQuantifier::All(_));
+    let name = match (all, not) {
+        (true, false) => "likeall",
+        (true, true) => "notlikeall",
+        (false, false) => "likeany",
+        (false, true) => "notlikeany",
     };
-    let quantifier = match quantifier {
-        PatternQuantifier::All(_) => "all",
-        PatternQuantifier::Any(_) => "any",
-        PatternQuantifier::Some(_) => "some",
+    let patterns = match patterns {
+        Expr::Atom(AtomExpr::Tuple(_, arguments, _)) => arguments
+            .into_items()
+            .map(|x| {
+                let NamedExpr { expr, alias: None } = x else {
+                    return Err(SqlError::invalid("pattern expression with alias"));
+                };
+                from_ast_expression(expr)
+            })
+            .collect::<SqlResult<Vec<_>>>()?,
+        pattern => vec![from_ast_expression(pattern)?],
     };
-    let Expr::Atom(AtomExpr::Tuple(_, arguments, _)) = pattern else {
-        return Err(SqlError::invalid("quantified pattern expression"));
-    };
-    let arguments = arguments
-        .into_items()
-        .map(|x| {
-            let NamedExpr { expr, alias: None } = x else {
-                return Err(SqlError::invalid("pattern expression with alias"));
-            };
-            from_ast_expression(expr)
+    let call = |name: &str, arguments: Vec<spec::Expr>| {
+        spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare(name),
+            arguments,
+            named_arguments: vec![],
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
         })
-        .collect::<SqlResult<Vec<_>>>()?;
-    Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-        function_name: spec::ObjectName::bare(quantifier),
-        arguments,
-        named_arguments: vec![],
-        is_distinct: false,
-        is_user_defined_function: false,
-        is_internal: None,
-        ignore_nulls: None,
-        filter: None,
-        order_by: None,
-    }))
+    };
+    let all_string_literals = patterns.iter().all(|pattern| {
+        matches!(
+            pattern,
+            spec::Expr::Literal(spec::Literal::Utf8 { value: Some(_) })
+        )
+    });
+    if !all_string_literals {
+        let single = if case_insensitive { "ilike" } else { "like" };
+        let combine = if all { "and" } else { "or" };
+        return patterns
+            .into_iter()
+            .map(|pattern| {
+                let matched = call(single, vec![value.clone(), pattern]);
+                if not { negated(matched) } else { matched }
+            })
+            .reduce(|left, right| call(combine, vec![left, right]))
+            .ok_or_else(|| SqlError::invalid("quantified LIKE without patterns"));
+    }
+    let lower = |expr: spec::Expr| {
+        if case_insensitive {
+            call("lower", vec![expr])
+        } else {
+            expr
+        }
+    };
+    let arguments = std::iter::once(value)
+        .chain(patterns)
+        .map(lower)
+        .collect::<Vec<_>>();
+    Ok(call(name, arguments))
 }
 
 fn from_ast_pattern_escape_string(escape: Option<PatternEscape>) -> SqlResult<Option<char>> {
