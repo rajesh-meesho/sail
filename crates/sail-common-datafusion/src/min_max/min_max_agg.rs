@@ -96,13 +96,13 @@ pub fn is_exact_float_minimum(value: &ScalarValue) -> bool {
 /// of non-null values if it is known exactly. File statistics leave out NaN, so equal bounds do not
 /// make a constant column, though DataFusion reads a column with equal exact bounds as a constant.
 /// The bounds of a single non-null value are the value itself, so they stay exact.
-// FIXME: A maximum from file statistics is still taken as exact when the bounds differ, though the
-//  statistics leave out NaN, which is the largest value in Spark. This is not fixed yet for
-//  performance reasons: treating the maximum as inexact makes `max` read the data of the whole
-//  table instead of answering from the statistics. The fix needs to be performance conscious, for
-//  example by trusting the maximum when a NaN count shows that there is no NaN. Iceberg records a
-//  NaN count, Parquet's optional `nan_count` can be revisited when we upgrade to DataFusion 56,
-//  and Delta file statistics do not include one yet, so Sail could add one for the files it writes.
+// FIXME: A maximum from Delta file statistics is still taken as exact when the bounds differ,
+//  though the statistics may leave out NaN, which is the largest value in Spark. This is not fixed
+//  yet for performance reasons: treating the maximum as inexact makes `max` read the data of the
+//  whole table instead of answering from the statistics. The fix needs to be performance
+//  conscious, for example by trusting the maximum when a NaN count shows that there is no NaN.
+//  Delta file statistics do not include one yet, so Sail could add one for the files it writes.
+//  Parquet footers are read without the maximums that may leave out NaN.
 pub fn float_file_statistics_bounds(
     min: Precision<ScalarValue>,
     max: Precision<ScalarValue>,
