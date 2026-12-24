@@ -13,6 +13,7 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use sail_common_datafusion::type_coercion::binary_type_coercion::binary_numeric_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -22,7 +23,6 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
-use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -176,11 +176,56 @@ fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
     expr_fn::array_element(array, element + lit(1_i64))
 }
 
-fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {
-    Ok(ScalarUDF::from(CoalesceFunc::new()).call(vec![
-        expr_fn::array_has(array.clone(), element),
-        when(array.is_not_null(), lit(false)).end()?,
-    ]))
+fn array_contains(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let (array, element) = input.arguments.two()?;
+    let (array, element) = coerce_timestamp_ntz_array_element(
+        array,
+        element,
+        schema,
+        &input.function_context.plan_config.session_timezone,
+    )?;
+    let (array, element) = coerce_numeric_array_element(array, element, schema)?;
+    // Spark gives NULL for a NULL array or value, and for a value that is not found in an array
+    // with a NULL element.
+    let null = lit(ScalarValue::Boolean(None));
+    Ok(when(
+        array.clone().is_null().or(element.clone().is_null()),
+        null.clone(),
+    )
+    .when(expr_fn::array_has(array.clone(), element), lit(true))
+    .when(
+        expr_fn::cardinality(array.clone()).gt(expr_fn::cardinality(array_compact(array))),
+        null,
+    )
+    .otherwise(lit(false))?)
+}
+
+/// Spark looks up a number in an array of numbers of another type in their wider type, such as
+/// DOUBLE for DECIMAL and DOUBLE, so both are cast to it.
+fn coerce_numeric_array_element(
+    array: expr::Expr,
+    element: expr::Expr,
+    schema: &datafusion_common::DFSchemaRef,
+) -> PlanResult<(expr::Expr, expr::Expr)> {
+    let array_type = array.get_type(schema.as_ref())?;
+    let element_type = element.get_type(schema.as_ref())?;
+    let (DataType::List(item) | DataType::LargeList(item)) = &array_type else {
+        return Ok((array, element));
+    };
+    let item_type = item.data_type();
+    if item_type == &element_type || !item_type.is_numeric() || !element_type.is_numeric() {
+        return Ok((array, element));
+    }
+    let Some(wider) = binary_numeric_coercion(item_type, &element_type) else {
+        return Ok((array, element));
+    };
+    let item = Arc::new(item.as_ref().clone().with_data_type(wider.clone()));
+    let array_type = match array_type {
+        DataType::LargeList(_) => DataType::LargeList(item),
+        _ => DataType::List(item),
+    };
+    Ok((cast(array, array_type), cast(element, wider)))
 }
 
 fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
@@ -614,10 +659,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ),
         ("array_append", F::custom(array_append)),
         ("array_compact", F::unary(array_compact)),
-        (
-            "array_contains",
-            F::custom(with_array_element_timestamp_ntz_coercion(array_contains)),
-        ),
+        ("array_contains", F::custom(array_contains)),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(expr_fn::array_distinct)),
         (
