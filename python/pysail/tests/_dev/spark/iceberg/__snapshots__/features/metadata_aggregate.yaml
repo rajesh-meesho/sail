@@ -217,9 +217,14 @@ data:
   |-
     == Physical Plan ==
     ProjectionExec: expr=[#6@0 as x, #7@1 as y, #8@2 as z]
-      ProjectionExec: expr=[sum(metadata_agg.#0)@0 as #6, count(DISTINCT metadata_agg.#0)@1 as #7, count(DISTINCT metadata_agg.#1)@2 as #8]
-        AggregateExec: mode=Single, gby=[], aggr=[sum(metadata_agg.#0), count(DISTINCT metadata_agg.#0), count(DISTINCT metadata_agg.#1)]
-          DataSourceExec: file_groups={1 group: [[<tmp>/iceberg_metadata_aggregates/data/part-<uuid>-00000000000000000000.parquet, <tmp>/iceberg_metadata_aggregates/data/part-<uuid>-00000000000000000001.parquet]]}, projection=[id@0 as #0, a@1 as #1], file_type=parquet
+      ProjectionExec: expr=[__distinct_value_2@0 as #6, __distinct_value_3@1 as #7, __distinct_value_4@2 as #8]
+        AggregateExec: mode=Final, gby=[], aggr=[max(__distinct_other_1) FILTER (WHERE __grouping_id = UInt8(3)) as __distinct_value_2, count(metadata_agg.#0) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_3, count(metadata_agg.#1) FILTER (WHERE __grouping_id = UInt8(2)) as __distinct_value_4]
+          CoalescePartitionsExec
+            AggregateExec: mode=Partial, gby=[], aggr=[max(__distinct_other_1) FILTER (WHERE __grouping_id = UInt8(3)) as __distinct_value_2, count(metadata_agg.#0) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_3, count(metadata_agg.#1) FILTER (WHERE __grouping_id = UInt8(2)) as __distinct_value_4]
+              AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0, #1@1 as #1, __grouping_id@2 as __grouping_id], aggr=[sum(metadata_agg.#0) as __distinct_other_1]
+                RepartitionExec: partitioning=Hash([#0@0, #1@1, __grouping_id@2], 4), input_partitions=1
+                  AggregateExec: mode=Partial, gby=[(#0@0 as #0, NULL as #1), (NULL as #0, #1@1 as #1), (NULL as #0, NULL as #1)], aggr=[sum(metadata_agg.#0) as __distinct_other_1]
+                    DataSourceExec: file_groups={1 group: [[<tmp>/iceberg_metadata_aggregates/data/part-<uuid>-00000000000000000000.parquet, <tmp>/iceberg_metadata_aggregates/data/part-<uuid>-00000000000000000001.parquet]]}, projection=[id@0 as #0, a@1 as #1], file_type=parquet
 ---
 name: "test_unsupported_predicates_retain_logical_row_filtering"
 data:

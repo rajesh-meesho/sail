@@ -1175,6 +1175,16 @@
     The top-k operator does not support spilling to disk.
   experimental: true
 
+- key: optimizer.distinct_aggregates_as_grouping_sets
+  type: boolean
+  default: "true"
+  description: |
+    Whether an aggregate whose `DISTINCT` aggregates take different arguments runs as two
+    aggregates over grouping sets, which can spill to disk. Otherwise each group keeps the
+    distinct values of each argument in memory, which is faster when the groups have few
+    distinct values but cannot spill.
+  experimental: true
+
 - key: optimizer.share_cte_definitions
   type: boolean
   default: "true"
