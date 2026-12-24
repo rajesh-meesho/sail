@@ -17,6 +17,7 @@ use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
+use sail_common_datafusion::input_file::file_reading_source;
 use sail_physical_plan::file_partition_prune::FilePartitionPruneExec;
 
 /// Selects the files of a file scan by the result of a scalar subquery when the scan
@@ -76,12 +77,13 @@ fn partition_subquery_predicate(
     else {
         return Ok(None);
     };
-    let partition_count = config.table_partition_cols().len();
-    let Some(filter) = config.file_source().filter() else {
+    let source = file_reading_source(config);
+    let partition_count = source.table_schema().table_partition_cols().len();
+    let Some(filter) = source.filter() else {
         return Ok(None);
     };
     // The pushed predicate refers to the file columns followed by the partition columns.
-    let file_count = config.file_schema().fields().len();
+    let file_count = source.table_schema().file_schema().fields().len();
     let mut conjuncts = vec![];
     for conjunct in split_conjunction(&filter) {
         if let Some(conjunct) = partition_subquery_conjunct(conjunct, file_count, partition_count)?
@@ -114,7 +116,10 @@ fn spread_files_by_partition_values(
         .downcast_ref::<FileScanConfig>()?;
     let group_count = config.file_groups.len();
     if group_count < 2
-        || config.table_partition_cols().is_empty()
+        || file_reading_source(config)
+            .table_schema()
+            .table_partition_cols()
+            .is_empty()
         || config.output_partitioning.is_some()
         || !config.output_ordering.is_empty()
         || config.preserve_order
@@ -407,6 +412,33 @@ mod tests {
             .build();
         let plan = optimize(DataSourceExec::from_data_source(limited))?;
         assert_eq!(file_names(&plan)?, [["d1", "d2", "d3"], ["d4", "d5", "d6"]]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scans_with_input_file_metadata_select_and_spread_files() -> Result<()> {
+        use datafusion::datasource::physical_plan::FileSource;
+        use sail_common_datafusion::input_file::InputFileMetadataSource;
+
+        let day = Arc::new(Column::new("dt", 1)) as Arc<dyn PhysicalExpr>;
+        let config = scan_config(eq(day, subquery()))
+            .with_file_groups(days(&[&[5, 1, 2], &[3, 6, 4]]))
+            .build();
+        let source = Arc::new(InputFileMetadataSource::try_new(Arc::clone(
+            &config.file_source,
+        ))?) as Arc<dyn FileSource>;
+        let config = FileScanConfigBuilder::from(config)
+            .with_source(source)
+            .build();
+        let plan = optimize(DataSourceExec::from_data_source(config))?;
+        let prune = plan
+            .downcast_ref::<FilePartitionPruneExec>()
+            .ok_or_else(|| plan_datafusion_err!("expected FilePartitionPruneExec"))?;
+        assert_eq!(
+            prune.predicate().to_string(),
+            "dt@0 = scalar_subquery(<pending>)"
+        );
+        assert_eq!(file_names(&plan)?, [["d1", "d3", "d5"], ["d2", "d4", "d6"]]);
         Ok(())
     }
 
