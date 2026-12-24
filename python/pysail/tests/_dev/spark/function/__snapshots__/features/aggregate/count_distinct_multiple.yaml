@@ -12,9 +12,10 @@ data:
               ProjectionExec: expr=[__grouping_id@3 = 3 as __common_expr_7, #3@0 as #3, #4@1 as #4, #5@2 as #5, __grouping_id@3 as __grouping_id, __distinct_other_3@4 as __distinct_other_3, __distinct_other_5@5 as __distinct_other_5]
                 AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #4@1 as #4, #5@2 as #5, __grouping_id@3 as __grouping_id], aggr=[sum(t.#4) as __distinct_other_3, count(1) as __distinct_other_5]
                   RepartitionExec: partitioning=Hash([#3@0, #4@1, #5@2, __grouping_id@3], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[(#3@0 as #3, #4@1 as #4, NULL as #5), (#3@0 as #3, NULL as #4, #5@2 as #5), (#3@0 as #3, NULL as #4, NULL as #5)], aggr=[sum(t.#4) as __distinct_other_3, count(1) as __distinct_other_5]
-                      ProjectionExec: expr=[column1@0 as #3, column2@1 as #4, column3@2 as #5]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+                    AggregateExec: mode=Partial, gby=[__sail_grouping_set_key_0@4 as #3, __sail_grouping_set_key_1@5 as #4, __sail_grouping_set_key_2@6 as #5, __sail_grouping_set_id@7 as __grouping_id], aggr=[sum(t.#4) as __distinct_other_3, count(1) as __distinct_other_5]
+                      GroupingSetExpandExec: keys=[#3@0 as #3, #4@1 as #4, #5@2 as #5], sets=3
+                        ProjectionExec: expr=[column1@0 as #3, column2@1 as #4, column3@2 as #5, CAST(column2@1 AS Int64) as __sail_grouping_set_argument_0]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
 ---
 name: "test_distinct_arguments_under_conditions_on_one_value_share_its_grouping_key"
 data:
@@ -28,6 +29,8 @@ data:
               ProjectionExec: expr=[__grouping_id@2 = 0 as __common_expr_7, #3@0 as #3, __distinct_key_1@1 as __distinct_key_1, __grouping_id@2 as __grouping_id, __distinct_mask_2@3 as __distinct_mask_2, __distinct_other_5@4 as __distinct_other_5]
                 AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, __distinct_key_1@1 as __distinct_key_1, __grouping_id@2 as __grouping_id], aggr=[bit_or(CASE WHEN __common_expr_8 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9 THEN 2 ELSE 0 END) as __distinct_mask_2, max(CASE WHEN t.#5 IS NULL THEN t.#4 END) as __distinct_other_5]
                   RepartitionExec: partitioning=Hash([#3@0, __distinct_key_1@1, __grouping_id@2], 4), input_partitions=1
-                    AggregateExec: mode=Partial, gby=[(#3@2 as #3, CASE WHEN __common_expr_8@0 OR __common_expr_9@1 THEN #4@3 END as __distinct_key_1), (#3@2 as #3, NULL as __distinct_key_1)], aggr=[bit_or(CASE WHEN __common_expr_8 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9 THEN 2 ELSE 0 END) as __distinct_mask_2, max(CASE WHEN t.#5 IS NULL THEN t.#4 END) as __distinct_other_5]
-                      ProjectionExec: expr=[column3@2 > 1 as __common_expr_8, column3@2 > 2 as __common_expr_9, column1@0 as #3, column2@1 as #4, column3@2 as #5]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+                    AggregateExec: mode=Partial, gby=[__sail_grouping_set_key_0@7 as #3, __sail_grouping_set_key_1@8 as __distinct_key_1, __sail_grouping_set_id@9 as __grouping_id], aggr=[bit_or(CASE WHEN __common_expr_8 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9 THEN 2 ELSE 0 END) as __distinct_mask_2, max(CASE WHEN t.#5 IS NULL THEN t.#4 END) as __distinct_other_5]
+                      GroupingSetExpandExec: keys=[#3@2 as #3, CASE WHEN __common_expr_8@0 OR __common_expr_9@1 THEN #4@3 END as __distinct_key_1], sets=2
+                        ProjectionExec: expr=[__common_expr_8@0 as __common_expr_8, __common_expr_9@1 as __common_expr_9, #3@2 as #3, #4@3 as #4, #5@4 as #5, CASE WHEN __common_expr_8@0 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9@1 THEN 2 ELSE 0 END as __sail_grouping_set_argument_0, CASE WHEN #5@4 IS NULL THEN #4@3 END as __sail_grouping_set_argument_1]
+                          ProjectionExec: expr=[column3@2 > 1 as __common_expr_8, column3@2 > 2 as __common_expr_9, column1@0 as #3, column2@1 as #4, column3@2 as #5]
+                            DataSourceExec: partitions=1, partition_sizes=[1]

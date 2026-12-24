@@ -26,6 +26,7 @@ pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::file_partition_prune::PruneFilePartitionsAtExecution;
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::first_row_partial::PartialFirstRowPerKey;
+use crate::grouping_set_expand::ExpandPartialGroupingSets;
 use crate::hash_join_fallback::HashJoinFallback;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -50,6 +51,7 @@ mod explicit_repartition;
 mod file_partition_prune;
 mod filter_pushdown;
 mod first_row_partial;
+mod grouping_set_expand;
 mod guarded_boolean;
 mod hash_join_fallback;
 mod input_file_name;
@@ -112,6 +114,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
     rules.push(Arc::new(PartialFirstRowPerKey));
+    rules.push(Arc::new(ExpandPartialGroupingSets));
     rules.push(Arc::new(guarded_boolean::GuardProjectionEvaluation));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));

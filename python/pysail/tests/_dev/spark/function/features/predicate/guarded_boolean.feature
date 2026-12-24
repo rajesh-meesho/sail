@@ -48,6 +48,41 @@ Feature: AND and OR guard the expressions on their other side
         | n |
         | 7 |
 
+    Scenario: guarded grouping keys of grouping sets
+      When query
+        """
+        SELECT count(*) AS n, sum(c) AS r FROM (
+          SELECT count(*) AS c FROM guarded_values GROUP BY ROLLUP(i % 2, b = 0 OR 10 / b > 1)
+        ) AS t
+        """
+      Then query result
+        | n | r  |
+        | 5 | 30 |
+
+    Scenario: guarded arguments and filters of aggregates over grouping sets
+      When query
+        """
+        SELECT count(*) AS n, sum(c) AS r, sum(f) AS q FROM (
+          SELECT sum(CASE WHEN b <> 0 AND 10 / b > 2 THEN 1 ELSE 0 END) AS c,
+            sum(CAST(s AS INT)) FILTER (WHERE s <> 'x') AS f
+          FROM guarded_values GROUP BY ROLLUP(i % 2)
+        ) AS t
+        """
+      Then query result
+        | n | r | q   |
+        | 3 | 8 | 162 |
+
+    Scenario: guarded values of distinct aggregates
+      When query
+        """
+        SELECT count(DISTINCT CASE WHEN b <> 0 AND 10 / b > 2 THEN i END) AS x,
+          count(DISTINCT CASE WHEN b = 0 OR 10 / b > 4 THEN s END) AS y
+        FROM guarded_values
+        """
+      Then query result
+        | x | y |
+        | 4 | 3 |
+
     Scenario: an error on a row that no guard rules out is raised
       When query
         """
