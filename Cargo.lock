@@ -7663,6 +7663,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-spark",
+ "indexmap",
  "insta",
  "itertools 0.16.0",
  "sail-common",

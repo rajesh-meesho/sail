@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::optimizer::common_subexpr_eliminate::CommonSubexprEliminate;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::eliminate_cross_join::EliminateCrossJoin as DataFusionEliminateCrossJoin;
 use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
@@ -15,6 +16,7 @@ mod cast_function;
 mod cast_function_keys;
 mod correlated_limit;
 mod deduplicate;
+mod eliminate_cross_join;
 mod eliminate_sorts;
 mod grouped_scalar_subquery;
 mod input_file_metadata;
@@ -95,6 +97,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         }
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {
             custom.push(Arc::new(deduplicate::SimplifyDeduplicate::default()));
+            continue;
+        }
+        if rule.name() == DataFusionEliminateCrossJoin::new().name() {
+            custom.push(Arc::new(eliminate_cross_join::EliminateCrossJoin));
             continue;
         }
         if rule.name() == EliminateJoin::new().name() {
