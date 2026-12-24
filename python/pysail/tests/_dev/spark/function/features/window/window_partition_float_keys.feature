@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-Feature: Window partitions over floating-point keys
+Feature: Window partitions and orderings over floating-point keys
 
-  Rule: Both zeros are one partition
+  Rule: Both zeros are one partition and peers in an ordering
 
     Background:
       Given statement
@@ -63,3 +63,38 @@ Feature: Window partitions over floating-point keys
         | 1 | 0.0  | 1 |
         | 2 | -0.0 | 2 |
         | 6 | -0.0 | 3 |
+
+    Scenario: ranking rows by a DOUBLE ordering
+      When query
+        """
+        SELECT i,
+          rank() OVER (ORDER BY x) AS r,
+          dense_rank() OVER (ORDER BY x) AS d,
+          count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS c
+        FROM float_keys
+        ORDER BY i
+        """
+      Then query result ordered
+        | i | r | d | c |
+        | 1 | 1 | 1 | 3 |
+        | 2 | 1 | 1 | 3 |
+        | 3 | 5 | 3 | 2 |
+        | 4 | 5 | 3 | 2 |
+        | 5 | 4 | 2 | 1 |
+        | 6 | 1 | 1 | 3 |
+
+    Scenario: ranking rows by a FLOAT ordering within partitions
+      When query
+        """
+        SELECT i, rank() OVER (PARTITION BY i <= 3 ORDER BY CAST(x AS FLOAT) DESC) AS r
+        FROM float_keys
+        ORDER BY i
+        """
+      Then query result ordered
+        | i | r |
+        | 1 | 2 |
+        | 2 | 2 |
+        | 3 | 1 |
+        | 4 | 1 |
+        | 5 | 2 |
+        | 6 | 3 |

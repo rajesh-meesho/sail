@@ -26,7 +26,7 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    FunctionContextInput, WinFunctionInput, get_null_treatment, normalize_partition_floats,
+    FunctionContextInput, WinFunctionInput, get_null_treatment, normalize_window_floats,
 };
 use crate::function::get_built_in_window_function;
 use crate::resolver::PlanResolver;
@@ -69,13 +69,22 @@ impl PlanResolver<'_> {
             .into_iter()
             .map(|expr| {
                 let (_, field) = expr.to_field(schema)?;
-                Ok(normalize_partition_floats(expr, field.data_type()))
+                Ok(normalize_window_floats(expr, field.data_type()))
             })
             .collect::<PlanResult<Vec<_>>>()?;
         // Spark treats literals as constants in ORDER BY window definition
         let sorts = self
             .resolve_sort_orders(order_by, false, schema, state)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|sort| {
+                let (_, field) = sort.expr.to_field(schema)?;
+                Ok(expr::Sort {
+                    expr: normalize_window_floats(sort.expr, field.data_type()),
+                    ..sort
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
         let window_frame = if let Some(frame) = frame {
             self.resolve_window_frame(frame, &sorts, schema, state)
                 .await?
