@@ -219,7 +219,7 @@ impl ServerSessionFactory {
             .with_config(config)
             .with_runtime_env(runtime_env)
             .with_analyzer_rules(default_analyzer_rules())
-            .with_optimizer_rules(default_optimizer_rules())
+            .with_optimizer_rules(default_optimizer_rules(&self.config.optimizer))
             .with_physical_optimizer_rules(get_physical_optimizers(PhysicalOptimizerOptions {
                 enable_join_reorder: self.config.optimizer.enable_join_reorder,
                 hash_join_max_partition_build_bytes: self

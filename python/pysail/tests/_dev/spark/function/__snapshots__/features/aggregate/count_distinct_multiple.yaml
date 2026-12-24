@@ -1,0 +1,33 @@
+# serializer version: 1
+---
+name: "test_distinct_aggregates_of_different_arguments_group_rows_by_grouping_sets"
+data:
+  |-
+    == Physical Plan ==
+    ProjectionExec: expr=[#6@0 as g, #7@1 as na, #8@2 as nb, #9@3 as s, #10@4 as n]
+      ProjectionExec: expr=[CASE WHEN #3@0 IS NOT NULL THEN #3@0 ELSE 0 END as #6, __distinct_value_1@1 as #7, __distinct_value_2@2 as #8, __distinct_value_4@3 as #9, CASE WHEN __distinct_value_6@4 IS NOT NULL THEN __distinct_value_6@4 ELSE 0 END as #10]
+        AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3], aggr=[count(t.#4) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_1, count(t.#5) FILTER (WHERE __grouping_id = UInt8(2)) as __distinct_value_2, max(__distinct_other_3) FILTER (WHERE __common_expr_7) as __distinct_value_4, max(__distinct_other_5) FILTER (WHERE __common_expr_7) as __distinct_value_6]
+          RepartitionExec: partitioning=Hash([#3@0], 4), input_partitions=4
+            AggregateExec: mode=Partial, gby=[#3@1 as #3], aggr=[count(t.#4) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_1, count(t.#5) FILTER (WHERE __grouping_id = UInt8(2)) as __distinct_value_2, max(__distinct_other_3) FILTER (WHERE __common_expr_7) as __distinct_value_4, max(__distinct_other_5) FILTER (WHERE __common_expr_7) as __distinct_value_6]
+              ProjectionExec: expr=[__grouping_id@3 = 3 as __common_expr_7, #3@0 as #3, #4@1 as #4, #5@2 as #5, __grouping_id@3 as __grouping_id, __distinct_other_3@4 as __distinct_other_3, __distinct_other_5@5 as __distinct_other_5]
+                AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #4@1 as #4, #5@2 as #5, __grouping_id@3 as __grouping_id], aggr=[sum(t.#4) as __distinct_other_3, count(1) as __distinct_other_5]
+                  RepartitionExec: partitioning=Hash([#3@0, #4@1, #5@2, __grouping_id@3], 4), input_partitions=1
+                    AggregateExec: mode=Partial, gby=[(#3@0 as #3, #4@1 as #4, NULL as #5), (#3@0 as #3, NULL as #4, #5@2 as #5), (#3@0 as #3, NULL as #4, NULL as #5)], aggr=[sum(t.#4) as __distinct_other_3, count(1) as __distinct_other_5]
+                      ProjectionExec: expr=[column1@0 as #3, column2@1 as #4, column3@2 as #5]
+                        DataSourceExec: partitions=1, partition_sizes=[1]
+---
+name: "test_distinct_arguments_under_conditions_on_one_value_share_its_grouping_key"
+data:
+  |-
+    == Physical Plan ==
+    ProjectionExec: expr=[#6@0 as g, #7@1 as n1, #8@2 as n2, #9@3 as m3]
+      ProjectionExec: expr=[CASE WHEN #3@0 IS NOT NULL THEN #3@0 ELSE 0 END as #6, __distinct_value_3@1 as #7, __distinct_value_4@2 as #8, __distinct_value_6@3 as #9]
+        AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3], aggr=[count(__distinct_key_1) FILTER (WHERE __common_expr_7 AND __distinct_mask_2 & Int64(1) != Int64(0)) as __distinct_value_3, count(__distinct_key_1) FILTER (WHERE __common_expr_7 AND __distinct_mask_2 & Int64(2) != Int64(0)) as __distinct_value_4, max(__distinct_other_5) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_6]
+          RepartitionExec: partitioning=Hash([#3@0], 4), input_partitions=4
+            AggregateExec: mode=Partial, gby=[#3@1 as #3], aggr=[count(__distinct_key_1) FILTER (WHERE __common_expr_7 AND __distinct_mask_2 & Int64(1) != Int64(0)) as __distinct_value_3, count(__distinct_key_1) FILTER (WHERE __common_expr_7 AND __distinct_mask_2 & Int64(2) != Int64(0)) as __distinct_value_4, max(__distinct_other_5) FILTER (WHERE __grouping_id = UInt8(1)) as __distinct_value_6]
+              ProjectionExec: expr=[__grouping_id@2 = 0 as __common_expr_7, #3@0 as #3, __distinct_key_1@1 as __distinct_key_1, __grouping_id@2 as __grouping_id, __distinct_mask_2@3 as __distinct_mask_2, __distinct_other_5@4 as __distinct_other_5]
+                AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, __distinct_key_1@1 as __distinct_key_1, __grouping_id@2 as __grouping_id], aggr=[bit_or(CASE WHEN __common_expr_8 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9 THEN 2 ELSE 0 END) as __distinct_mask_2, max(CASE WHEN t.#5 IS NULL THEN t.#4 END) as __distinct_other_5]
+                  RepartitionExec: partitioning=Hash([#3@0, __distinct_key_1@1, __grouping_id@2], 4), input_partitions=1
+                    AggregateExec: mode=Partial, gby=[(#3@2 as #3, CASE WHEN __common_expr_8@0 OR __common_expr_9@1 THEN #4@3 END as __distinct_key_1), (#3@2 as #3, NULL as __distinct_key_1)], aggr=[bit_or(CASE WHEN __common_expr_8 THEN 1 ELSE 0 END | CASE WHEN __common_expr_9 THEN 2 ELSE 0 END) as __distinct_mask_2, max(CASE WHEN t.#5 IS NULL THEN t.#4 END) as __distinct_other_5]
+                      ProjectionExec: expr=[column3@2 > 1 as __common_expr_8, column3@2 > 2 as __common_expr_9, column1@0 as #3, column2@1 as #4, column3@2 as #5]
+                        DataSourceExec: partitions=1, partition_sizes=[1]

@@ -973,6 +973,7 @@ pub struct OptimizerConfig {
     pub prefer_hash_join: bool,
     pub hash_join_max_partition_build_bytes: usize,
     pub enable_window_topn: bool,
+    pub distinct_aggregates_as_grouping_sets: bool,
     pub share_cte_definitions: bool,
     pub expand_views_at_output: bool,
 }

@@ -7,6 +7,7 @@ use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
+use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 mod cast_function;
@@ -17,6 +18,7 @@ mod eliminate_sorts;
 mod grouped_scalar_subquery;
 mod input_file_metadata;
 mod lateral_join;
+mod multiple_distinct;
 mod nested_cast;
 mod partition_sensitive_subquery;
 mod prune_seeded_random;
@@ -37,6 +39,7 @@ use eliminate_sorts::EliminateSorts;
 pub use eliminate_sorts::{is_order_irrelevant_aggregate, push_down_left_semi_anti_join};
 use input_file_metadata::PushDownLimit;
 use lateral_join::DecorrelateLateralProjection;
+pub use multiple_distinct::MultipleDistinctToGroupingSets;
 pub use nested_cast::rewrite_nested_nullability_casts;
 pub use partition_sensitive_subquery::pull_up_correlated_filters_in_predicate_subquery;
 use prune_seeded_random::PruneSeededRandomColumns;
@@ -132,6 +135,11 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 deduplicate::OptimizeProjectionsWithGroupingKeys::default(),
             ));
             custom.push(Arc::new(PruneSeededRandomColumns));
+            continue;
+        }
+        if rule.name() == SingleDistinctToGroupBy::new().name() {
+            custom.push(Arc::new(MultipleDistinctToGroupingSets));
+            custom.push(rule);
             continue;
         }
         if rule.name() == DataFusionPushDownLimit::new().name() {
