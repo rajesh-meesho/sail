@@ -100,6 +100,17 @@ Feature: Strings with dates and timestamps
         """
       Then query error .*
 
+    Scenario: a day-time interval subtracted from a string with ANSI mode off
+      When query
+        """
+        SELECT s - INTERVAL '1' DAY AS a, s + INTERVAL '1' DAY AS b
+        FROM VALUES ('2024-01-05'), ('bad') AS t(s)
+        """
+      Then query result
+        | a                   | b                   |
+        | 2024-01-04 00:00:00 | 2024-01-06 00:00:00 |
+        | NULL                | NULL                |
+
   Rule: ANSI mode on
 
     Background:
@@ -137,5 +148,33 @@ Feature: Strings with dates and timestamps
       When query
         """
         SELECT DATE '2024-02-01' - s AS d FROM VALUES ('bad') AS t(s)
+        """
+      Then query error CAST_INVALID_INPUT
+
+    Scenario: a day-time interval subtracted from a string with ANSI mode on
+      When query
+        """
+        SELECT s - INTERVAL '1' DAY AS a FROM VALUES ('2024-01-05 10:20:30') AS t(s)
+        """
+      Then query result
+        | a                   |
+        | 2024-01-04 10:20:30 |
+
+    Scenario: a string subtracted from a TIMESTAMP with ANSI mode on
+      When query
+        """
+        SELECT
+          CAST(TIMESTAMP '2024-01-05 10:00:00' - s AS STRING) AS a,
+          CAST(s - TIMESTAMP '2024-01-04 00:00:00' AS STRING) AS b
+        FROM VALUES ('2024-01-04 09:00:00') AS t(s)
+        """
+      Then query result
+        | a                                   | b                                   |
+        | INTERVAL '1 01:00:00' DAY TO SECOND | INTERVAL '0 09:00:00' DAY TO SECOND |
+
+    Scenario: a string that is not a timestamp raises an error in a subtraction with a TIMESTAMP
+      When query
+        """
+        SELECT TIMESTAMP '2024-01-05 10:00:00' - s AS d FROM VALUES ('bad') AS t(s)
         """
       Then query error CAST_INVALID_INPUT

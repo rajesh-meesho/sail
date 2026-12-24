@@ -251,12 +251,15 @@ fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanRe
     )
 }
 
-fn add_day_time_interval_to_string(
+/// Adds a day-time interval to, or with `Operator::Minus` subtracts it from, a string cast to
+/// TIMESTAMP, and gives the result as a string of the same string type.
+fn shift_string_by_day_time_interval(
     string: Expr,
     interval: Expr,
     string_type: DataType,
     session_timezone: Arc<str>,
     ansi_mode: bool,
+    operator: Operator,
 ) -> PlanResult<Expr> {
     let timestamp = ScalarUDF::from(Timestamp::try_new(
         Some(session_timezone),
@@ -266,7 +269,11 @@ fn add_day_time_interval_to_string(
     .call(vec![string]);
     let calendar_interval =
         ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()).call(vec![interval]);
-    let shifted = timestamp + calendar_interval;
+    let shifted = if operator == Operator::Minus {
+        timestamp - calendar_interval
+    } else {
+        timestamp + calendar_interval
+    };
     match string_type {
         DataType::Utf8 => Ok(ScalarUDF::from(ToUtf8::new()).call(vec![shifted])),
         DataType::LargeUtf8 => Ok(ScalarUDF::from(ToLargeUtf8::new()).call(vec![shifted])),
@@ -364,22 +371,24 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             (
                 Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
                 Ok(DataType::Duration(TimeUnit::Microsecond)),
-            ) => add_day_time_interval_to_string(
+            ) => shift_string_by_day_time_interval(
                 left,
                 right,
                 string_type,
                 Arc::clone(&function_context.plan_config.session_timezone),
                 function_context.plan_config.ansi_mode,
+                Operator::Plus,
             )?,
             (
                 Ok(DataType::Duration(TimeUnit::Microsecond)),
                 Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
-            ) => add_day_time_interval_to_string(
+            ) => shift_string_by_day_time_interval(
                 right,
                 left,
                 string_type,
                 Arc::clone(&function_context.plan_config.session_timezone),
                 function_context.plan_config.ansi_mode,
+                Operator::Plus,
             )?,
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 left + cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
@@ -447,23 +456,42 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             right.get_type(function_context.schema),
         );
         let ansi_mode = function_context.plan_config.ansi_mode;
+        let session_timezone = &function_context.plan_config.session_timezone;
+        let string_to_timestamp = |value: Expr| -> PlanResult<Expr> {
+            Ok(ScalarUDF::from(Timestamp::try_new(
+                Some(Arc::clone(session_timezone)),
+                true,
+                false,
+            )?)
+            .call(vec![value]))
+        };
         // Spark subtracts a DATE from a string as two dates, and with ANSI mode on, a string from
-        // a DATE as well. The string is cast to DATE.
-        let (left, right, left_type, right_type) = match (&left_type, &right_type) {
+        // a DATE as well. The string is cast to DATE. With ANSI mode on, a string in a subtraction
+        // with a TIMESTAMP is cast to TIMESTAMP.
+        let (left, right) = match (&left_type, &right_type) {
             (Ok(left_type), Ok(DataType::Date32)) if left_type.is_string() => (
                 ScalarUDF::from(Date::new(!ansi_mode)).call(vec![left]),
                 right,
-                Ok(DataType::Date32),
-                right_type,
             ),
-            (Ok(DataType::Date32), Ok(right_type)) if ansi_mode && right_type.is_string() => (
-                left,
-                ScalarUDF::from(Date::new(false)).call(vec![right]),
-                left_type,
-                Ok(DataType::Date32),
-            ),
-            _ => (left, right, left_type, right_type),
+            (Ok(DataType::Date32), Ok(right_type)) if ansi_mode && right_type.is_string() => {
+                (left, ScalarUDF::from(Date::new(false)).call(vec![right]))
+            }
+            (Ok(DataType::Timestamp(_, Some(_))), Ok(right_type))
+                if ansi_mode && right_type.is_string() =>
+            {
+                (left, string_to_timestamp(right)?)
+            }
+            (Ok(left_type), Ok(DataType::Timestamp(_, Some(_))))
+                if ansi_mode && left_type.is_string() =>
+            {
+                (string_to_timestamp(left)?, right)
+            }
+            _ => (left, right),
         };
+        let (left_type, right_type) = (
+            left.get_type(function_context.schema),
+            right.get_type(function_context.schema),
+        );
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
                 &left,
@@ -507,6 +535,17 @@ fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                     Arc::new(field),
                 ))
             }
+            (
+                Ok(string_type @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)),
+                Ok(DataType::Duration(TimeUnit::Microsecond)),
+            ) => shift_string_by_day_time_interval(
+                left,
+                right,
+                string_type,
+                Arc::clone(session_timezone),
+                ansi_mode,
+                Operator::Minus,
+            )?,
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
             }
