@@ -9,8 +9,8 @@ use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
-    Literal, NotExpr, TryCastExpr,
+    BinaryExpr, CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr,
+    IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr,
 };
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -56,6 +56,33 @@ impl PhysicalOptimizerRule for GuardBooleanEvaluation {
     }
 }
 
+/// Guards the projections of [`GuardBooleanEvaluation`] before projection pushdown, which moves
+/// projections into file scans, where that rule does not reach them.
+#[derive(Debug, Default)]
+pub struct GuardProjectionEvaluation;
+
+impl PhysicalOptimizerRule for GuardProjectionEvaluation {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|plan| match plan.downcast_ref::<ProjectionExec>() {
+            Some(projection) => guard_projection(projection, Arc::clone(&plan)),
+            None => Ok(Transformed::no(plan)),
+        })
+        .map(|result| result.data)
+    }
+
+    fn name(&self) -> &str {
+        "GuardProjectionEvaluation"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 /// Keeps `result` in place of `plan` if it has the same schema and properties.
 fn if_same_properties(
     plan: Arc<dyn ExecutionPlan>,
@@ -82,26 +109,7 @@ fn rewrite_plan(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
         return Ok(Transformed::yes(Arc::new(result)));
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let schema = projection.input().schema();
-        let mut changed = false;
-        let expressions = projection
-            .expr()
-            .iter()
-            .map(|expression| {
-                let expr = guard_expr(&expression.expr, &schema)?;
-                changed |= expr.transformed;
-                Ok(ProjectionExpr::new(expr.data, expression.alias.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !changed {
-            return Ok(Transformed::no(plan));
-        }
-        let result = Arc::new(ProjectionExec::try_new_with_schema_metadata(
-            expressions,
-            Arc::clone(projection.input()),
-            &projection.schema(),
-        )?);
-        return Ok(if_same_properties(plan, result));
+        return guard_projection(projection, Arc::clone(&plan));
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
         return guard_aggregate(aggregate, Arc::clone(&plan));
@@ -132,18 +140,47 @@ fn rewrite_plan(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Exec
         let Some(filter) = guard_join_filter(join.filter().as_ref())? else {
             return Ok(Transformed::no(plan));
         };
-        let result = Arc::new(SortMergeJoinExec::try_new(
-            Arc::clone(join.left()),
-            Arc::clone(join.right()),
-            join.on().to_vec(),
-            Some(filter),
-            join.join_type(),
-            join.sort_options().to_vec(),
-            join.null_equality(),
-        )?);
+        let result = Arc::new(
+            SortMergeJoinExec::try_new(
+                Arc::clone(join.left()),
+                Arc::clone(join.right()),
+                join.on().to_vec(),
+                Some(filter),
+                join.join_type(),
+                join.sort_options().to_vec(),
+                join.null_equality(),
+            )?
+            .with_projection(join.projection.clone())?,
+        );
         return Ok(if_same_properties(plan, result));
     }
     Ok(Transformed::no(plan))
+}
+
+fn guard_projection(
+    projection: &ProjectionExec,
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let schema = projection.input().schema();
+    let mut changed = false;
+    let expressions = projection
+        .expr()
+        .iter()
+        .map(|expression| {
+            let expr = guard_expr(&expression.expr, &schema)?;
+            changed |= expr.transformed;
+            Ok(ProjectionExpr::new(expr.data, expression.alias.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !changed {
+        return Ok(Transformed::no(plan));
+    }
+    let result = Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        expressions,
+        Arc::clone(projection.input()),
+        &projection.schema(),
+    )?);
+    Ok(if_same_properties(plan, result))
 }
 
 /// Guards the arguments, filters and grouping expressions of an aggregate that reads input
@@ -381,8 +418,10 @@ fn may_fail(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
                 .data_type(schema)
                 .is_ok_and(|from| cast.is_bigger_cast(&from))
     } else {
+        // A dynamic filter compares its columns with the values that a join has seen.
         !(expr.is::<Column>()
             || expr.is::<Literal>()
+            || expr.is::<DynamicFilterPhysicalExpr>()
             || expr.is::<GuardedBooleanExpr>()
             || expr.is::<CaseExpr>()
             || expr.is::<TryCastExpr>()
@@ -525,6 +564,35 @@ mod tests {
     }
 
     #[test]
+    fn projections_are_guarded_before_the_other_operators() {
+        let schema = schema();
+        let b = col("b", &schema).unwrap();
+        let k = binary(col("k", &schema).unwrap(), Operator::Eq, int(5));
+        let predicate = binary(guarded_division(b), Operator::And, k);
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(
+            FilterExec::try_new(Arc::clone(&predicate), Arc::new(EmptyExec::new(schema))).unwrap(),
+        );
+        let plan = Arc::new(
+            ProjectionExec::try_new(
+                vec![(
+                    guarded_division(col("b", &filter.schema()).unwrap()),
+                    "x".to_string(),
+                )],
+                filter,
+            )
+            .unwrap(),
+        );
+        let result = GuardProjectionEvaluation
+            .optimize(plan, &ConfigOptions::default())
+            .unwrap();
+        let projection = result.downcast_ref::<ProjectionExec>().unwrap();
+        assert!(projection.expr()[0].expr.is::<GuardedBooleanExpr>());
+        let filter = projection.input().downcast_ref::<FilterExec>().unwrap();
+        assert_eq!(count::<GuardedConjunctExpr>(filter.predicate()), 0);
+        assert_eq!(count::<GuardedBooleanExpr>(filter.predicate()), 0);
+    }
+
+    #[test]
     fn an_aggregate_guards_its_grouping_expressions() {
         let schema = schema();
         let group_by = PhysicalGroupBy::new_single(vec![(
@@ -576,10 +644,13 @@ mod tests {
                 vec![SortOptions::default()],
                 NullEquality::NullEqualsNothing,
             )
+            .unwrap()
+            .with_projection(Some(vec![1, 2]))
             .unwrap(),
         );
         let result = optimize(plan);
         let join = result.downcast_ref::<SortMergeJoinExec>().unwrap();
+        assert_eq!(join.projection, Some(vec![1, 2]));
         assert!(
             join.filter()
                 .as_ref()

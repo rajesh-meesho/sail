@@ -103,6 +103,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
     rules.push(Arc::new(OptimizeAggregateOrder::new()));
     rules.push(Arc::new(PushDownStructFieldAccess));
+    rules.push(Arc::new(guarded_boolean::GuardProjectionEvaluation));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(OutputRequirements::new_remove_mode()));
     rules.push(Arc::new(TopKAggregation::new()));
@@ -111,6 +112,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
     rules.push(Arc::new(PartialFirstRowPerKey));
+    rules.push(Arc::new(guarded_boolean::GuardProjectionEvaluation));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
     rules.push(Arc::new(EnsureCooperative::new()));

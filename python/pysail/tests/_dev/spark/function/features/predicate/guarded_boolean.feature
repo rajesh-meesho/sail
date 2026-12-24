@@ -18,7 +18,7 @@ Feature: AND and OR guard the expressions on their other side
           (6, 6, '10'), (7, 7, '11'), (8, 8, '12'), (9, 9, '13'), (10, 0, 'x') AS t(i, b, s)
         """
 
-    Scenario Outline: <case>
+    Scenario Outline: a guard over values: <case>
       When query
         """
         SELECT <expr> AS n FROM guarded_values <where>
@@ -28,16 +28,16 @@ Feature: AND and OR guard the expressions on their other side
         | <n> |
 
       Examples:
-        | case                                       | expr                                                   | where                                                                                  | n  |
-        | a filter guards a division with AND        | count(*)                                               | WHERE b <> 0 AND 10 / b > 1                                                            | 9  |
-        | a filter guards a division with OR         | count(*)                                               | WHERE b = 0 OR 10 / b > 1                                                              | 10 |
-        | a CASE condition guards a division         | sum(CASE WHEN b <> 0 AND 10 / b > 1 THEN 1 ELSE 0 END) |                                                                                        | 9  |
-        | an aggregate argument guards a division    | count_if(b <> 0 AND 10 / b > 1)                        |                                                                                        | 9  |
-        | a regular expression guards a cast         | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6                                        | 7  |
-        | a LIKE guards a cast                       | count(*)                                               | WHERE s NOT LIKE 'x%' AND CAST(s AS INT) > 6                                           | 7  |
-        | a regular expression guards a double cast  | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS DOUBLE) > 6                                     | 7  |
-        | a negated guard with OR                    | count(*)                                               | WHERE NOT s RLIKE '^[0-9]+$' OR CAST(s AS INT) > 6                                     | 8  |
-        | guards in a chain                          | count(*)                                               | WHERE i > 0 AND s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AND 10 / b > 0               | 7  |
+        | case                                      | expr                                                   | where                                                                    | n  |
+        | a filter guards a division with AND       | count(*)                                               | WHERE b <> 0 AND 10 / b > 1                                              | 9  |
+        | a filter guards a division with OR        | count(*)                                               | WHERE b = 0 OR 10 / b > 1                                                | 10 |
+        | a CASE condition guards a division        | sum(CASE WHEN b <> 0 AND 10 / b > 1 THEN 1 ELSE 0 END) |                                                                          | 9  |
+        | an aggregate argument guards a division   | count_if(b <> 0 AND 10 / b > 1)                        |                                                                          | 9  |
+        | a regular expression guards a cast        | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6                          | 7  |
+        | a LIKE guards a cast                      | count(*)                                               | WHERE s NOT LIKE 'x%' AND CAST(s AS INT) > 6                             | 7  |
+        | a regular expression guards a double cast | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS DOUBLE) > 6                       | 7  |
+        | a negated guard with OR                   | count(*)                                               | WHERE NOT s RLIKE '^[0-9]+$' OR CAST(s AS INT) > 6                       | 8  |
+        | guards in a chain                         | count(*)                                               | WHERE i > 0 AND s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AND 10 / b > 0 | 7  |
 
     Scenario: a guarded filter in a derived table
       When query
@@ -54,3 +54,47 @@ Feature: AND and OR guard the expressions on their other side
         SELECT count(*) AS n FROM guarded_values WHERE i > 0 AND 10 / b > 0
         """
       Then query error (?i)(DIVIDE_BY_ZERO|division by zero|divide by zero)
+
+  Rule: Guards over a Parquet table with ANSI mode on
+
+    Background:
+      Given config spark.sql.ansi.enabled = true
+      Given variable location for temporary directory guarded_parquet_values
+      Given final statement
+        """
+        DROP TABLE IF EXISTS guarded_parquet_values
+        """
+      Given statement template
+        """
+        CREATE TABLE guarded_parquet_values (i INT, s STRING) USING parquet LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO guarded_parquet_values VALUES
+          (1, '5'), (2, '6'), (3, '7'), (4, '8'), (5, '9'),
+          (6, '10'), (7, '11'), (8, '12'), (9, '13'), (10, 'x')
+        """
+
+    Scenario Outline: a guard over a Parquet table: <case>
+      When query
+        """
+        SELECT <expr> AS n FROM guarded_parquet_values <where>
+        """
+      Then query result
+        | n   |
+        | <n> |
+
+      Examples:
+        | case                                  | expr                                                                                                                      | where                                                                   | n  |
+        | a guard before a cast used twice      | count(*)                                                                                                                  | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AND CAST(s AS INT) < 12 | 5  |
+        | a guard before a cast in BETWEEN      | count(*)                                                                                                                  | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) BETWEEN 7 AND 11            | 5  |
+        | a guarded predicate in two aggregates | count_if(s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6) + sum(CASE WHEN s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 THEN 1 END) |                                                                         | 14 |
+
+    Scenario: a guarded column read from the table
+      When query
+        """
+        SELECT count_if(x) AS n FROM (SELECT s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AS x FROM guarded_parquet_values)
+        """
+      Then query result
+        | n |
+        | 7 |
