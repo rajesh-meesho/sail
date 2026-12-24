@@ -1722,7 +1722,10 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ),
         (
             "add_months",
-            F::custom(|input| interval_arithmetic(input, "months", Operator::Plus)),
+            super::string::with_int_arguments(
+                &[1],
+                F::custom(|input| interval_arithmetic(input, "months", Operator::Plus)),
+            ),
         ),
         (
             "add_days",
