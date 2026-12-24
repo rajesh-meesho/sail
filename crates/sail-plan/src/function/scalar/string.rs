@@ -22,6 +22,7 @@ use regex_syntax::hir::Look;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
+use sail_function::scalar::conversion::legacy_cast_to_integer::LegacyCastToInteger;
 use sail_function::scalar::conversion::to_string::ToUtf8;
 use sail_function::scalar::math::round_double::RoundDouble;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
@@ -53,7 +54,9 @@ use sail_function::scalar::string::to_number::ToNumber;
 use sail_function::scalar::string::upper::UpperFunc;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    FunctionContextInput, ScalarFunction, ScalarFunctionInput, legacy_cast_string_to_number,
+};
 use crate::function::scalar::datetime::date_format;
 use crate::function::scalar::lambda::lambda_with_fresh_parameter;
 
@@ -262,6 +265,65 @@ fn format_conversions(format: &str) -> Vec<FormatConversion> {
     conversions
 }
 
+/// Wraps a function whose arguments at `indexes` Spark takes as INT, such as a position, a length
+/// or a count, so that those arguments are cast to INT as Spark's implicit cast does.
+pub(super) fn with_int_arguments(
+    indexes: &'static [usize],
+    function: ScalarFunction,
+) -> ScalarFunction {
+    Arc::new(move |input: ScalarFunctionInput| {
+        let ScalarFunctionInput {
+            arguments,
+            function_context,
+        } = input;
+        let arguments = arguments
+            .into_iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                if indexes.contains(&index) {
+                    int_argument(arg, &function_context)
+                } else {
+                    Ok(arg)
+                }
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        function(ScalarFunctionInput {
+            arguments,
+            function_context,
+        })
+    })
+}
+
+/// Casts a FLOAT, DOUBLE, DECIMAL or string argument to INT as `CAST(value AS INT)` does. A
+/// number is rounded toward zero. Integer arguments are left as they are.
+fn int_argument(
+    arg: expr::Expr,
+    function_context: &FunctionContextInput,
+) -> PlanResult<expr::Expr> {
+    let ansi_mode = function_context.plan_config.ansi_mode;
+    let from = arg.get_type(function_context.schema)?;
+    Ok(match from {
+        DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..) => {
+            if !ansi_mode && LegacyCastToInteger::applies(&from, &DataType::Int32) {
+                ScalarUDF::new_from_impl(LegacyCastToInteger::new(DataType::Int32)).call(vec![arg])
+            } else {
+                cast(arg, DataType::Int32)
+            }
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View if !ansi_mode => {
+            legacy_cast_string_to_number(arg, &DataType::Int32)
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => cast(arg, DataType::Int32),
+        _ => arg,
+    })
+}
+
 fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
         mut arguments,
@@ -272,35 +334,60 @@ fn substr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .two()
         .map_err(|_| PlanError::invalid("substr requires 2 or 3 arguments"))?;
     let string = cast_to_logical_string_or_try(string, function_context.schema, false)?;
-    // Spark uses 1-based indexing, but treats pos=0 the same as pos=1 (start of string).
-    // For negative positions, Spark counts from the end of the string.
-    // DataFusion follows the SQL standard where pos=0 reduces the effective length by 1,
-    // and pos<0 reduces even more. We convert Spark's semantics to DataFusion's:
-    // - pos > 0: use as-is (1-based from start)
-    // - pos = 0: use 1 (same behavior as pos=1 in Spark)
-    // - pos < 0: use greatest(char_length(str) + pos + 1, 1) (absolute position from end)
-    // For literal positive positions (the common case), we skip the CASE WHEN to keep plans clean.
-    let position = match &position {
-        expr::Expr::Literal(ScalarValue::Int64(Some(n)), _) if *n > 0 => position,
-        expr::Expr::Literal(ScalarValue::Int32(Some(n)), _) if *n > 0 => position,
-        expr::Expr::Literal(ScalarValue::Int64(Some(0)), _)
-        | expr::Expr::Literal(ScalarValue::Int32(Some(0)), _) => lit(1i64),
-        _ => when(position.clone().gt(lit(0i64)), position.clone())
-            .when(position.clone().eq(lit(0i64)), lit(1i64))
-            .otherwise(expr_fn::greatest(vec![
-                cast(expr_fn::char_length(string.clone()), DataType::Int64)
-                    + position.clone()
-                    + lit(1i64),
-                lit(1i64),
-            ]))?,
+    // Spark takes the characters from `start` to `start + length`, both 0-based, where `start` is
+    // `position - 1` for a positive position, 0 for position 0, and counts from the end of the
+    // string for a negative position. Both ends are clamped to the string, so a negative length
+    // or a range before the start of the string gives an empty string. A literal position of 1
+    // or more is passed as it is, and a literal position 0 is the same as 1.
+    let literal_position = match integer_literal(&position) {
+        Some(n) if n > 0 => Some(position.clone()),
+        Some(0) => Some(lit(1i64)),
+        _ => None,
     };
-    let substr_res = match length_opt {
-        Some(length) => expr_fn::substring(string, position, length),
-        None => expr_fn::substr(string, position),
+    let substr_res = match (literal_position, length_opt) {
+        (Some(position), None) => expr_fn::substr(string, position),
+        (Some(position), Some(length)) => {
+            expr_fn::substring(string, position, non_negative(length)?)
+        }
+        (None, length) => {
+            let position = cast(position, DataType::Int64);
+            let start = when(position.clone().gt(lit(0i64)), position.clone() - lit(1i64))
+                .when(position.clone().eq(lit(0i64)), lit(0i64))
+                .otherwise(
+                    cast(expr_fn::char_length(string.clone()), DataType::Int64) + position,
+                )?;
+            let clamped_start = non_negative(start.clone())?;
+            match length {
+                None => expr_fn::substr(string, clamped_start + lit(1i64)),
+                Some(length) => expr_fn::substring(
+                    string,
+                    clamped_start.clone() + lit(1i64),
+                    non_negative(start + cast(length, DataType::Int64) - clamped_start)?,
+                ),
+            }
+        }
     };
     // TODO: Spark client throws "UNEXPECTED EXCEPTION: ArrowInvalid('Unrecognized type: 24')"
     //  when the return type is Utf8View.
     Ok(cast(substr_res, DataType::Utf8))
+}
+
+fn integer_literal(expr: &expr::Expr) -> Option<i64> {
+    match expr {
+        expr::Expr::Literal(ScalarValue::Int64(Some(n)), _) => Some(*n),
+        expr::Expr::Literal(ScalarValue::Int32(Some(n)), _) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+/// The value, or 0 where it is negative. NULL stays NULL. An integer literal that is not negative
+/// is returned as it is, and other values are cast to BIGINT.
+fn non_negative(value: expr::Expr) -> PlanResult<expr::Expr> {
+    if integer_literal(&value).is_some_and(|n| n >= 0) {
+        return Ok(value);
+    }
+    let value = cast(value, DataType::Int64);
+    Ok(when(value.clone().lt(lit(0i64)), lit(0i64)).otherwise(value)?)
 }
 
 fn overlay(mut args: Vec<expr::Expr>) -> PlanResult<expr::Expr> {
@@ -756,13 +843,22 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
             F::udf(JaroWinklerSimilarity::new()),
         ),
         ("lcase", F::custom(lower)),
-        ("left", F::binary(expr_fn::left)),
+        (
+            "left",
+            // Spark gives an empty string for a negative length.
+            with_int_arguments(
+                &[1],
+                F::binary(|string, length| {
+                    non_negative(length).map(|length| expr_fn::left(string, length))
+                }),
+            ),
+        ),
         ("len", F::custom(length)),
         ("length", F::custom(length)),
         ("levenshtein", F::udf(Levenshtein::new())),
         ("locate", F::custom(position)),
         ("lower", F::custom(lower)),
-        ("lpad", F::var_arg(expr_fn::lpad)),
+        ("lpad", with_int_arguments(&[1], F::var_arg(expr_fn::lpad))),
         (
             "ltrim",
             F::custom(trim_function(|args| {
@@ -784,10 +880,22 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("regexp_instr", F::custom(regexp_instr)),
         ("regexp_replace", F::ternary(regexp_replace)),
         ("regexp_substr", F::custom(regexp_substr)),
-        ("repeat", F::binary(expr_fn::repeat)),
+        (
+            "repeat",
+            with_int_arguments(&[1], F::binary(expr_fn::repeat)),
+        ),
         ("replace", F::custom(replace)),
-        ("right", F::binary(expr_fn::right)),
-        ("rpad", F::var_arg(expr_fn::rpad)),
+        (
+            "right",
+            // Spark gives an empty string for a negative length.
+            with_int_arguments(
+                &[1],
+                F::binary(|string, length| {
+                    non_negative(length).map(|length| expr_fn::right(string, length))
+                }),
+            ),
+        ),
+        ("rpad", with_int_arguments(&[1], F::var_arg(expr_fn::rpad))),
         (
             "rtrim",
             F::custom(trim_function(|args| {
@@ -796,13 +904,19 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ),
         ("sentences", F::udf(Sentences::new())),
         ("soundex", F::udf(Soundex::new())),
-        ("space", F::unary(space)),
+        ("space", with_int_arguments(&[0], F::unary(space))),
         ("split", F::udf(Split::new())),
-        ("split_part", F::ternary(expr_fn::split_part)),
+        (
+            "split_part",
+            with_int_arguments(&[2], F::ternary(expr_fn::split_part)),
+        ),
         ("startswith", F::custom(startswith)),
-        ("substr", F::custom(substr)),
-        ("substring", F::custom(substr)),
-        ("substring_index", F::ternary(expr_fn::substr_index)),
+        ("substr", with_int_arguments(&[1, 2], F::custom(substr))),
+        ("substring", with_int_arguments(&[1, 2], F::custom(substr))),
+        (
+            "substring_index",
+            with_int_arguments(&[2], F::ternary(expr_fn::substr_index)),
+        ),
         ("to_base32", F::udf(ToBase32::new())),
         ("to_binary", F::udf(ToBinary::new())),
         ("to_char", F::custom(to_char)),
