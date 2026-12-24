@@ -144,7 +144,7 @@ def test_static_timestamp_partition_uses_session_timezone(spark, partition_table
             f"INSERT INTO {table} VALUES ('old', {kind} '2025-01-11 00:00:00'), ('keep', {kind} '2025-01-12 00:00:00')"
         )
         for literal_type in ("", kind):
-            with _reject_unchanged(spark, table, tmp_path, "invalid timestamp"):
+            with _reject_unchanged(spark, table, tmp_path, "CAST_INVALID_INPUT|invalid timestamp"):
                 spark.sql(
                     f"INSERT OVERWRITE {table} PARTITION (p = {literal_type}'2025-01-10 23:59:60') VALUES ('bad')"
                 )

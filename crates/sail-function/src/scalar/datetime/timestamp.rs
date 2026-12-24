@@ -233,6 +233,8 @@ impl TimestampParser {
         self.formatted_string_to_microseconds_with_zone(value, format, None, is_try)
     }
 
+    /// Spark's cast of a string to TIMESTAMP or TIMESTAMP_NTZ, which gives NULL for a string that
+    /// is not a timestamp if `safe`, or raises `CAST_INVALID_INPUT`.
     fn string_to_microseconds_with_zone(
         &self,
         value: &str,
@@ -242,7 +244,15 @@ impl TimestampParser {
         match self.parse_unformatted_with_zone(value, default_zone) {
             Ok(value) => Ok(Some(value)),
             Err(_error) if safe => Ok(None),
-            Err(error) => Err(error),
+            Err(_error) => {
+                let target = match self {
+                    TimestampParser::Ltz { .. } => "TIMESTAMP",
+                    TimestampParser::Ntz => "TIMESTAMP_NTZ",
+                };
+                exec_err!(
+                    "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+                )
+            }
         }
     }
 

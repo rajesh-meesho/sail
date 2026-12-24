@@ -64,6 +64,21 @@ Feature: CAST expressions
         """
       Then query error CAST_INVALID_INPUT
 
+  Rule: TIMESTAMP cast ANSI behavior
+
+    Scenario Outline: casting a malformed string to <type> fails when ANSI mode is enabled
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT CAST('not-a-timestamp' AS <type>) AS result
+        """
+      Then query error CAST_INVALID_INPUT
+
+      Examples:
+        | type          |
+        | TIMESTAMP     |
+        | TIMESTAMP_NTZ |
+
   @function(nullability)
   Rule: Output schema
 
