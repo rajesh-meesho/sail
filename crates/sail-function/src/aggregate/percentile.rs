@@ -34,12 +34,16 @@ use sail_common_datafusion::literal::LiteralValue;
 #[derive(PartialEq, Eq, Hash)]
 pub struct Percentile {
     signature: Signature,
+    /// Whether the values are ordered from the largest, as for `percentile_cont` with
+    /// `ORDER BY ... DESC`.
+    reverse: bool,
 }
 
 impl Debug for Percentile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Percentile")
             .field("signature", &self.signature)
+            .field("reverse", &self.reverse)
             .finish()
     }
 }
@@ -52,8 +56,13 @@ impl Default for Percentile {
 
 impl Percentile {
     pub fn new() -> Self {
+        Self::with_reverse(false)
+    }
+
+    pub fn with_reverse(reverse: bool) -> Self {
         Self {
             signature: Signature::variadic_any(Volatility::Immutable),
+            reverse,
         }
     }
 }
@@ -131,20 +140,19 @@ impl AggregateUDFImpl for Percentile {
         }
         let distinct = acc_args.is_distinct;
         match data_type {
-            DataType::Interval(_) | DataType::Duration(_) => {
-                Ok(Box::new(PercentileAccumulator::new(
+            DataType::Interval(_) | DataType::Duration(_) => Ok(Box::new(
+                PercentileAccumulator::new(
                     IntervalInput { data_type },
                     percentiles,
                     array,
                     distinct,
-                )))
-            }
-            _ => Ok(Box::new(PercentileAccumulator::new(
-                DoubleInput,
-                percentiles,
-                array,
-                distinct,
-            ))),
+                )
+                .reversed(self.reverse),
+            )),
+            _ => Ok(Box::new(
+                PercentileAccumulator::new(DoubleInput, percentiles, array, distinct)
+                    .reversed(self.reverse),
+            )),
         }
     }
 
@@ -341,6 +349,8 @@ struct PercentileAccumulator<I: Input> {
     counts: HashMap<I::Key, u64>,
     /// With DISTINCT, the distinct pairs of a value and a frequency, which Spark counts once each.
     distinct: Option<HashSet<(I::Key, u64)>>,
+    /// Whether the positions are counted from the largest value.
+    reverse: bool,
 }
 
 impl<I: Input> PercentileAccumulator<I> {
@@ -351,7 +361,12 @@ impl<I: Input> PercentileAccumulator<I> {
             array,
             counts: HashMap::new(),
             distinct: distinct.then(HashSet::new),
+            reverse: false,
         }
+    }
+
+    fn reversed(self, reverse: bool) -> Self {
+        Self { reverse, ..self }
     }
 
     /// The value and frequency of each row that counts: a row whose value or frequency is NULL,
@@ -451,6 +466,9 @@ impl<I: Input> Accumulator for PercentileAccumulator<I> {
             return ScalarValue::try_from(&self.output_type());
         }
         entries.sort_unstable_by_key(|(key, _)| *key);
+        if self.reverse {
+            entries.reverse();
+        }
         let results = spark_percentiles(&entries, &self.percentiles, |key| self.input.to_f64(key))
             .into_iter()
             .map(|value| self.input.output(value))
@@ -527,8 +545,8 @@ fn single_list(values: ArrayRef) -> ScalarValue {
     )))
 }
 
-/// The percentiles of sorted values with their counts, as Spark computes them: the value at the
-/// position `(n - 1) * percentile`, or between two values, a linear interpolation of them.
+/// The percentiles of ordered values with their counts, as Spark 4 computes them: the value at
+/// the position `(n - 1) * percentile`, or between two values, `lower + fraction * (higher - lower)`.
 fn spark_percentiles<K: Copy + Eq>(
     entries: &[(K, u64)],
     percentiles: &[f64],
@@ -558,7 +576,8 @@ fn spark_percentiles<K: Copy + Eq>(
             if lower_key == higher_key {
                 return to_f64(lower_key);
             }
-            (higher - position) * to_f64(lower_key) + (position - lower) * to_f64(higher_key)
+            let lower_value = to_f64(lower_key);
+            lower_value + (position - lower) * (to_f64(higher_key) - lower_value)
         })
         .collect()
 }
