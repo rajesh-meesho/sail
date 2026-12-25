@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -13,6 +12,7 @@ use datafusion_expr::{
     Aggregate, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
     Projection, SubqueryAlias,
 };
+use sail_common_datafusion::data_type::contains_float;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 
 /// Simplifies deduplication and removes duplicate-only grouping beneath MIN/MAX.
@@ -391,25 +391,6 @@ fn repeatable_scalar(expr: &Expr) -> bool {
     .is_ok_and(|unsafe_expression| !unsafe_expression)
 }
 
-fn contains_float(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => contains_float(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|field| contains_float(field.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| contains_float(field.data_type())),
-        DataType::Dictionary(_, value) => contains_float(value),
-        DataType::RunEndEncoded(_, value) => contains_float(value.data_type()),
-        _ => false,
-    }
-}
-
 fn same_fields(left: &DFSchema, right: &DFSchema) -> bool {
     left.iter().eq(right.iter()) && left.metadata() == right.metadata()
 }
@@ -418,7 +399,7 @@ fn same_fields(left: &DFSchema, right: &DFSchema) -> bool {
 mod tests {
     use std::collections::HashMap;
 
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::datasource::provider_as_source;
     use datafusion::functions::crypto::expr_fn::sha256;

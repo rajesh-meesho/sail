@@ -26,6 +26,7 @@ pub mod schema_pivot;
 pub mod seeded_random;
 pub mod shared_cte;
 pub mod show_string;
+pub mod skippable_reduce;
 pub mod spark_partition_id;
 pub mod streaming;
 pub mod tail;

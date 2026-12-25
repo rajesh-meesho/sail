@@ -108,6 +108,7 @@ message ExtendedPhysicalPlanNode {
     HashJoinFallbackExecNode hash_join_fallback = 91;
     HashJoinFallbackInputExecNode hash_join_fallback_input = 92;
     GroupingSetExpandExecNode grouping_set_expand = 93;
+    SkippableReduceExecNode skippable_reduce = 94;
   }
 }
 
@@ -1380,6 +1381,10 @@ message HashJoinFallbackExecNode {
 }
 
 message HashJoinFallbackInputExecNode {
+  bytes input = 1;
+}
+
+message SkippableReduceExecNode {
   bytes input = 1;
 }
 

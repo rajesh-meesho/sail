@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::expressions::{CaseExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{CaseExpr, Column, Literal};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
@@ -18,6 +18,7 @@ use datafusion_expr::Aggregate;
 use sail_physical_plan::grouping_set_expand::GroupingSetExpandExec;
 
 use crate::PhysicalOptimizerRule;
+use crate::aggregate_merge::merges_exactly;
 use crate::guarded_boolean::guard_expr;
 
 /// The prefix of the names of the aggregate arguments and filters that the rule computes in a
@@ -96,40 +97,6 @@ fn is_partial_with_grouping_sets(aggregate: &AggregateExec) -> bool {
             .all(|expr| expr.order_bys().is_empty())
 }
 
-/// The aggregate functions whose states merge to the same result whichever rows each state
-/// covers, provided that the states hold no floating-point values.
-const EXACT_MERGE_FUNCTIONS: &[&str] = &[
-    "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "bit_and", "bit_or", "bit_xor",
-];
-
-/// The aggregate functions whose states merge exactly for any type, since the merge picks one
-/// of the values.
-const SELECTING_FUNCTIONS: &[&str] = &["min", "max"];
-
-/// Returns whether the aggregate is `avg` of an integer of at most 32 bits cast to a double.
-/// The sum in its state then holds whole numbers, which a double adds exactly in any order
-/// while the sum stays within 2^53.
-fn is_average_of_small_integers(expr: &AggregateFunctionExpr, schema: &Schema) -> Result<bool> {
-    let arguments = expr.expressions();
-    let [argument] = arguments.as_slice() else {
-        return Ok(false);
-    };
-    let Some(cast) = argument.downcast_ref::<CastExpr>() else {
-        return Ok(false);
-    };
-    Ok(expr.fun().name() == "avg"
-        && *cast.cast_type() == DataType::Float64
-        && matches!(
-            cast.expr().data_type(schema)?,
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-        ))
-}
-
 /// Aggregates a partial aggregate with grouping sets at the set that holds the keys of all the
 /// other sets, as ROLLUP and CUBE have, writes the partial states once per set with
 /// [`GroupingSetExpandExec`], and merges the states per set with a `PartialReduce` aggregate.
@@ -152,18 +119,7 @@ fn aggregate_finest_set_first(aggregate: &AggregateExec) -> Result<Option<Arc<dy
     }
     let input_schema = aggregate.input_schema();
     for expr in aggregate.aggr_expr() {
-        let name = expr.fun().name();
-        if expr.is_distinct() || !EXACT_MERGE_FUNCTIONS.contains(&name) {
-            return Ok(None);
-        }
-        let float_state = expr
-            .state_fields()?
-            .iter()
-            .any(|field| field.data_type().is_floating());
-        if float_state
-            && !SELECTING_FUNCTIONS.contains(&name)
-            && !is_average_of_small_integers(expr, &input_schema)?
-        {
+        if !merges_exactly(expr, &input_schema)? {
             return Ok(None);
         }
     }
@@ -440,7 +396,7 @@ mod tests {
     use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
     use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::AggregateUDF;
-    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, lit};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::SessionContext;

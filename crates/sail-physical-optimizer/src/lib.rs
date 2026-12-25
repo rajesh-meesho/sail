@@ -19,6 +19,7 @@ use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
 use datafusion::physical_optimizer::topk_repartition::TopKRepartition;
 use datafusion::physical_optimizer::update_aggr_exprs::OptimizeAggregateOrder;
 
+use crate::aggregate_before_join::AggregateBeforeJoin;
 use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
@@ -44,6 +45,8 @@ use crate::struct_field_pushdown::PushDownStructFieldAccess;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
 
+mod aggregate_before_join;
+mod aggregate_merge;
 mod barrier;
 mod collect_left;
 mod correlation_cast;
@@ -123,6 +126,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(TopKRepartition::new()));
     // Runs once the hash repartitioning below the final operator exists.
     rules.push(Arc::new(PartialFirstRowPerKey));
+    // Runs before the dynamic join filters are pushed down, so that the filter of the join
+    // above an added aggregate reaches the scan below it.
+    rules.push(Arc::new(AggregateBeforeJoin));
     // Runs before the projection pushdown below, which can move the projection that it adds
     // below the expansion into the scan.
     rules.push(Arc::new(ExpandPartialGroupingSets));

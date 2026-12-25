@@ -18,6 +18,27 @@ use serde_json::json;
 
 use crate::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
+/// Returns whether values of the data type hold floating-point numbers at any depth.
+pub fn contains_float(data_type: &adt::DataType) -> bool {
+    use adt::DataType;
+    match data_type {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_float(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_float(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_float(field.data_type())),
+        DataType::Dictionary(_, value) => contains_float(value),
+        DataType::RunEndEncoded(_, value) => contains_float(value.data_type()),
+        _ => false,
+    }
+}
+
 /// Returns whether the data type is a dictionary or has a dictionary at any depth.
 ///
 /// Arrays of such a type cannot always be combined into one array: each array
