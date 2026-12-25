@@ -23,6 +23,7 @@ pub mod product;
 pub mod regr;
 pub mod schema_of_variant_agg;
 pub mod skewness;
+pub mod sliding_frame;
 pub mod theta_sketch;
 pub mod try_avg;
 pub mod utils;

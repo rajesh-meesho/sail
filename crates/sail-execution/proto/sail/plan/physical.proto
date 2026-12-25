@@ -430,7 +430,13 @@ message ExtendedAggregateUdf {
     LastValueUdaf last_value = 8;
     CountMinSketchUdaf count_min_sketch = 9;
     HllSketchAggUdaf hll_sketch_agg = 10;
+    SlidingFrameUdaf sliding_frame = 11;
   }
+}
+
+message SlidingFrameUdaf {
+  string name = 1;
+  bytes inner = 2;
 }
 
 message PercentileDiscUdaf {

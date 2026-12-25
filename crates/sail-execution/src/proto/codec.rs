@@ -179,6 +179,7 @@ use sail_function::aggregate::product::Product;
 use sail_function::aggregate::regr::{Regr, RegrType};
 use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
+use sail_function::aggregate::sliding_frame::SlidingFrameAggregate;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
@@ -6324,6 +6325,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(AggregateUDF::from(udaf)))
             }
+            Some(UdafKind::SlidingFrame(r#gen::SlidingFrameUdaf { name, inner })) => {
+                let inner = self.try_decode_udaf(&name, &inner)?;
+                Ok(Arc::new(AggregateUDF::from(SlidingFrameAggregate::new(
+                    inner,
+                ))))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
@@ -6447,6 +6454,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<HllSketchAgg>() {
             UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf {
                 lg_config_k: func.lg_config_k().map(u32::from),
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SlidingFrameAggregate>() {
+            let mut inner = vec![];
+            self.try_encode_udaf(func.inner(), &mut inner)?;
+            UdafKind::SlidingFrame(r#gen::SlidingFrameUdaf {
+                name: func.inner().name().to_string(),
+                inner,
             })
         } else {
             return Ok(());
@@ -8616,6 +8630,28 @@ mod tests {
         let decoded = round_trip_udaf(AggregateUDF::from(ApproxPercentileCont::new()))?;
         assert!(decoded.inner().is::<ApproxPercentileCont>());
         assert_eq!(decoded.name(), "percentile_approx");
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_sliding_frame_udafs() -> Result<()> {
+        use datafusion::functions_aggregate::median::median_udaf;
+
+        let decoded = round_trip_udaf(AggregateUDF::from(SlidingFrameAggregate::new(Arc::new(
+            AggregateUDF::from(ApproxPercentileCont::new()),
+        ))))?;
+        let Some(func) = decoded.inner().downcast_ref::<SlidingFrameAggregate>() else {
+            return plan_err!("expected a sliding frame aggregate");
+        };
+        assert!(func.inner().inner().is::<ApproxPercentileCont>());
+        assert_eq!(decoded.name(), "percentile_approx");
+        let decoded = round_trip_udaf(AggregateUDF::from(SlidingFrameAggregate::new(
+            median_udaf(),
+        )))?;
+        let Some(func) = decoded.inner().downcast_ref::<SlidingFrameAggregate>() else {
+            return plan_err!("expected a sliding frame aggregate");
+        };
+        assert_eq!(func.inner().name(), "median");
         Ok(())
     }
 
