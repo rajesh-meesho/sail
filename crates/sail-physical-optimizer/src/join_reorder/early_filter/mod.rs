@@ -208,6 +208,7 @@ fn union(
             keys,
             rows,
             scan_rows,
+            min_target_rows: 0,
             null_equality: candidate.null_equality,
         };
         return Ok(Some((candidate.columns.clone(), restriction)));
@@ -253,23 +254,6 @@ fn visit(
         // A semi join only requires its output side to have matches in the other
         // side. Filtering the non-output side by its own matches is redundant too.
         let source = &children[source_side];
-        let Some(scan_rows) = filtered_scan_rows(source, false)? else {
-            continue;
-        };
-        // Each reduction executes the source independently. A small filtered
-        // result bounds the hash table, but does not make a large scan cheap.
-        // TODO: This also caps the dimension itself. TPC-DS `item` exceeds the default
-        //   (131072 rows) from SF100, which disables the `item` reductions of q64 there.
-        let max_rows = config.optimizer.hash_join_single_partition_threshold_rows;
-        if scan_rows > max_rows {
-            continue;
-        }
-        let Some(rows) = row_count(source)? else {
-            continue;
-        };
-        if rows > max_rows {
-            continue;
-        }
         let mut source_keys = Vec::new();
         let mut target_keys = Vec::new();
         for (left, right) in join.on() {
@@ -290,16 +274,35 @@ fn visit(
         if source_keys.is_empty() {
             continue;
         }
+        let Some(KeySource {
+            plan: key_source,
+            keys: source_keys,
+            scan_rows,
+        }) = filtered_key_source(source, &source_keys)?
+        else {
+            continue;
+        };
+        let Some(rows) = row_count(&key_source)? else {
+            continue;
+        };
+        // Each reduction executes the source independently. A small filtered result
+        // bounds the hash table, but does not make a large scan cheap, so a source beyond
+        // the limit only restricts a target with ten times its rows.
+        let max_rows = config.optimizer.hash_join_single_partition_threshold_rows;
+        let min_target_rows = if scan_rows > max_rows || rows > max_rows {
+            scan_rows.max(rows).saturating_mul(10)
+        } else {
+            0
+        };
         let expr: Vec<_> = source_keys
             .iter()
             .enumerate()
             .map(|(i, &index)| ProjectionExpr {
-                expr: column(source, index),
+                expr: column(&key_source, index),
                 alias: format!("__early_join_key_{i}"),
             })
             .collect();
-        let keys: Arc<dyn ExecutionPlan> =
-            Arc::new(ProjectionExec::try_new(expr, Arc::clone(source))?);
+        let keys: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(expr, key_source)?);
         if !can_collect(&keys, rows, config)? {
             continue;
         }
@@ -307,6 +310,7 @@ fn visit(
             keys,
             rows,
             scan_rows,
+            min_target_rows,
             null_equality: join.null_equality(),
         };
         children[1 - source_side] = push(
@@ -368,10 +372,90 @@ fn filtered_scan_rows(plan: &Arc<dyn ExecutionPlan>, filtered: bool) -> Result<O
     Ok(config.statistics().num_rows.get_value().copied())
 }
 
+/// A filtered file scan with its filters and projections, the columns of some keys in it,
+/// and its row count before filtering.
+struct KeySource {
+    plan: Arc<dyn ExecutionPlan>,
+    keys: Vec<usize>,
+    scan_rows: usize,
+}
+
+/// Follows the `keys` of `plan` to a filtered file scan whose values of the keys include
+/// those of every row of `plan`: through column projections and filters, and through inner
+/// and semi joins that compare their keys with `=`, to either input that the join keys tie
+/// the keys to. Among several scans, the one with the fewest rows before filtering is taken.
+fn filtered_key_source(plan: &Arc<dyn ExecutionPlan>, keys: &[usize]) -> Result<Option<KeySource>> {
+    if let Some(scan_rows) = filtered_scan_rows(plan, false)? {
+        return Ok(Some(KeySource {
+            plan: Arc::clone(plan),
+            keys: keys.to_vec(),
+            scan_rows,
+        }));
+    }
+    if plan.fetch().is_some() {
+        return Ok(None);
+    }
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let mapped = keys
+            .iter()
+            .map(|&i| {
+                projection
+                    .expr()
+                    .get(i)?
+                    .expr
+                    .downcast_ref::<Column>()
+                    .map(Column::index)
+            })
+            .collect::<Option<Vec<_>>>();
+        return match mapped {
+            Some(mapped) => filtered_key_source(projection.input(), &mapped),
+            None => Ok(None),
+        };
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        if volatile(filter.predicate())? {
+            return Ok(None);
+        }
+        let mapped = keys
+            .iter()
+            .map(|&i| filter.projection().as_ref().map_or(i, |p| p[i]))
+            .collect::<Vec<_>>();
+        return filtered_key_source(filter.input(), &mapped);
+    }
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && matches!(
+            join.join_type(),
+            JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+        )
+        && join.null_equality() == NullEquality::NullEqualsNothing
+        && !join.null_aware
+    {
+        let mut found: Option<KeySource> = None;
+        for (side, keys) in join_input_keys(join, keys).into_iter().enumerate() {
+            let Some(keys) = keys else {
+                continue;
+            };
+            let input = if side == 0 { join.left() } else { join.right() };
+            if let Some(candidate) = filtered_key_source(input, &keys)?
+                && found
+                    .as_ref()
+                    .is_none_or(|found| candidate.scan_rows < found.scan_rows)
+            {
+                found = Some(candidate);
+            }
+        }
+        return Ok(found);
+    }
+    Ok(None)
+}
+
 struct Restriction {
     keys: Arc<dyn ExecutionPlan>,
     rows: usize,
     scan_rows: usize,
+    /// The fewest rows that a target needs for the reduction; zero when the source is
+    /// within the limits of a collected join input.
+    min_target_rows: usize,
     null_equality: NullEquality,
 }
 
@@ -502,6 +586,7 @@ fn push(
     } else if plan.is::<DataSourceExec>() {
         return insert(plan, keys, restriction, downstream_work, context);
     } else if let Some(scan) = plan.downcast_ref::<SharedCteScanExec>()
+        && restriction.min_target_rows == 0
         && !restriction.keys.exists(reads_scalar_subquery)?
     {
         // The plan of a shared CTE is not in the place of its references, so the keys
@@ -780,6 +865,7 @@ mod tests {
             keys: Arc::clone(&keys),
             rows: 1,
             scan_rows: 1,
+            min_target_rows: 0,
             null_equality: NullEquality::NullEqualsNull,
         };
         let options = super::super::JoinReorderOptions::default();
@@ -895,6 +981,122 @@ mod tests {
             ],
             aggregate,
         )?))
+    }
+
+    /// Returns a join of `source_join_type` of the rows of a file of `fact_rows` rows with
+    /// the rows of a file of `part_rows` rows whose value is less than 10, on their keys,
+    /// joined on the keys with the rows of another file of `fact_rows` rows grouped by key.
+    fn key_source_in_a_join(
+        source_join_type: JoinType,
+        part_rows: usize,
+        fact_rows: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use datafusion::common::ScalarValue;
+        use datafusion::physical_expr::expressions::Literal;
+
+        let range = (0, part_rows as i64 - 1);
+        let parts = file_scan(part_rows, range);
+        let predicate = Arc::new(BinaryExpr::new(
+            column(&parts, 1),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+        ));
+        let parts: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, parts)?);
+        let lines = file_scan(fact_rows, range);
+        let source: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            Arc::clone(&lines),
+            Arc::clone(&parts),
+            vec![(column(&lines, 0), column(&parts, 0))],
+            None,
+            &source_join_type,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let facts = file_scan(fact_rows, range);
+        let target: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(column(&facts, 0), "key".to_string())]),
+            vec![],
+            vec![],
+            Arc::clone(&facts),
+            facts.schema(),
+        )?);
+        Ok(Arc::new(HashJoinExec::try_new(
+            Arc::clone(&source),
+            Arc::clone(&target),
+            vec![(column(&source, 0), column(&target, 0))],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?))
+    }
+
+    fn reduce(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut config = ConfigOptions::default();
+        config.optimizer.hash_join_single_partition_threshold = 10 * 1024 * 1024;
+        let options = super::super::JoinReorderOptions::default();
+        let mut context = Context {
+            remaining: MAX_REDUCTIONS,
+            options: &options,
+        };
+        visit(plan, &config, &mut context)
+    }
+
+    /// Returns the build sides of the semi joins that the rule adds.
+    fn reduction_keys(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
+        let mut keys = vec![];
+        plan.apply(|plan| {
+            if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+                && join.join_type() == &JoinType::RightSemi
+                && join.left().schema().field(0).name() == "__early_join_key_0"
+            {
+                keys.push(Arc::clone(join.left()));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(keys)
+    }
+
+    #[test]
+    fn the_keys_of_a_filtered_scan_in_an_inner_join_restrict_an_aggregate() -> Result<()> {
+        // Both the scan within the limits and the one beyond them, below a target with
+        // ten times its rows, restrict the aggregate with their own keys. A semi join
+        // leads to the filtered scan from either side.
+        for (join_type, parts, facts) in [
+            (JoinType::Inner, 100_000, 1_000_000),
+            (JoinType::Inner, 2_000_000, 60_000_000),
+            (JoinType::LeftSemi, 100_000, 1_000_000),
+            (JoinType::RightSemi, 100_000, 1_000_000),
+        ] {
+            let plan = reduce(key_source_in_a_join(join_type, parts, facts)?)?;
+            let keys = reduction_keys(&plan)?;
+            let [keys] = keys.as_slice() else {
+                return internal_err!("expected one reduction, got {}", keys.len());
+            };
+            assert_eq!(count::<HashJoinExec>(keys)?, 0);
+            assert_eq!(count::<FilterExec>(keys)?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_keys_of_a_join_are_not_followed_through_other_joins_or_to_large_scans() -> Result<()> {
+        // The rows of a left join keep keys that the filtered input does not have.
+        let plan = reduce(key_source_in_a_join(JoinType::Left, 100_000, 1_000_000)?)?;
+        assert!(reduction_keys(&plan)?.is_empty());
+        // A scan beyond the limits needs a target with ten times its rows.
+        let plan = reduce(key_source_in_a_join(
+            JoinType::Inner,
+            2_000_000,
+            10_000_000,
+        )?)?;
+        assert!(reduction_keys(&plan)?.is_empty());
+        Ok(())
     }
 
     fn count<T: ExecutionPlan>(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {
