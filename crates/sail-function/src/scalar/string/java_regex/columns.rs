@@ -2,6 +2,8 @@
 
 //! Access to the string and pattern arguments of the regular expression functions.
 
+use std::sync::Arc;
+
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, exec_err};
@@ -39,11 +41,13 @@ impl<'a> Strings<'a> {
     }
 }
 
-/// The expressions of a pattern argument: one compiled for a scalar pattern, or one per
-/// distinct pattern of a column, compiled when first seen in the batch.
+/// The expressions of a pattern argument: one for a scalar pattern, with match caches of its
+/// own, or one per distinct pattern of a column, shared with other threads. A pattern is
+/// compiled when a row first needs it, so an invalid pattern raises only for rows whose other
+/// arguments are not null, as in Spark.
 pub(crate) enum Patterns<'a> {
-    Scalar(Option<JavaRegex>),
-    Column(Strings<'a>, StrMemo<'a, JavaRegex>),
+    Scalar(Option<&'a str>, Option<Arc<JavaRegex>>),
+    Column(Strings<'a>, StrMemo<'a, Arc<JavaRegex>>),
 }
 
 impl<'a> Patterns<'a> {
@@ -52,10 +56,8 @@ impl<'a> Patterns<'a> {
             ColumnarValue::Scalar(scalar) => match scalar {
                 ScalarValue::Utf8(pattern)
                 | ScalarValue::LargeUtf8(pattern)
-                | ScalarValue::Utf8View(pattern) => Ok(Self::Scalar(
-                    pattern.as_deref().map(JavaRegex::new).transpose()?,
-                )),
-                ScalarValue::Null => Ok(Self::Scalar(None)),
+                | ScalarValue::Utf8View(pattern) => Ok(Self::Scalar(pattern.as_deref(), None)),
+                ScalarValue::Null => Ok(Self::Scalar(None, None)),
                 other => exec_err!("expected a string pattern, got {}", other.data_type()),
             },
             ColumnarValue::Array(array) => {
@@ -67,11 +69,17 @@ impl<'a> Patterns<'a> {
     /// The expression for a row, or `None` for a null pattern.
     pub(crate) fn get(&mut self, index: usize) -> Result<Option<&JavaRegex>> {
         match self {
-            Self::Scalar(regex) => Ok(regex.as_ref()),
+            Self::Scalar(None, _) => Ok(None),
+            Self::Scalar(Some(pattern), regex) => {
+                if regex.is_none() {
+                    *regex = Some(JavaRegex::owned(pattern)?);
+                }
+                Ok(regex.as_deref())
+            }
             Self::Column(patterns, memo) => match patterns.get(index) {
                 Some(pattern) => memo
-                    .get_or_try_insert_ref(pattern, JavaRegex::new)
-                    .map(Some),
+                    .get_or_try_insert_ref(pattern, JavaRegex::shared)
+                    .map(|regex| Some(regex.as_ref())),
                 None => Ok(None),
             },
         }

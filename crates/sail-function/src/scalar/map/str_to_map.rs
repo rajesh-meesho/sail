@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
@@ -17,7 +18,8 @@ use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
 use crate::scalar::map::utils::{
     map_from_keys_values_offsets_nulls, map_type_from_key_value_types,
 };
-use crate::scalar::string::split::{Split, parse_regex, split_to_array};
+use crate::scalar::string::memo::StrMemo;
+use crate::scalar::string::split::{Split, owned_regex, parse_regex, split_to_array};
 
 /// Spark-compatible `str_to_map` expression
 /// <https://spark.apache.org/docs/latest/api/sql/index.html#str_to_map>
@@ -119,37 +121,50 @@ fn str_to_map_inner(args: &[ArrayRef], last_value_wins: bool) -> Result<ArrayRef
         (Some(pair_strs), Some(key_value_delim_strs)) => {
             let pair_offsets = pair_lists.offsets().as_ref();
             let result_row_cnt = pair_offsets.last().cloned().unwrap_or(0) as usize;
+            let row_cnt = pair_offsets.len() - 1;
             let mut keys = Vec::with_capacity(result_row_cnt);
             let mut values = Vec::with_capacity(result_row_cnt);
+            let mut lengths = Vec::with_capacity(row_cnt);
+            let mut valid = Vec::with_capacity(row_cnt);
 
-            let key_value_delim_scalar = (key_value_delim_strs.len() == 1
-                && key_value_delim_strs.is_valid(0))
-            .then(|| parse_regex(key_value_delim_strs.value(0)))
-            .transpose()?;
-
-            for rn in 0..pair_offsets.len() - 1 {
-                if pair_lists.is_null(rn) {
+            // A scalar delimiter is a one-row array, compiled when a row first needs it.
+            let scalar_delim = key_value_delim_strs.len() == 1;
+            let mut key_value_delim_scalar = None;
+            let mut regex_memo = StrMemo::new();
+            for rn in 0..row_cnt {
+                let delim_rn = if scalar_delim { 0 } else { rn };
+                // As in Spark, a null text or delimiter gives a null map.
+                if pair_lists.is_null(rn) || key_value_delim_strs.is_null(delim_rn) {
+                    lengths.push(0);
+                    valid.push(false);
                     continue;
                 }
-                let key_value_delim = key_value_delim_scalar.as_ref().map_or_else(
-                    || parse_regex(key_value_delim_strs.value(rn)),
-                    |delim| Ok(delim.clone()),
+                if scalar_delim && key_value_delim_scalar.is_none() {
+                    key_value_delim_scalar = Some(owned_regex(key_value_delim_strs.value(0))?);
+                }
+                let key_value_delim = regex_memo.resolve(
+                    key_value_delim_scalar.as_ref(),
+                    || key_value_delim_strs.value(rn),
+                    parse_regex,
                 )?;
-
                 for pair_rn in pair_offsets[rn]..pair_offsets[rn + 1] {
                     let pair = pair_strs.value(pair_rn as usize);
-                    let key_value = split_to_array(pair, &key_value_delim, 2)?;
+                    let key_value = split_to_array(pair, key_value_delim, 2)?;
                     keys.push(key_value.first().cloned().flatten());
                     values.push(key_value.get(1).cloned().flatten());
                 }
+                lengths.push((pair_offsets[rn + 1] - pair_offsets[rn]) as usize);
+                valid.push(true);
             }
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            let nulls = Some(NullBuffer::from(valid));
 
             let create_list_array = |values: Vec<Option<String>>, name: &str, nullable: bool| {
                 Arc::new(ListArray::new(
                     Arc::new(Field::new(name, DataType::Utf8, nullable)),
-                    pair_lists.offsets().clone(),
+                    offsets.clone(),
                     Arc::new(StringArray::from_iter(values)),
-                    pair_lists.nulls().cloned(),
+                    nulls.clone(),
                 ))
             };
 

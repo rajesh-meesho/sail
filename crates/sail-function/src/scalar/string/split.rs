@@ -136,9 +136,8 @@ where
 
     match (values.as_ref(), format.as_ref(), limit.as_ref()) {
         (Some(values), Some(format), Some(limit)) => {
-            let format_scalar_opt = (format.len() == 1 && format.is_valid(0))
-                .then(|| parse_regex(format.value(0)))
-                .transpose()?;
+            // A scalar pattern is compiled when a row first needs it.
+            let mut format_scalar_opt = None;
             let limit_scalar_opt = (limit.len() == 1 && limit.is_valid(0)).then(|| limit.value(0));
             let is_format_null = format.len() == 1 && format.is_null(0);
             let is_limit_null = limit.len() == 1 && limit.is_null(0);
@@ -156,6 +155,9 @@ where
                 {
                     builder.append_null();
                 } else {
+                    if format.len() == 1 && format_scalar_opt.is_none() {
+                        format_scalar_opt = Some(owned_regex(format.value(0))?);
+                    }
                     let format_regex = regex_memo.resolve(
                         format_scalar_opt.as_ref(),
                         || format.value(i),
@@ -178,8 +180,13 @@ where
     }
 }
 
-pub fn parse_regex(format: &str) -> Result<JavaRegex> {
-    JavaRegex::new(format).map_err(|e| generic_exec_err(Split::NAME, &e.to_string()))
+pub fn parse_regex(format: &str) -> Result<Arc<JavaRegex>> {
+    JavaRegex::shared(format).map_err(|e| generic_exec_err(Split::NAME, &e.to_string()))
+}
+
+/// The expression for a scalar pattern, with match caches of its own.
+pub fn owned_regex(format: &str) -> Result<Arc<JavaRegex>> {
+    JavaRegex::owned(format).map_err(|e| generic_exec_err(Split::NAME, &e.to_string()))
 }
 
 /// Splits a string as Spark does: on a Java regular expression, with Java's rules for empty

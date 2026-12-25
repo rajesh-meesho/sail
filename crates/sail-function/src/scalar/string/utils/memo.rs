@@ -5,12 +5,11 @@ use std::collections::hash_map::Entry;
 
 use datafusion_common::Result;
 
-/// Cap on memoized entries. A compiled `Regex` holds roughly 75 KiB once
-/// used, so memoizing a whole batch of unique patterns would pin hundreds of
-/// MiB until the batch ends; past the cap, values are computed per call. The
-/// design target (a handful of distinct patterns per batch) stays far below
-/// this.
-const MAX_DISTINCT: usize = 128;
+/// Cap on memoized entries. Past the cap, values are computed per call, so a
+/// batch of mostly distinct keys does not keep a value for each. Regular
+/// expressions are memoized as references into the cache of
+/// `JavaRegex::shared`.
+const MAX_DISTINCT: usize = 512;
 
 /// Per-batch memoization of an expensive `&str -> T` computation (a compiled
 /// regex, a parsed interval). Keys borrow from the input, so a cache lives one

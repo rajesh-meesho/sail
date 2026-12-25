@@ -33,6 +33,14 @@ pub(super) struct Translation {
     pub plain: String,
     /// The pattern with anchors spelled out with look-around, when it differs from `plain`.
     pub exact: Option<String>,
+    /// The pattern without the anchors of `exact`, which matches wherever `exact` matches,
+    /// when `exact` is set and `plain` needs no fancy-regex.
+    pub loose: Option<String>,
+    /// For a pattern `^P.*$` without MULTILINE, DOTALL or UNIX_LINES and with no other
+    /// anchor that depends on the haystack: `P` as `plain` writes it. Where `P` matches and no
+    /// line terminator follows its match, the whole pattern matches the whole input with the
+    /// groups of `P`.
+    pub prefix: Option<String>,
     /// Whether `plain` uses constructs that only fancy-regex supports.
     pub fancy: bool,
     pub anchors: Anchors,
@@ -53,24 +61,61 @@ pub(super) fn translate(pattern: &str) -> Result<Translation, String> {
         anchors: Anchors::default(),
         groups: 0,
         names: vec![],
+        references: vec![],
+        loose: String::new(),
+        top_atoms: 0,
+        top_alternation: false,
+        anchored_start: false,
+        tail: Tail::Other,
     };
     translator.alternation(0)?;
     if translator.pos < translator.chars.len() {
         return Err("Unmatched closing ')'".to_string());
     }
     let Translator {
-        plain,
-        exact,
+        mut plain,
+        mut exact,
+        mut loose,
         fancy,
         anchors,
         groups,
         names,
+        references,
+        top_alternation,
+        anchored_start,
+        tail,
         ..
     } = translator;
+    let mut prefix = match tail {
+        Tail::DotStarEnd(start)
+            if anchored_start
+                && !top_alternation
+                && !fancy
+                && !anchors.word
+                && !anchors.line_start
+                && !anchors.line_end =>
+        {
+            Some(plain[..start].to_string())
+        }
+        _ => None,
+    };
+    // Java reads a back-reference to a group the pattern does not have as one that never
+    // matches; the engines reject it.
+    for reference in references.iter().filter(|r| r.group > groups) {
+        for text in [&mut plain, &mut exact, &mut loose]
+            .into_iter()
+            .chain(prefix.as_mut())
+        {
+            *text = text.replace(&reference.text, NOTHING);
+        }
+    }
     let exact = (exact != plain).then_some(exact);
+    let loose = (exact.is_some() && !fancy).then_some(loose);
     Ok(Translation {
         plain,
         exact,
+        loose,
+        prefix,
         fancy,
         anchors,
         groups,
@@ -151,17 +196,48 @@ struct Translator {
     anchors: Anchors,
     groups: usize,
     names: Vec<(String, usize)>,
+    references: Vec<Reference>,
+    loose: String,
+    /// The number of atoms read at the top level of the pattern.
+    top_atoms: usize,
+    top_alternation: bool,
+    /// Whether the pattern starts with `^` without MULTILINE.
+    anchored_start: bool,
+    tail: Tail,
 }
+
+/// What the top-level atoms read so far end with.
+enum Tail {
+    /// A greedy `.` repeated with `*`, without DOTALL or UNIX_LINES, written to `plain` from
+    /// this position.
+    DotStar(usize),
+    /// Such a `.*` followed by `$` without MULTILINE, the only end anchor of the pattern.
+    DotStarEnd(usize),
+    Other,
+}
+
+/// A numbered back-reference and the text it was translated to.
+struct Reference {
+    group: usize,
+    text: String,
+}
+
+/// A class that matches no character.
+const NOTHING: &str = r"[^\x{0}-\x{10FFFF}]";
 
 impl Translator {
     fn emit(&mut self, text: &str) {
         self.plain.push_str(text);
         self.exact.push_str(text);
+        self.loose.push_str(text);
     }
 
+    /// Writes an anchor whose matches depend on the haystack. `loose` gets an empty group,
+    /// which matches everywhere and keeps a quantifier that follows applied to nothing.
     fn emit_anchor(&mut self, plain: &str, exact: &str) {
         self.plain.push_str(plain);
         self.exact.push_str(exact);
+        self.loose.push_str("(?:)");
     }
 
     fn peek(&self) -> Option<(char, bool)> {
@@ -211,6 +287,7 @@ impl Translator {
     fn alternation(&mut self, depth: usize) -> Result<(), String> {
         self.sequence(depth)?;
         while self.peek_is('|') {
+            self.top_alternation |= depth == 0;
             self.pos += 1;
             self.emit("|");
             self.sequence(depth)?;
@@ -227,9 +304,53 @@ impl Translator {
                 Some((')', false)) => return Err("Unmatched closing ')'".to_string()),
                 _ => {}
             }
+            let atom = self.peek();
+            let start = self.plain.len();
+            let had_end = self.anchors.end;
             let quantifiable = self.atom(depth)?;
+            let quantifier = self.plain.len();
             self.quantifier(quantifiable)?;
+            if depth == 0 {
+                self.track_tail(atom, start, quantifier, had_end);
+            }
         }
+    }
+
+    /// Follows whether the top-level atoms start with `^` and end with `.*$`.
+    fn track_tail(
+        &mut self,
+        atom: Option<(char, bool)>,
+        start: usize,
+        quantifier: usize,
+        had_end: bool,
+    ) {
+        let first = self.top_atoms == 0;
+        self.top_atoms += 1;
+        let quantifier = &self.plain[quantifier..];
+        let Flags {
+            multiline,
+            dotall,
+            unix_lines,
+            ..
+        } = self.flags;
+        self.tail = match atom {
+            Some(('^', false)) if first && !multiline && quantifier.is_empty() => {
+                self.anchored_start = true;
+                Tail::Other
+            }
+            Some(('.', false)) if !dotall && !unix_lines && quantifier == "*" => {
+                Tail::DotStar(start)
+            }
+            Some(('$', false))
+                if !multiline && !unix_lines && !had_end && quantifier.is_empty() =>
+            {
+                match self.tail {
+                    Tail::DotStar(start) => Tail::DotStarEnd(start),
+                    _ => Tail::Other,
+                }
+            }
+            _ => Tail::Other,
+        };
     }
 
     /// Translates one atom and returns whether a quantifier may follow it.
@@ -272,7 +393,16 @@ impl Translator {
             }
             '\\' => self.escape(),
             '*' | '+' | '?' => Err(format!("Dangling meta character '{c}'")),
-            '{' => Err("Illegal repetition".to_string()),
+            '{' => {
+                // Java repeats an empty atom here, as in `{2}a` or the second bound of `a{2}{3}`,
+                // which matches the empty string.
+                self.bounds()?;
+                self.skip_comments();
+                if self.peek_is('?') || self.peek_is('+') {
+                    self.pos += 1;
+                }
+                Ok(false)
+            }
             _ => {
                 self.literal(c);
                 Ok(true)
@@ -322,7 +452,12 @@ impl Translator {
         }
     }
 
+    /// Translates the quantifier after an atom. After an atom that takes none, the next atom
+    /// reads what follows.
     fn quantifier(&mut self, quantifiable: bool) -> Result<(), String> {
+        if !quantifiable {
+            return Ok(());
+        }
         self.skip_comments();
         let quantifier = match self.peek() {
             Some((c @ ('?' | '*' | '+'), false)) => {
@@ -335,9 +470,6 @@ impl Translator {
             }
             _ => return Ok(()),
         };
-        if !quantifiable {
-            return Err(format!("Dangling meta character '{quantifier}'"));
-        }
         self.emit(&quantifier);
         self.skip_comments();
         if self.peek_is('?') {
@@ -581,11 +713,13 @@ impl Translator {
             self.pos += 1;
         }
         self.fancy = true;
-        if self.flags.case_insensitive {
-            self.emit(&format!(r"(?i:\{group})"));
+        let text = if self.flags.case_insensitive {
+            format!(r"(?i:\{group})")
         } else {
-            self.emit(&format!(r"(?:\{group})"));
-        }
+            format!(r"(?:\{group})")
+        };
+        self.emit(&text);
+        self.references.push(Reference { group, text });
     }
 
     /// Translates an escape that stands for a character or a class, after its backslash.
@@ -1026,12 +1160,6 @@ fn unicode_property(name: &str, folds: bool) -> Option<String> {
         "ALPHABETIC" => r"\p{Alphabetic}",
         "ASSIGNED" => r"[^\p{Cn}]",
         "CONTROL" => r"\p{Cc}",
-        "EMOJI" => r"\p{Emoji}",
-        "EMOJI_PRESENTATION" | "EMOJIPRESENTATION" => r"\p{Emoji_Presentation}",
-        "EMOJI_MODIFIER" | "EMOJIMODIFIER" => r"\p{Emoji_Modifier}",
-        "EMOJI_MODIFIER_BASE" | "EMOJIMODIFIERBASE" => r"\p{Emoji_Modifier_Base}",
-        "EMOJI_COMPONENT" | "EMOJICOMPONENT" => r"\p{Emoji_Component}",
-        "EXTENDED_PICTOGRAPHIC" | "EXTENDEDPICTOGRAPHIC" => r"\p{Extended_Pictographic}",
         "HEX_DIGIT" | "HEXDIGIT" => r"[\p{Nd}\p{Hex_Digit}]",
         "IDEOGRAPHIC" => r"\p{Ideographic}",
         "JOIN_CONTROL" | "JOINCONTROL" => r"\p{Join_Control}",
