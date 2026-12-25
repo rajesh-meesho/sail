@@ -48,6 +48,7 @@ mod barrier;
 mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
+mod fallible;
 mod file_partition_prune;
 mod filter_pushdown;
 mod first_row_partial;
