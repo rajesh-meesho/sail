@@ -479,7 +479,9 @@ fn ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(
             return Ok(Transformed::no(plan));
         }
 
-        if join.null_aware {
+        // A null-aware `RightAnti` join decides each probe row from the whole build side, which
+        // every probe task receives, so it runs as other right joins do.
+        if join.null_aware && matches!(join.join_type, JoinType::LeftAnti | JoinType::LeftMark) {
             // NULL and empty-input decisions require the entire probe side, and workers
             // cannot share DataFusion's probe flags or build-side match bitmap.
             let children = join
@@ -3544,6 +3546,50 @@ mod tests {
                         assert_eq!(input.output_partitioning().partition_count(), partitions);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn null_aware_right_anti_join_keeps_the_probe_partitions() {
+        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
+            for (left_partitions, right_partitions) in [(1, 4), (4, 4), (4, 1)] {
+                let key = col("id", &schema()).unwrap();
+                // The build side is collected into one partition, as the optimizer leaves it.
+                let left = UnionExec::try_new(vec![empty_plan(); left_partitions]).unwrap();
+                let left: Arc<dyn ExecutionPlan> = if left_partitions > 1 {
+                    Arc::new(CoalescePartitionsExec::new(left))
+                } else {
+                    left
+                };
+                let join = HashJoinExec::try_new(
+                    left,
+                    UnionExec::try_new(vec![empty_plan(); right_partitions]).unwrap(),
+                    vec![(Arc::clone(&key), key)],
+                    None,
+                    &JoinType::RightAnti,
+                    None,
+                    PartitionMode::CollectLeft,
+                    NullEquality::NullEqualsNothing,
+                    true,
+                )
+                .unwrap();
+                let expected_schema = join.schema();
+                let graph = JobGraph::try_new(Arc::new(join), options.clone()).unwrap();
+                let stage = graph.stages.last().unwrap();
+                let join = stage.plan.downcast_ref::<HashJoinExec>().unwrap();
+                assert!(join.null_aware);
+                assert_eq!(join.schema(), expected_schema);
+                assert_eq!(*join.partition_mode(), PartitionMode::CollectLeft);
+                assert_eq!(join.left().output_partitioning().partition_count(), 1);
+                assert_eq!(
+                    join.right().output_partitioning().partition_count(),
+                    right_partitions
+                );
+                assert_eq!(
+                    stage.plan.output_partitioning().partition_count(),
+                    right_partitions
+                );
             }
         }
     }
