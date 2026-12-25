@@ -83,10 +83,11 @@ impl TryFrom<Expression> for spec::Expr {
                 order_by: None,
             })),
             ExprType::ExpressionString(ExpressionString { expression }) => {
-                let expr = parse_expression(expression.as_str())
+                let expression = crate::variable::substitute(&expression)?;
+                let expr = parse_expression(expression.as_ref())
                     .and_then(from_ast_expression)
                     .or_else(|_| {
-                        parse_named_expression(expression.as_str())
+                        parse_named_expression(expression.as_ref())
                             .and_then(from_ast_named_expression)
                     })?;
                 Ok(expr)

@@ -544,6 +544,7 @@ impl TryFrom<RelType> for RelationNode {
                         .collect::<SparkResult<Vec<_>>>()?,
                     (true, true) => vec![],
                 };
+                let query = crate::variable::substitute(&query)?.into_owned();
                 let (query, positional_marker_count) = if positional_arguments.is_empty() {
                     (query, 0)
                 } else {

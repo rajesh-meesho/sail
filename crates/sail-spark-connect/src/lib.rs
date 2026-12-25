@@ -12,6 +12,7 @@ mod service;
 mod session;
 pub mod session_manager;
 mod streaming;
+mod variable;
 
 pub use error::{SparkError, SparkResult};
 pub use sail_common_spark::data_type::JsonDataType;
