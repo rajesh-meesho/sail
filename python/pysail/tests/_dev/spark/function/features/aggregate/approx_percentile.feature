@@ -655,13 +655,17 @@ Feature: Approximate percentiles select observations within the requested rank e
         | approx_percentile |
         | percentile_approx |
 
+    # Spark merges the summaries of separate tasks with comparisons that hold -0.0 and 0.0
+    # equal, so the rows are read by one task.
     Scenario Outline: <function> per group orders signed zeros, infinities and NaN
       When query
         """
         SELECT k, CAST(<function>(v, 0.5) AS STRING) AS p
-        FROM VALUES (1, CAST('NaN' AS DOUBLE)), (1, CAST('Infinity' AS DOUBLE)), (1, -0.0D),
-                    (1, 0.0D), (1, CAST('-Infinity' AS DOUBLE)), (2, -0.0D),
-                    (3, CAST('NaN' AS DOUBLE)) AS t(k, v)
+        FROM (
+          SELECT /*+ REPARTITION(1) */ *
+          FROM VALUES (1, CAST('NaN' AS DOUBLE)), (1, CAST('Infinity' AS DOUBLE)), (1, -0.0D),
+                      (1, 0.0D), (1, CAST('-Infinity' AS DOUBLE)), (2, -0.0D),
+                      (3, CAST('NaN' AS DOUBLE)) AS t(k, v))
         GROUP BY k
         ORDER BY k
         """
