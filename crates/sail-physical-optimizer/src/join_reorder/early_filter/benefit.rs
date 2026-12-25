@@ -22,7 +22,9 @@ pub(super) fn worthwhile(
     let Some(&target_rows) = target_stats.num_rows.get_value() else {
         return Ok(false);
     };
-    if target_rows <= restriction.rows.saturating_mul(4) {
+    if target_rows <= restriction.rows.saturating_mul(4)
+        || target_rows < restriction.min_target_rows
+    {
         return Ok(false);
     }
     let source_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
