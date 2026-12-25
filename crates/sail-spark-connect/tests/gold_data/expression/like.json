@@ -6,22 +6,38 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "ilike"
+              "likeall"
             ],
             "arguments": [
               {
-                "unresolvedAttribute": {
-                  "name": [
-                    "a"
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
                   ],
-                  "planId": null,
-                  "isMetadataColumn": false
+                  "arguments": [
+                    {
+                      "unresolvedAttribute": {
+                        "name": [
+                          "a"
+                        ],
+                        "planId": null,
+                        "isMetadataColumn": false
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
                 }
               },
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "all"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -30,7 +46,23 @@
                           "value": "Foo%"
                         }
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
                       "literal": {
                         "utf8": {
@@ -73,22 +105,38 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "ilike"
+              "likeany"
             ],
             "arguments": [
               {
-                "unresolvedAttribute": {
-                  "name": [
-                    "a"
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
                   ],
-                  "planId": null,
-                  "isMetadataColumn": false
+                  "arguments": [
+                    {
+                      "unresolvedAttribute": {
+                        "name": [
+                          "a"
+                        ],
+                        "planId": null,
+                        "isMetadataColumn": false
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
                 }
               },
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "any"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -97,7 +145,23 @@
                           "value": "FOO%"
                         }
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
                       "literal": {
                         "utf8": {
@@ -140,22 +204,38 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "ilike"
+              "likeany"
             ],
             "arguments": [
               {
-                "unresolvedAttribute": {
-                  "name": [
-                    "a"
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
                   ],
-                  "planId": null,
-                  "isMetadataColumn": false
+                  "arguments": [
+                    {
+                      "unresolvedAttribute": {
+                        "name": [
+                          "a"
+                        ],
+                        "planId": null,
+                        "isMetadataColumn": false
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
                 }
               },
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "some"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -164,7 +244,23 @@
                           "value": "FOO%"
                         }
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
                       "literal": {
                         "utf8": {
@@ -346,7 +442,7 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "like"
+              "likeall"
             ],
             "arguments": [
               {
@@ -359,33 +455,17 @@
                 }
               },
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "all"
-                  ],
-                  "arguments": [
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "foo%"
-                        }
-                      }
-                    },
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "b%"
-                        }
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -413,7 +493,7 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "like"
+              "likeany"
             ],
             "arguments": [
               {
@@ -426,33 +506,17 @@
                 }
               },
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "any"
-                  ],
-                  "arguments": [
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "foo%"
-                        }
-                      }
-                    },
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "b%"
-                        }
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -480,7 +544,7 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "like"
+              "likeany"
             ],
             "arguments": [
               {
@@ -493,33 +557,17 @@
                 }
               },
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "some"
-                  ],
-                  "arguments": [
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "foo%"
-                        }
-                      }
-                    },
-                    {
-                      "literal": {
-                        "utf8": {
-                          "value": "b%"
-                        }
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -547,13 +595,13 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeall"
             ],
             "arguments": [
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -564,35 +612,51 @@
                         "planId": null,
                         "isMetadataColumn": false
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "all"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "B%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "B%"
+                        }
                       }
                     }
                   ],
@@ -623,13 +687,13 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeany"
             ],
             "arguments": [
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -640,35 +704,51 @@
                         "planId": null,
                         "isMetadataColumn": false
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "any"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "B%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "B%"
+                        }
                       }
                     }
                   ],
@@ -699,13 +779,13 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeany"
             ],
             "arguments": [
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "lower"
                   ],
                   "arguments": [
                     {
@@ -716,35 +796,51 @@
                         "planId": null,
                         "isMetadataColumn": false
                       }
-                    },
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "some"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "B%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    }
+                  ],
+                  "namedArguments": [],
+                  "isDistinct": false,
+                  "isUserDefinedFunction": false,
+                  "isInternal": null,
+                  "ignoreNulls": null,
+                  "filter": null,
+                  "orderBy": null
+                }
+              },
+              {
+                "unresolvedFunction": {
+                  "functionName": [
+                    "lower"
+                  ],
+                  "arguments": [
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "B%"
+                        }
                       }
                     }
                   ],
@@ -962,62 +1058,30 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeall"
             ],
             "arguments": [
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "like"
+                "unresolvedAttribute": {
+                  "name": [
+                    "a"
                   ],
-                  "arguments": [
-                    {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
-                        ],
-                        "planId": null,
-                        "isMetadataColumn": false
-                      }
-                    },
-                    {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "all"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                  "planId": null,
+                  "isMetadataColumn": false
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -1038,62 +1102,30 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeany"
             ],
             "arguments": [
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "like"
+                "unresolvedAttribute": {
+                  "name": [
+                    "a"
                   ],
-                  "arguments": [
-                    {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
-                        ],
-                        "planId": null,
-                        "isMetadataColumn": false
-                      }
-                    },
-                    {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "any"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                  "planId": null,
+                  "isMetadataColumn": false
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -1114,62 +1146,30 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "not"
+              "notlikeany"
             ],
             "arguments": [
               {
-                "unresolvedFunction": {
-                  "functionName": [
-                    "like"
+                "unresolvedAttribute": {
+                  "name": [
+                    "a"
                   ],
-                  "arguments": [
-                    {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
-                        ],
-                        "planId": null,
-                        "isMetadataColumn": false
-                      }
-                    },
-                    {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "some"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
-                      }
-                    }
-                  ],
-                  "namedArguments": [],
-                  "isDistinct": false,
-                  "isUserDefinedFunction": false,
-                  "isInternal": null,
-                  "ignoreNulls": null,
-                  "filter": null,
-                  "orderBy": null
+                  "planId": null,
+                  "isMetadataColumn": false
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "foo%"
+                  }
+                }
+              },
+              {
+                "literal": {
+                  "utf8": {
+                    "value": "b%"
+                  }
                 }
               }
             ],
@@ -1397,22 +1397,38 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "likeall"
                   ],
                   "arguments": [
                     {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
                         ],
-                        "planId": null,
-                        "isMetadataColumn": false
+                        "arguments": [
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "a"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
                       }
                     },
                     {
                       "unresolvedFunction": {
                         "functionName": [
-                          "all"
+                          "lower"
                         ],
                         "arguments": [
                           {
@@ -1421,7 +1437,23 @@
                                 "value": "foO%"
                               }
                             }
-                          },
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
+                      }
+                    },
+                    {
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
+                        ],
+                        "arguments": [
                           {
                             "literal": {
                               "utf8": {
@@ -1473,22 +1505,38 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "likeany"
                   ],
                   "arguments": [
                     {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
                         ],
-                        "planId": null,
-                        "isMetadataColumn": false
+                        "arguments": [
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "a"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
                       }
                     },
                     {
                       "unresolvedFunction": {
                         "functionName": [
-                          "any"
+                          "lower"
                         ],
                         "arguments": [
                           {
@@ -1497,7 +1545,23 @@
                                 "value": "FOO%"
                               }
                             }
-                          },
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
+                      }
+                    },
+                    {
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
+                        ],
+                        "arguments": [
                           {
                             "literal": {
                               "utf8": {
@@ -1549,22 +1613,38 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "ilike"
+                    "likeany"
                   ],
                   "arguments": [
                     {
-                      "unresolvedAttribute": {
-                        "name": [
-                          "a"
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
                         ],
-                        "planId": null,
-                        "isMetadataColumn": false
+                        "arguments": [
+                          {
+                            "unresolvedAttribute": {
+                              "name": [
+                                "a"
+                              ],
+                              "planId": null,
+                              "isMetadataColumn": false
+                            }
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
                       }
                     },
                     {
                       "unresolvedFunction": {
                         "functionName": [
-                          "some"
+                          "lower"
                         ],
                         "arguments": [
                           {
@@ -1573,7 +1653,23 @@
                                 "value": "FOO%"
                               }
                             }
-                          },
+                          }
+                        ],
+                        "namedArguments": [],
+                        "isDistinct": false,
+                        "isUserDefinedFunction": false,
+                        "isInternal": null,
+                        "ignoreNulls": null,
+                        "filter": null,
+                        "orderBy": null
+                      }
+                    },
+                    {
+                      "unresolvedFunction": {
+                        "functionName": [
+                          "lower"
+                        ],
+                        "arguments": [
                           {
                             "literal": {
                               "utf8": {
@@ -1625,7 +1721,7 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "like"
+                    "likeall"
                   ],
                   "arguments": [
                     {
@@ -1638,33 +1734,17 @@
                       }
                     },
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "all"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    },
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "b%"
+                        }
                       }
                     }
                   ],
@@ -1701,7 +1781,7 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "like"
+                    "likeany"
                   ],
                   "arguments": [
                     {
@@ -1714,33 +1794,17 @@
                       }
                     },
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "any"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    },
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "b%"
+                        }
                       }
                     }
                   ],
@@ -1777,7 +1841,7 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "like"
+                    "likeany"
                   ],
                   "arguments": [
                     {
@@ -1790,33 +1854,17 @@
                       }
                     },
                     {
-                      "unresolvedFunction": {
-                        "functionName": [
-                          "some"
-                        ],
-                        "arguments": [
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "foo%"
-                              }
-                            }
-                          },
-                          {
-                            "literal": {
-                              "utf8": {
-                                "value": "b%"
-                              }
-                            }
-                          }
-                        ],
-                        "namedArguments": [],
-                        "isDistinct": false,
-                        "isUserDefinedFunction": false,
-                        "isInternal": null,
-                        "ignoreNulls": null,
-                        "filter": null,
-                        "orderBy": null
+                      "literal": {
+                        "utf8": {
+                          "value": "foo%"
+                        }
+                      }
+                    },
+                    {
+                      "literal": {
+                        "utf8": {
+                          "value": "b%"
+                        }
                       }
                     }
                   ],
