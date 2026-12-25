@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use crate::error::{InvalidHandle, ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
-use crate::service;
 use crate::service::ExecutePlanResponseStream;
 use crate::session::SparkSession;
 use crate::spark::connect::analyze_plan_request::Analyze;
@@ -27,6 +26,7 @@ use crate::spark::connect::{
     InterruptResponse, Plan, ReattachExecuteRequest, ReleaseExecuteRequest, ReleaseExecuteResponse,
     ReleaseSessionRequest, ReleaseSessionResponse, config_request, plan,
 };
+use crate::{service, variable};
 
 #[derive(Debug)]
 pub struct SparkConnectServer {
@@ -271,9 +271,12 @@ impl SparkConnectService for SparkConnectServer {
                 self.session_manager
                     .run_query(async move {
                         debug!("{relation:?}");
-                        service::handle_execute_relation(&ctx, relation, metadata)
-                            .await
-                            .map_err(Status::from)
+                        variable::with_session(
+                            &ctx,
+                            service::handle_execute_relation(&ctx, relation, metadata),
+                        )
+                        .await
+                        .map_err(Status::from)
                     })
                     .await?
             }
@@ -284,7 +287,7 @@ impl SparkConnectService for SparkConnectServer {
                 debug!("{command:?}");
                 let control = is_control_command(&command);
                 let run = async move {
-                    handle_command(&ctx, command, metadata)
+                    variable::with_session(&ctx, handle_command(&ctx, command, metadata))
                         .await
                         .map_err(Status::from)
                 };
@@ -322,7 +325,7 @@ impl SparkConnectService for SparkConnectServer {
             .session_manager
             .run_query(async move {
                 debug!("{analyze:?}");
-                let result = handle_analyze(&ctx, analyze).await?;
+                let result = variable::with_session(&ctx, handle_analyze(&ctx, analyze)).await?;
                 let response = AnalyzePlanResponse {
                     session_id,
                     server_side_session_id,
