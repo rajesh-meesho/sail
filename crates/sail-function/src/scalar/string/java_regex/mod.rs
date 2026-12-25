@@ -7,6 +7,7 @@ mod blocks;
 mod columns;
 mod translate;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -26,6 +27,15 @@ struct SharedExpressions {
 
 static SHARED: LazyLock<Mutex<SharedExpressions>> = LazyLock::new(Mutex::default);
 
+/// The most patterns that [`JavaRegex::owned`] keeps for each thread.
+const OWNED_CAPACITY: usize = 8;
+
+thread_local! {
+    /// The expressions this thread used last, with match caches of their own, the most recent
+    /// last.
+    static OWNED: RefCell<Vec<(String, Arc<JavaRegex>)>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Debug, Clone)]
 enum Engine {
     Plain(regex::Regex),
@@ -42,6 +52,17 @@ impl Engine {
             regex::Regex::new(pattern)
                 .map(Engine::Plain)
                 .map_err(|e| e.to_string())
+        }
+    }
+
+    /// A copy with match caches of its own. A clone of a fancy expression shares its compiled
+    /// program and the caches in it, so the copy compiles the pattern again.
+    fn separate(&self) -> Self {
+        match self {
+            Engine::Plain(regex) => Engine::Plain(regex.clone()),
+            Engine::Fancy(regex) => fancy_regex::Regex::new(regex.as_str())
+                .map(Engine::Fancy)
+                .unwrap_or_else(|_| Engine::Fancy(regex.clone())),
         }
     }
 }
@@ -128,10 +149,16 @@ impl JavaRegex {
                 .as_deref()
                 .and_then(|pattern| regex::Regex::new(pattern).ok())
         };
+        // A loose expression that matches an empty string finds a start at almost every
+        // position, so it would add a search without skipping one.
+        let loose = exact
+            .as_ref()
+            .and(shortcut(&translation.loose))
+            .filter(|loose| !loose.is_match(""));
         Ok(Self {
             pattern: pattern.to_string(),
             plain,
-            loose: exact.as_ref().and(shortcut(&translation.loose)),
+            loose,
             exact,
             prefix: shortcut(&translation.prefix),
             anchors: translation.anchors,
@@ -173,10 +200,36 @@ impl JavaRegex {
         Ok(regex)
     }
 
-    /// The compiled expression for a pattern, from the shared cache, with match caches of its
-    /// own, for one thread that matches it against many values.
+    /// The compiled expression for a pattern, with match caches of its own, for the calling
+    /// thread to match against many values. A thread keeps the expressions it used last, so their
+    /// caches stay warm from one batch to the next.
     pub fn owned(pattern: &str) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self::shared(pattern)?.as_ref().clone()))
+        let kept = OWNED.with_borrow_mut(|owned| {
+            let index = owned.iter().position(|(p, _)| p == pattern)?;
+            let entry = owned.remove(index);
+            let regex = Arc::clone(&entry.1);
+            owned.push(entry);
+            Some(regex)
+        });
+        if let Some(regex) = kept {
+            return Ok(regex);
+        }
+        let regex = Arc::new(Self::shared(pattern)?.separate());
+        OWNED.with_borrow_mut(|owned| {
+            if owned.len() >= OWNED_CAPACITY {
+                owned.remove(0);
+            }
+            owned.push((pattern.to_string(), Arc::clone(&regex)));
+        });
+        Ok(regex)
+    }
+
+    /// A copy with match caches of its own.
+    fn separate(&self) -> Self {
+        let mut copy = self.clone();
+        copy.plain = self.plain.separate();
+        copy.exact = self.exact.as_ref().map(Engine::separate);
+        copy
     }
 
     /// The Java pattern.
@@ -870,6 +923,19 @@ mod tests {
             Some((haystack.len() - 5, haystack.len()))
         );
         assert_eq!(regex.find("करsaree sarees")?, None);
+        let regex = JavaRegex::new(r"\b")?;
+        assert!(regex.loose.is_none());
+        let mut spans = vec![];
+        regex.for_each_match("साड़ी a", |span| {
+            spans.push(span);
+            Ok(())
+        })?;
+        // The vowel signs are spacing marks, which are not word characters; the nukta is a
+        // nonspacing mark after a letter, which is.
+        assert_eq!(
+            spans,
+            [(0, 0), (3, 3), (6, 6), (12, 12), (16, 16), (17, 17)]
+        );
         let regex = JavaRegex::new(r"^https?://(?:www\.)?([^/]+)/.*$")?;
         assert!(regex.prefix.is_some());
         let mut groups = regex.groups();
