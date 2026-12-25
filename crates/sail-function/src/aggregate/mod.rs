@@ -20,6 +20,7 @@ pub mod hll_sketch;
 pub mod max_min_by;
 pub mod mode;
 pub mod moments;
+pub mod order;
 pub mod percentile;
 pub mod percentile_disc;
 pub mod percentile_disc_groups;

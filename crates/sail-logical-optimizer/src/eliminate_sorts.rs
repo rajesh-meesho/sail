@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::{count, sum};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -13,13 +12,8 @@ use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, Operator,
     UserDefinedLogicalNodeCore,
 };
-use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
-use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_function::aggregate::average::Avg;
-use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
-use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
-use sail_function::aggregate::decimal_sum::DecimalSum;
-use sail_function::aggregate::row_order_sum::RowOrderSum;
+use sail_function::aggregate::order;
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
@@ -463,41 +457,16 @@ fn is_average_of_integers(udf: &AggregateUDF, args: &[Expr], schema: &DFSchema) 
     }
 }
 
-/// Returns whether the result of the aggregate function does not depend on the order of
-/// its input. The result of a floating-point sum or average depends on the order of
-/// its input.
+/// Returns whether the result of the aggregate function over the arguments does not depend on
+/// the order of its input.
 pub fn is_order_irrelevant_aggregate(
     udf: &AggregateUDF,
     args: &[Expr],
     schema: &DFSchema,
 ) -> Result<bool> {
-    if udf.inner().is::<Min>()
-        || udf.inner().is::<Max>()
-        || udf == count::count_udaf().as_ref()
-        || udf.inner().is::<BitwiseOperation>()
-        || udf.inner().is::<BoolAnd>()
-        || udf.inner().is::<BoolOr>()
-        || udf.inner().is::<DecimalSum>()
-    {
-        return Ok(true);
-    }
-
-    if udf == sum::sum_udaf().as_ref()
-        || udf.inner().is::<RowOrderSum>()
-        || udf.inner().is::<Avg>()
-        || udf.inner().is::<SparkTrySum>()
-        || udf.inner().is::<TryAvg>()
-    {
-        let Some(arg) = args.first() else {
-            return Ok(false);
-        };
-        return Ok(!matches!(
-            arg.get_type(schema)?,
-            DataType::Float16 | DataType::Float32 | DataType::Float64
-        ));
-    }
-
-    Ok(false)
+    order::is_order_irrelevant(udf, || {
+        args.first().map(|arg| arg.get_type(schema)).transpose()
+    })
 }
 
 #[cfg(test)]
@@ -511,6 +480,7 @@ mod tests {
     use datafusion_expr::{
         AggregateUDF, Extension, LogicalPlanBuilder, cast, col, exists, lit, scalar_subquery,
     };
+    use sail_common_datafusion::min_max::min_max_agg::Max;
     use sail_function::aggregate::average::avg_udaf;
 
     use super::*;

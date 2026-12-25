@@ -36,7 +36,10 @@ pub(crate) fn merges_exactly(expr: &AggregateFunctionExpr, schema: &Schema) -> R
 /// Returns whether the aggregate is `avg` of an integer of at most 32 bits cast to a double.
 /// The sum in its state then holds whole numbers, which a double adds exactly in any order
 /// while the sum stays within 2^53.
-fn is_average_of_small_integers(expr: &AggregateFunctionExpr, schema: &Schema) -> Result<bool> {
+pub(crate) fn is_average_of_small_integers(
+    expr: &AggregateFunctionExpr,
+    schema: &Schema,
+) -> Result<bool> {
     let arguments = expr.expressions();
     let [argument] = arguments.as_slice() else {
         return Ok(false);
