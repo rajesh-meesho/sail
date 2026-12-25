@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBufferBuilder, PrimitiveArray};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, DecimalType, Field, FieldRef, i256};
-use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -185,9 +185,10 @@ impl DecimalArithmetic {
             values.push(value.unwrap_or_default());
             validity.append(value.is_some());
         }
+        let nulls = NullBuffer::new(validity.finish());
         let output = PrimitiveArray::<Decimal128Type>::new(
             values.into(),
-            Some(NullBuffer::new(validity.finish())),
+            (nulls.null_count() > 0).then_some(nulls),
         );
         if division_by_zero.get() && self.fail_on_overflow {
             return exec_err!(
@@ -231,8 +232,143 @@ impl ScalarUDFImpl for DecimalArithmetic {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let Some(output) = self.evaluate_bounded(&args.args)? {
+            return Ok(ColumnarValue::Array(output));
+        }
         make_scalar_function(|args| self.evaluate(args), vec![])(&args.args)
     }
+}
+
+/// An operand of [`DecimalArithmetic::evaluate_bounded`].
+#[derive(Clone, Copy)]
+enum Operand<'a> {
+    Array(&'a PrimitiveArray<Decimal128Type>),
+    Scalar(i128),
+}
+
+impl<'a> Operand<'a> {
+    /// Returns the operand and its scale for a decimal array or a non-NULL decimal scalar with a
+    /// non-negative scale.
+    fn try_new(value: &'a ColumnarValue) -> Option<(Self, i32)> {
+        match value {
+            ColumnarValue::Array(array) => match array.data_type() {
+                DataType::Decimal128(_, scale) if *scale >= 0 => Some((
+                    Operand::Array(array.as_primitive::<Decimal128Type>()),
+                    i32::from(*scale),
+                )),
+                _ => None,
+            },
+            ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), _, scale))
+                if *scale >= 0 =>
+            {
+                Some((Operand::Scalar(*value), i32::from(*scale)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The largest absolute value, over all the slots of an array, NULL slots included.
+    fn max_abs(self) -> u128 {
+        match self {
+            Operand::Array(array) => array
+                .values()
+                .iter()
+                .map(|value| value.unsigned_abs())
+                .max()
+                .unwrap_or(0),
+            Operand::Scalar(value) => value.unsigned_abs(),
+        }
+    }
+
+    fn nulls(self) -> Option<&'a NullBuffer> {
+        match self {
+            Operand::Array(array) => array.nulls(),
+            Operand::Scalar(_) => None,
+        }
+    }
+}
+
+/// Applies `f` to each pair of values, where a scalar pairs with every value of the array.
+fn apply(left: Operand, right: Operand, f: impl Fn(i128, i128) -> i128) -> Option<Vec<i128>> {
+    match (left, right) {
+        (Operand::Array(a), Operand::Array(b)) => Some(
+            a.values()
+                .iter()
+                .zip(b.values().iter())
+                .map(|(a, b)| f(*a, *b))
+                .collect(),
+        ),
+        (Operand::Array(a), Operand::Scalar(b)) => {
+            Some(a.values().iter().map(|a| f(*a, b)).collect())
+        }
+        (Operand::Scalar(a), Operand::Array(b)) => {
+            Some(b.values().iter().map(|b| f(a, *b)).collect())
+        }
+        (Operand::Scalar(_), Operand::Scalar(_)) => None,
+    }
+}
+
+impl DecimalArithmetic {
+    /// Computes a sum, difference or product that needs no rounding without a check per row,
+    /// when the largest absolute values of the operands bound the result within the result
+    /// precision. A result is then NULL exactly when an operand is NULL. Returns `None` when the
+    /// bound does not hold or the operation needs rounding.
+    fn evaluate_bounded(&self, args: &[ColumnarValue]) -> Result<Option<ArrayRef>> {
+        let [left, right] = args else {
+            return Ok(None);
+        };
+        let (Some((left, s1)), Some((right, s2))) =
+            (Operand::try_new(left), Operand::try_new(right))
+        else {
+            return Ok(None);
+        };
+        let Some(&maximum) =
+            Decimal128Type::MAX_FOR_EACH_PRECISION.get(usize::from(self.precision))
+        else {
+            return Ok(None);
+        };
+        let maximum = maximum.unsigned_abs();
+        let (a, b) = (left.max_abs(), right.max_abs());
+        let bounded = |bound: Option<u128>| bound.is_some_and(|bound| bound <= maximum);
+        // Within the bound, no step of the computation overflows an `i128`.
+        let values = match FastPath::new(self.operator, s1, s2, i32::from(self.scale)) {
+            FastPath::Add {
+                left_factor,
+                right_factor,
+            } if bounded(sum_bound(a, left_factor, b, right_factor)) => {
+                apply(left, right, |a, b| {
+                    a.wrapping_mul(left_factor)
+                        .wrapping_add(b.wrapping_mul(right_factor))
+                })
+            }
+            FastPath::Subtract {
+                left_factor,
+                right_factor,
+            } if bounded(sum_bound(a, left_factor, b, right_factor)) => {
+                apply(left, right, |a, b| {
+                    a.wrapping_mul(left_factor)
+                        .wrapping_sub(b.wrapping_mul(right_factor))
+                })
+            }
+            FastPath::Multiply if bounded(a.checked_mul(b)) => {
+                apply(left, right, |a, b| a.wrapping_mul(b))
+            }
+            _ => None,
+        };
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        let nulls = NullBuffer::union(left.nulls(), right.nulls());
+        let output = PrimitiveArray::<Decimal128Type>::new(values.into(), nulls)
+            .with_precision_and_scale(self.precision, self.scale)?;
+        Ok(Some(Arc::new(output)))
+    }
+}
+
+/// The bound `a * left_factor + b * right_factor` of a rescaled sum or difference.
+fn sum_bound(a: u128, left_factor: i128, b: u128, right_factor: i128) -> Option<u128> {
+    a.checked_mul(left_factor.unsigned_abs())?
+        .checked_add(b.checked_mul(right_factor.unsigned_abs())?)
 }
 
 /// An `i128` computation of a sum, difference or product that needs no rounding: the result scale
@@ -475,6 +611,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_bounded_path_matches_checked_computation() {
+        let small = [
+            Some(0),
+            Some(1),
+            Some(-1),
+            None,
+            Some(99_999),
+            Some(-12_345),
+        ];
+        let large = [Some(10i128.pow(37)), Some(1), None, Some(-(10i128.pow(37)))];
+        let types = [
+            (9, 2, 9, 2),
+            (15, 2, 15, 4),
+            (38, 10, 5, 0),
+            (20, 0, 18, 18),
+        ];
+        for operator in [
+            DecimalOperator::Add,
+            DecimalOperator::Subtract,
+            DecimalOperator::Multiply,
+        ] {
+            for (p1, s1, p2, s2) in types {
+                for (values, expect_bounded) in [(&small[..], true), (&large[..], false)] {
+                    let (precision, scale) = operator.result_type(p1, s1, p2, s2);
+                    let udf = DecimalArithmetic::new(operator, precision, scale, false);
+                    let left = decimal(values, p1, s1);
+                    let right = decimal(&values.iter().rev().copied().collect::<Vec<_>>(), p2, s2);
+                    let checked = udf
+                        .evaluate(&[Arc::clone(&left), Arc::clone(&right)])
+                        .unwrap();
+                    let scalar = ScalarValue::try_from_array(&right, 0).unwrap();
+                    let scalar_array = scalar.to_array_of_size(left.len()).unwrap();
+                    let checked_scalar = udf
+                        .evaluate(&[Arc::clone(&left), Arc::clone(&scalar_array)])
+                        .unwrap();
+                    let cases = [
+                        (
+                            vec![
+                                ColumnarValue::Array(Arc::clone(&left)),
+                                ColumnarValue::Array(right),
+                            ],
+                            checked,
+                        ),
+                        (
+                            vec![ColumnarValue::Array(left), ColumnarValue::Scalar(scalar)],
+                            checked_scalar,
+                        ),
+                    ];
+                    for (args, checked) in cases {
+                        let bounded = udf.evaluate_bounded(&args).unwrap();
+                        let case = format!("{operator:?} ({p1}, {s1}) and ({p2}, {s2})");
+                        // An exact result fits the result type, so the bound holds for the small
+                        // values; the result type of a rounded operation is not computed here.
+                        let exact_scale = match operator {
+                            DecimalOperator::Multiply => s1 + s2 == scale,
+                            _ => s1.max(s2) == scale,
+                        };
+                        if expect_bounded && exact_scale {
+                            assert!(bounded.is_some(), "{case}");
+                        }
+                        if let Some(bounded) = bounded {
+                            let bounded = bounded.as_primitive::<Decimal128Type>();
+                            let checked = checked.as_primitive::<Decimal128Type>();
+                            assert_eq!(bounded.data_type(), checked.data_type(), "{case}");
+                            assert_eq!(
+                                bounded.iter().collect::<Vec<_>>(),
+                                checked.iter().collect::<Vec<_>>(),
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bounded_path_at_the_largest_values_of_the_precision() {
+        let max = 10i128.pow(5) - 1;
+        for operator in [
+            DecimalOperator::Add,
+            DecimalOperator::Subtract,
+            DecimalOperator::Multiply,
+        ] {
+            let (precision, scale) = operator.result_type(5, 0, 5, 0);
+            let udf = DecimalArithmetic::new(operator, precision, scale, true);
+            let left = decimal(&[Some(max), Some(-max), Some(max)], 5, 0);
+            let right = decimal(&[Some(max), Some(max), Some(-max)], 5, 0);
+            let checked = udf
+                .evaluate(&[Arc::clone(&left), Arc::clone(&right)])
+                .unwrap();
+            let args = [ColumnarValue::Array(left), ColumnarValue::Array(right)];
+            let bounded = udf.evaluate_bounded(&args).unwrap().unwrap();
+            assert_eq!(
+                bounded.as_primitive::<Decimal128Type>().values(),
+                checked.as_primitive::<Decimal128Type>().values(),
+                "{operator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bounded_path_counts_the_values_under_nulls() {
+        let udf = DecimalArithmetic::new(DecimalOperator::Add, 11, 0, true);
+        // The value under the NULL is beyond the precision, so the bound does not hold.
+        let left: ArrayRef = Arc::new(
+            PrimitiveArray::<Decimal128Type>::new(
+                vec![1, 10i128.pow(37)].into(),
+                Some(NullBuffer::from(vec![true, false])),
+            )
+            .with_precision_and_scale(10, 0)
+            .unwrap(),
+        );
+        let right = decimal(&[Some(1), Some(1)], 10, 0);
+        let args = [
+            ColumnarValue::Array(Arc::clone(&left)),
+            ColumnarValue::Array(Arc::clone(&right)),
+        ];
+        assert!(udf.evaluate_bounded(&args).unwrap().is_none());
+        let checked = udf.evaluate(&[left, right]).unwrap();
+        assert_eq!(
+            checked
+                .as_primitive::<Decimal128Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(2), None]
+        );
+    }
+
+    #[test]
+    fn test_bounded_path_declines_results_beyond_the_precision() {
+        let udf = DecimalArithmetic::new(DecimalOperator::Multiply, 38, 4, false);
+        let left = decimal(&[Some(10i128.pow(20)), Some(1)], 38, 2);
+        let right = decimal(&[Some(10i128.pow(20)), Some(1)], 38, 2);
+        let args = [ColumnarValue::Array(left), ColumnarValue::Array(right)];
+        assert!(udf.evaluate_bounded(&args).unwrap().is_none());
     }
 
     #[test]
