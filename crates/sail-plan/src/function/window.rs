@@ -4,9 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
-use datafusion::functions_aggregate::{
-    approx_distinct, correlation, count, covariance, grouping, median, stddev, sum, variance,
-};
+use datafusion::functions_aggregate::{approx_distinct, count, grouping, median, sum};
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
 use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
@@ -29,16 +27,16 @@ use sail_function::aggregate::array_agg::ArrayAgg;
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
+use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
+use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
 use sail_function::aggregate::hll_sketch::{HllSketchAgg, HllUnionAgg};
-use sail_function::aggregate::kurtosis::Kurtosis;
 use sail_function::aggregate::max_min_by::{MaxBy, MinBy};
 use sail_function::aggregate::mode::Mode;
 use sail_function::aggregate::percentile::Percentile;
 use sail_function::aggregate::product::Product;
 use sail_function::aggregate::regr::{Regr, RegrType};
-use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
@@ -62,8 +60,58 @@ use crate::function::common::{
 use crate::function::transform_count_star_wildcard_expr;
 
 lazy_static! {
-    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> =
-        HashMap::from_iter(list_built_in_window_functions());
+    static ref BUILT_IN_WINDOW_FUNCTIONS: HashMap<&'static str, WinFunction> = HashMap::from_iter(
+        list_built_in_window_functions()
+            .into_iter()
+            .map(|(name, f)| {
+                if STRING_AS_DOUBLE_WINDOW_FUNCTIONS.contains(&name) {
+                    (name, string_argument_as_double(f))
+                } else {
+                    (name, f)
+                }
+            })
+    );
+}
+
+/// Aggregate window functions whose string argument Spark casts to DOUBLE, other than those
+/// whose builders convert strings themselves.
+const STRING_AS_DOUBLE_WINDOW_FUNCTIONS: &[&str] = &[
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "kurtosis",
+    "regr_avgx",
+    "regr_avgy",
+    "skewness",
+    "std",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "var_pop",
+    "var_samp",
+    "variance",
+];
+
+/// With ANSI mode off, passes a string argument of `f` as a legacy cast to DOUBLE, which is NULL
+/// for text that is not a number.
+fn string_argument_as_double(f: WinFunction) -> WinFunction {
+    Arc::new(move |mut input: WinFunctionInput| {
+        if !input.function_context.plan_config.ansi_mode {
+            let schema = input.function_context.schema;
+            input.arguments = input
+                .arguments
+                .into_iter()
+                .map(|arg| {
+                    Ok(if arg.get_type(schema)?.is_string() {
+                        legacy_cast_string_to_number(arg, &DataType::Float64)
+                    } else {
+                        arg
+                    })
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+        }
+        f(input)
+    })
 }
 
 fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
@@ -260,6 +308,29 @@ fn last_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
+fn central_moment_udaf(statistic: MomentStatistic) -> Arc<AggregateUDF> {
+    Arc::new(AggregateUDF::from(CentralMomentAggregate::new(statistic)))
+}
+
+fn co_moment_udaf(statistic: PairStatistic) -> Arc<AggregateUDF> {
+    Arc::new(AggregateUDF::from(CoMomentAggregate::new(statistic)))
+}
+
+/// Spark's `regr_avgx(y, x)` and `regr_avgy(y, x)`, as in the aggregate functions.
+fn regr_average(input: WinFunctionInput, x: bool) -> PlanResult<expr::Expr> {
+    let WinFunctionInput { arguments, .. } = &input;
+    let (y_value, x_value) = arguments.clone().two()?;
+    let condition = y_value
+        .clone()
+        .is_not_null()
+        .and(x_value.clone().is_not_null());
+    let paired = when(condition, if x { x_value } else { y_value }).end()?;
+    avg(WinFunctionInput {
+        arguments: vec![paired],
+        ..input
+    })
+}
+
 fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     let WinFunctionInput {
         arguments,
@@ -275,7 +346,7 @@ fn kurtosis(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
         .collect();
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Kurtosis::new()))),
+        fun: WindowFunctionDefinition::AggregateUDF(central_moment_udaf(MomentStatistic::Kurtosis)),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -351,9 +422,7 @@ fn skewness(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
         .collect();
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
-            SkewnessFunc::new(),
-        ))),
+        fun: WindowFunctionDefinition::AggregateUDF(central_moment_udaf(MomentStatistic::Skewness)),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -847,12 +916,21 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("bool_or", F::aggregate(bool_and_or::bool_or_udaf)),
         ("collect_list", F::custom(array_agg_compacted)),
         ("collect_set", F::custom(collect_set)),
-        ("corr", F::aggregate(correlation::corr_udaf)),
+        (
+            "corr",
+            F::aggregate(|| co_moment_udaf(PairStatistic::Correlation)),
+        ),
         ("count", F::custom(count)),
         ("count_if", F::custom(count_if)),
         ("count_min_sketch", F::custom(count_min_sketch)),
-        ("covar_pop", F::aggregate(covariance::covar_pop_udaf)),
-        ("covar_samp", F::aggregate(covariance::covar_samp_udaf)),
+        (
+            "covar_pop",
+            F::aggregate(|| co_moment_udaf(PairStatistic::CovariancePopulation)),
+        ),
+        (
+            "covar_samp",
+            F::aggregate(|| co_moment_udaf(PairStatistic::CovarianceSample)),
+        ),
         ("every", F::aggregate(bool_and_or::bool_and_udaf)),
         ("first", F::custom(first_value)),
         ("first_value", F::custom(first_value)),
@@ -901,14 +979,8 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("percentile_cont", F::unknown("percentile_cont")),
         ("percentile_disc", F::unknown("percentile_disc")),
         ("product", F::custom(product)),
-        (
-            "regr_avgx",
-            F::aggregate(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::AvgX, "regr_avgx")))),
-        ),
-        (
-            "regr_avgy",
-            F::aggregate(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::AvgY, "regr_avgy")))),
-        ),
+        ("regr_avgx", F::custom(|input| regr_average(input, true))),
+        ("regr_avgy", F::custom(|input| regr_average(input, false))),
         (
             "regr_count",
             F::aggregate(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::Count, "regr_count")))),
@@ -944,10 +1016,22 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ),
         ("skewness", F::custom(skewness)),
         ("some", F::aggregate(bool_and_or::bool_or_udaf)),
-        ("std", F::aggregate(stddev::stddev_udaf)),
-        ("stddev", F::aggregate(stddev::stddev_udaf)),
-        ("stddev_pop", F::aggregate(stddev::stddev_pop_udaf)),
-        ("stddev_samp", F::aggregate(stddev::stddev_udaf)),
+        (
+            "std",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
+        (
+            "stddev",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
+        (
+            "stddev_pop",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::StddevPopulation)),
+        ),
+        (
+            "stddev_samp",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
         ("string_agg", F::custom(listagg)),
         ("sum", F::custom(spark_sum)),
         (
@@ -958,9 +1042,18 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
             "try_sum",
             F::aggregate(|| Arc::new(AggregateUDF::from(SparkTrySum::new()))),
         ),
-        ("var_pop", F::aggregate(variance::var_pop_udaf)),
-        ("var_samp", F::aggregate(variance::var_samp_udaf)),
-        ("variance", F::aggregate(variance::var_samp_udaf)),
+        (
+            "var_pop",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::VariancePopulation)),
+        ),
+        (
+            "var_samp",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::VarianceSample)),
+        ),
+        (
+            "variance",
+            F::aggregate(|| central_moment_udaf(MomentStatistic::VarianceSample)),
+        ),
         (
             "vector_avg",
             F::aggregate(|| Arc::new(AggregateUDF::from(VectorAvg::new()))),

@@ -762,7 +762,10 @@ impl PlanResolver<'_> {
                     .collect()
             }
             LogicalPlan::Window(window) => {
-                let [Expr::WindowFunction(function)] = window.window_expr.as_slice() else {
+                let [expr] = window.window_expr.as_slice() else {
+                    return None;
+                };
+                let Expr::WindowFunction(function) = expr.clone().unalias_nested().data else {
                     return None;
                 };
                 let mut required = function
@@ -1514,9 +1517,9 @@ impl PlanResolver<'_> {
         Ok((input, replacements))
     }
 
-    /// Rewrites the IN and EXISTS subqueries in the grouping expressions to joins below the
-    /// aggregate, as Spark does (`RewritePredicateSubquery`), and returns the expression that
-    /// replaces each subquery.
+    /// Rewrites the IN, EXISTS and correlated scalar subqueries in the grouping expressions to
+    /// joins below the aggregate, as Spark does (`RewritePredicateSubquery`,
+    /// `RewriteCorrelatedScalarSubquery`), and returns the expression that replaces each subquery.
     fn materialize_grouping_subqueries(
         &self,
         input: LogicalPlan,
@@ -1526,7 +1529,11 @@ impl PlanResolver<'_> {
         let mut subqueries = Vec::new();
         for group in grouping {
             group.expr.apply(|expr| {
-                if matches!(expr, Expr::InSubquery(_) | Expr::Exists(_)) {
+                let correlated = matches!(
+                    expr,
+                    Expr::ScalarSubquery(subquery) if !subquery.outer_ref_columns.is_empty()
+                );
+                if correlated || matches!(expr, Expr::InSubquery(_) | Expr::Exists(_)) {
                     if !subqueries.contains(expr) {
                         subqueries.push(expr.clone());
                     }
@@ -1542,7 +1549,12 @@ impl PlanResolver<'_> {
             .iter()
             .map(|expr| NamedExpr::new(vec![], expr.clone()))
             .collect();
-        let (input, rewritten) = self.rewrite_projection::<ExistsRewriter>(input, named, state)?;
+        // A correlated scalar subquery can be the value of an IN subquery, which becomes a join
+        // whose condition must not hold a subquery, so scalar subqueries are rewritten first.
+        let (input, rewritten) =
+            self.rewrite_projection::<CorrelatedScalarSubqueryRewriter>(input, named, state)?;
+        let (input, rewritten) =
+            self.rewrite_projection::<ExistsRewriter>(input, rewritten, state)?;
         let replacements = subqueries
             .into_iter()
             .zip(rewritten.into_iter().map(|named| named.expr))

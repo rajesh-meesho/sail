@@ -1672,11 +1672,11 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#212@0 as i_item_id, #213@1 as i_item_desc, #214@2 as s_store_id, #215@3 as s_store_name, #216@4 as store_sales_quantity, #217@5 as store_returns_quantity, #218@6 as catalog_sales_quantity]
       SortPreservingMergeExec: [#212@0 ASC, #213@1 ASC, #214@2 ASC, #215@3 ASC], fetch=100
-        ProjectionExec: expr=[#191@0 as #212, #194@1 as #213, #162@2 as #214, #166@3 as #215, stddev(store_sales.#10)@4 as #216, stddev(store_returns.#33)@5 as #217, stddev(catalog_sales.#61)@6 as #218]
+        ProjectionExec: expr=[#191@0 as #212, #194@1 as #213, #162@2 as #214, #166@3 as #215, stddev_samp(store_sales.#10)@4 as #216, stddev_samp(store_returns.#33)@5 as #217, stddev_samp(catalog_sales.#61)@6 as #218]
           SortExec: TopK(fetch=100), expr=[#191@0 ASC, #194@1 ASC, #162@2 ASC, #166@3 ASC], preserve_partitioning=[true]
-            AggregateExec: mode=FinalPartitioned, gby=[#191@0 as #191, #194@1 as #194, #162@2 as #162, #166@3 as #166], aggr=[stddev(store_sales.#10), stddev(store_returns.#33), stddev(catalog_sales.#61)]
+            AggregateExec: mode=FinalPartitioned, gby=[#191@0 as #191, #194@1 as #194, #162@2 as #162, #166@3 as #166], aggr=[stddev_samp(store_sales.#10), stddev_samp(store_returns.#33), stddev_samp(catalog_sales.#61)]
               RepartitionExec: partitioning=Hash([#191@0, #194@1, #162@2, #166@3], 4), input_partitions=1
-                AggregateExec: mode=Partial, gby=[#191@5 as #191, #194@6 as #194, #162@3 as #162, #166@4 as #166], aggr=[stddev(store_sales.#10), stddev(store_returns.#33), stddev(catalog_sales.#61)]
+                AggregateExec: mode=Partial, gby=[#191@5 as #191, #194@6 as #194, #162@3 as #162, #166@4 as #166], aggr=[stddev_samp(store_sales.#10), stddev_samp(store_returns.#33), stddev_samp(catalog_sales.#61)]
                   ProjectionExec: expr=[ss_quantity@0 as #10, sr_return_quantity@1 as #33, cs_quantity@2 as #61, s_store_id@3 as #162, s_store_name@4 as #166, i_item_id@5 as #191, i_item_desc@6 as #194]
                     HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(i_item_sk@0, ss_item_sk@0)], projection=[ss_quantity@4, sr_return_quantity@5, cs_quantity@6, s_store_id@7, s_store_name@8, i_item_id@1, i_item_desc@2]
                       DataSourceExec: file_groups={1 group: [[<tmp>/item.parquet]]}, projection=[i_item_sk, i_item_id, i_item_desc], file_type=parquet
@@ -1989,11 +1989,11 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#390@0 as ca_state, #391@1 as cd_gender, #392@2 as cd_marital_status, #393@3 as cd_dep_count, #394@4 as cnt1, #395@5 as max(cd_dep_count), #396@6 as stddev_samp(cd_dep_count), #397@7 as stddev_samp(cd_dep_count), #398@8 as cd_dep_employed_count, #399@9 as cnt2, #400@10 as max(cd_dep_employed_count), #401@11 as stddev_samp(cd_dep_employed_count), #402@12 as stddev_samp(cd_dep_employed_count), #403@13 as cd_dep_college_count, #404@14 as cnt3, #405@15 as max(cd_dep_college_count), #406@16 as stddev_samp(cd_dep_college_count), #407@17 as stddev_samp(cd_dep_college_count)]
       SortPreservingMergeExec: [#390@0 ASC, #391@1 ASC, #392@2 ASC, #393@3 ASC, #398@8 ASC, #403@13 ASC], fetch=100
-        ProjectionExec: expr=[#26@0 as #390, #32@1 as #391, #33@2 as #392, #37@3 as #393, count(Int64(1))@6 as #394, max(customer_demographics.#37)@7 as #395, stddev(customer_demographics.#37)@8 as #396, stddev(customer_demographics.#37)@8 as #397, #38@4 as #398, count(Int64(1))@6 as #399, max(customer_demographics.#38)@9 as #400, stddev(customer_demographics.#38)@10 as #401, stddev(customer_demographics.#38)@10 as #402, #39@5 as #403, count(Int64(1))@6 as #404, max(customer_demographics.#39)@11 as #405, stddev(customer_demographics.#39)@12 as #406, stddev(customer_demographics.#39)@12 as #407]
+        ProjectionExec: expr=[#26@0 as #390, #32@1 as #391, #33@2 as #392, #37@3 as #393, count(Int64(1))@6 as #394, max(customer_demographics.#37)@7 as #395, stddev_samp(customer_demographics.#37)@8 as #396, stddev_samp(customer_demographics.#37)@8 as #397, #38@4 as #398, count(Int64(1))@6 as #399, max(customer_demographics.#38)@9 as #400, stddev_samp(customer_demographics.#38)@10 as #401, stddev_samp(customer_demographics.#38)@10 as #402, #39@5 as #403, count(Int64(1))@6 as #404, max(customer_demographics.#39)@11 as #405, stddev_samp(customer_demographics.#39)@12 as #406, stddev_samp(customer_demographics.#39)@12 as #407]
           SortExec: TopK(fetch=100), expr=[#26@0 ASC, #32@1 ASC, #33@2 ASC, #37@3 ASC, #38@4 ASC, #39@5 ASC], preserve_partitioning=[true]
-            AggregateExec: mode=FinalPartitioned, gby=[#26@0 as #26, #32@1 as #32, #33@2 as #33, #37@3 as #37, #38@4 as #38, #39@5 as #39], aggr=[count(Int64(1)), max(customer_demographics.#37), stddev(customer_demographics.#37), max(customer_demographics.#38), stddev(customer_demographics.#38), max(customer_demographics.#39), stddev(customer_demographics.#39)]
+            AggregateExec: mode=FinalPartitioned, gby=[#26@0 as #26, #32@1 as #32, #33@2 as #33, #37@3 as #37, #38@4 as #38, #39@5 as #39], aggr=[count(Int64(1)), max(customer_demographics.#37), stddev_samp(customer_demographics.#37), max(customer_demographics.#38), stddev_samp(customer_demographics.#38), max(customer_demographics.#39), stddev_samp(customer_demographics.#39)]
               RepartitionExec: partitioning=Hash([#26@0, #32@1, #33@2, #37@3, #38@4, #39@5], 4), input_partitions=2
-                AggregateExec: mode=Partial, gby=[#26@0 as #26, #32@1 as #32, #33@2 as #33, #37@3 as #37, #38@4 as #38, #39@5 as #39], aggr=[count(Int64(1)), max(customer_demographics.#37), stddev(customer_demographics.#37), max(customer_demographics.#38), stddev(customer_demographics.#38), max(customer_demographics.#39), stddev(customer_demographics.#39)]
+                AggregateExec: mode=Partial, gby=[#26@0 as #26, #32@1 as #32, #33@2 as #33, #37@3 as #37, #38@4 as #38, #39@5 as #39], aggr=[count(Int64(1)), max(customer_demographics.#37), stddev_samp(customer_demographics.#37), max(customer_demographics.#38), stddev_samp(customer_demographics.#38), max(customer_demographics.#39), stddev_samp(customer_demographics.#39)]
                   FilterExec: mark@6 OR mark@7, projection=[#26@0, #32@1, #33@2, #37@3, #38@4, #39@5]
                     HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(#273@0, #0@0)], projection=[#26@1, #32@2, #33@3, #37@4, #38@5, #39@6, mark@7, mark@8]
                       CoalescePartitionsExec
@@ -2636,18 +2636,18 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#133@0 as item_sk, #134@1 as d_date, #135@2 as web_sales, #136@3 as store_sales, #137@4 as web_cumulative, #138@5 as store_cumulative]
       SortPreservingMergeExec: [#133@0 ASC, #134@1 ASC], fetch=100
-        ProjectionExec: expr=[#121@0 as #133, #122@1 as #134, #123@2 as #135, #124@3 as #136, max(x.#123) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 as #137, max(x.#124) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 as #138]
+        ProjectionExec: expr=[#121@0 as #133, #122@1 as #134, #123@2 as #135, #124@3 as #136, #125@4 as #137, #126@5 as #138]
           SortExec: TopK(fetch=100), expr=[#121@0 ASC, #122@1 ASC], preserve_partitioning=[true]
-            FilterExec: max(x.#124) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@5 < max(x.#123) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4
-              BoundedWindowAggExec: wdw=[max(x.#124) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "max(x.#124) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-                BoundedWindowAggExec: wdw=[max(x.#123) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "max(x.#123) PARTITION BY [x.#121] ORDER BY [x.#122 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+            FilterExec: #126@5 < #125@4
+              BoundedWindowAggExec: wdw=[#126: Field { "#126": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                BoundedWindowAggExec: wdw=[#125: Field { "#125": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
                   SortExec: expr=[#121@0 ASC NULLS LAST, #122@1 ASC], preserve_partitioning=[true]
                     RepartitionExec: partitioning=Hash([#121@0], 4), input_partitions=4
                       ProjectionExec: expr=[CASE WHEN #63@0 IS NOT NULL THEN #63@0 ELSE #118@3 END as #121, CASE WHEN #64@1 IS NOT NULL THEN #64@1 ELSE #119@4 END as #122, #65@2 as #123, #120@5 as #124]
                         HashJoinExec: mode=CollectLeft, join_type=Full, on=[(#63@0, #118@0), (#64@1, #119@1)]
                           CoalescePartitionsExec
-                            ProjectionExec: expr=[#3@0 as #63, #36@1 as #64, sum(sum(web_sales.#21)) PARTITION BY [web_sales.#3] ORDER BY [date_dim.#36 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as #65]
-                              BoundedWindowAggExec: wdw=[sum(sum(web_sales.#21)) PARTITION BY [web_sales.#3] ORDER BY [date_dim.#36 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(sum(web_sales.#21)) PARTITION BY [web_sales.#3] ORDER BY [date_dim.#36 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                            ProjectionExec: expr=[#3@0 as #63, #36@1 as #64, #62@3 as #65]
+                              BoundedWindowAggExec: wdw=[#62: Field { "#62": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
                                 SortExec: expr=[#3@0 ASC NULLS LAST, #36@1 ASC], preserve_partitioning=[true]
                                   RepartitionExec: partitioning=Hash([#3@0], 4), input_partitions=4
                                     AggregateExec: mode=FinalPartitioned, gby=[#3@0 as #3, #36@1 as #36], aggr=[sum(web_sales.#21)]
@@ -2661,8 +2661,8 @@ data:
                                             ProjectionExec: expr=[ws_sold_date_sk@0 as #0, ws_item_sk@1 as #3, ws_sales_price@2 as #21]
                                               FilterExec: ws_item_sk@1 IS NOT NULL
                                                 DataSourceExec: file_groups={1 group: [[<tmp>/web_sales.parquet]]}, projection=[ws_sold_date_sk, ws_item_sk, ws_sales_price], file_type=parquet, predicate=ws_item_sk@3 IS NOT NULL AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ws_item_sk_null_count@1 != row_count@0, required_guarantees=[]
-                          ProjectionExec: expr=[#68@0 as #118, #91@1 as #119, sum(sum(store_sales.#79)) PARTITION BY [store_sales.#68] ORDER BY [date_dim.#91 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as #120]
-                            BoundedWindowAggExec: wdw=[sum(sum(store_sales.#79)) PARTITION BY [store_sales.#68] ORDER BY [date_dim.#91 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "sum(sum(store_sales.#79)) PARTITION BY [store_sales.#68] ORDER BY [date_dim.#91 ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+                          ProjectionExec: expr=[#68@0 as #118, #91@1 as #119, #117@3 as #120]
+                            BoundedWindowAggExec: wdw=[#117: Field { "#117": nullable Decimal128(27, 2) }, frame: ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
                               SortExec: expr=[#68@0 ASC NULLS LAST, #91@1 ASC], preserve_partitioning=[true]
                                 RepartitionExec: partitioning=Hash([#68@0], 4), input_partitions=4
                                   AggregateExec: mode=FinalPartitioned, gby=[#68@0 as #68, #91@1 as #91], aggr=[sum(store_sales.#79)]

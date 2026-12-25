@@ -31,8 +31,8 @@ use datafusion_common::{
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
-    Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics, AggregateUDF,
-    AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
+    Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics, AggregateUDFImpl,
+    EmitTo, GroupsAccumulator, Signature, Volatility,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filter_to_nulls;
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
@@ -240,9 +240,8 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn reverse_expr(&self) -> datafusion_expr::ReversedUDAF {
-        datafusion_expr::ReversedUDAF::Reversed(Arc::new(AggregateUDF::new_from_impl(
-            ArrayAgg::default(),
-        )))
+        // A window evaluated over the rows in reversed order would collect each frame backwards.
+        datafusion_expr::ReversedUDAF::NotSupported
     }
 
     fn supports_null_handling_clause(&self) -> bool {

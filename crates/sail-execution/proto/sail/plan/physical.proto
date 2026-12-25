@@ -437,6 +437,15 @@ message ExtendedAggregateUdf {
 message SlidingFrameUdaf {
   string name = 1;
   bytes inner = 2;
+  // The ROWS frame evaluated in lanes, if any.
+  SlidingFrameLanes lanes = 3;
+  // Whether the result depends on the order in which the rows of a frame are added.
+  bool row_ordered = 4;
+}
+
+message SlidingFrameLanes {
+  uint64 preceding = 1;
+  uint64 following = 2;
 }
 
 message PercentileDiscUdaf {

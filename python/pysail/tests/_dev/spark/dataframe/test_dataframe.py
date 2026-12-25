@@ -138,6 +138,17 @@ def test_dataframe_describe_and_summary_string_column(spark):
     }
 
 
+def test_dataframe_describe_and_summary_order(spark):
+    """Return the statistics in the order requested, with Spark's approximate percentiles."""
+    df = spark.createDataFrame([(float(i),) for i in range(1, 101)], "x DOUBLE")
+
+    assert [row.summary for row in df.describe().collect()] == ["count", "mean", "stddev", "min", "max"]
+    rows = df.summary().collect()
+    assert [row.summary for row in rows] == ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"]
+    assert [row.x for row in rows][4:7] == ["25.0", "50.0", "75.0"]
+    assert [row.summary for row in df.summary("max", "count").collect()] == ["max", "count"]
+
+
 def test_dataframe_describe_and_summary_numeric_string_column(spark):
     """Include numeric strings in numeric statistics while counting all strings."""
     df = spark.createDataFrame([("10",), ("20",), ("not-a-number",), (None,)], "value STRING")
