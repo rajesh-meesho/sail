@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::mem::size_of_val;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+use arrow::array::{Array, ArrayRef};
+use arrow::compute::concat;
 use arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
@@ -123,6 +124,7 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
             args: FrameArgs::new(&args),
             batches: VecDeque::new(),
             skip: 0,
+            result: None,
         }))
     }
 
@@ -245,22 +247,57 @@ impl FrameArgs {
     }
 }
 
+/// The most batches a frame keeps before they are concatenated into one.
+const MAX_FRAME_BATCHES: usize = 32;
+
 /// An accumulator that keeps the rows of a window frame in the order they entered it, and
-/// evaluates a new accumulator of the aggregate over them.
+/// evaluates a new accumulator of the aggregate over them when the frame has changed.
 #[derive(Debug)]
 struct FrameAccumulator {
     inner: Arc<AggregateUDF>,
     args: FrameArgs,
-    /// The argument arrays of the rows in the frame, as added.
-    batches: VecDeque<Vec<ArrayRef>>,
+    /// The argument arrays of the rows in the frame, as added, with the memory of the arrays
+    /// that the frame owns: a batch the window passed in is a slice of the window's input.
+    batches: VecDeque<(Vec<ArrayRef>, usize)>,
     /// The number of rows of the first batch that have left the frame.
     skip: usize,
+    /// The result for the rows in the frame, once evaluated.
+    result: Option<ScalarValue>,
 }
 
 impl FrameAccumulator {
+    /// Concatenates the rows of the frame into one batch, which the frame then owns.
+    fn compact(&mut self) -> Result<()> {
+        let columns = self.batches.front().map_or(0, |(batch, _)| batch.len());
+        let mut merged = Vec::with_capacity(columns);
+        for column in 0..columns {
+            let arrays = self
+                .batches
+                .iter()
+                .enumerate()
+                .map(|(i, (batch, _))| {
+                    let array = &batch[column];
+                    if i == 0 {
+                        array.slice(self.skip, array.len() - self.skip)
+                    } else {
+                        Arc::clone(array)
+                    }
+                })
+                .collect::<Vec<_>>();
+            merged.push(concat(
+                &arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>(),
+            )?);
+        }
+        let memory = merged.iter().map(|a| a.get_array_memory_size()).sum();
+        self.batches.clear();
+        self.batches.push_back((merged, memory));
+        self.skip = 0;
+        Ok(())
+    }
+
     fn accumulate(&self) -> Result<Box<dyn Accumulator>> {
         let mut accumulator = self.inner.accumulator(self.args.args())?;
-        for (i, batch) in self.batches.iter().enumerate() {
+        for (i, (batch, _)) in self.batches.iter().enumerate() {
             if i == 0 && self.skip > 0 {
                 let rest = batch
                     .iter()
@@ -278,7 +315,11 @@ impl FrameAccumulator {
 impl Accumulator for FrameAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         if values.first().is_some_and(|array| !array.is_empty()) {
-            self.batches.push_back(values.to_vec());
+            self.batches.push_back((values.to_vec(), 0));
+            self.result = None;
+            if self.batches.len() > MAX_FRAME_BATCHES {
+                self.compact()?;
+            }
         }
         Ok(())
     }
@@ -286,11 +327,14 @@ impl Accumulator for FrameAccumulator {
     /// Removes the oldest rows, which are the ones that leave the frame.
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let mut rows = values.first().map_or(0, |array| array.len());
+        if rows > 0 {
+            self.result = None;
+        }
         while rows > 0 {
             let Some(available) = self
                 .batches
                 .front()
-                .and_then(|batch| batch.first())
+                .and_then(|(batch, _)| batch.first())
                 .map(|array| array.len() - self.skip)
             else {
                 return internal_err!("retracting more rows than the window frame holds");
@@ -312,12 +356,22 @@ impl Accumulator for FrameAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        self.accumulate()?.evaluate()
+        if let Some(result) = &self.result {
+            return Ok(result.clone());
+        }
+        let result = self.accumulate()?.evaluate()?;
+        self.result = Some(result.clone());
+        Ok(result)
     }
 
     fn size(&self) -> usize {
-        // The arrays are slices of the window's input, whose memory is counted there.
-        size_of_val(self) + self.batches.capacity() * size_of_val(&Vec::<ArrayRef>::new())
+        size_of_val(self)
+            + self.batches.capacity() * size_of_val(&(Vec::<ArrayRef>::new(), 0_usize))
+            + self.batches.iter().map(|(_, memory)| memory).sum::<usize>()
+            + self
+                .result
+                .as_ref()
+                .map_or(0, |r| r.size() - size_of_val(r))
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -329,5 +383,67 @@ impl Accumulator for FrameAccumulator {
             "{} over a sliding window frame does not merge states",
             self.inner.name()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{Result, ScalarValue};
+    use datafusion_expr::function::AccumulatorArgs;
+    use datafusion_expr::{AggregateUDF, AggregateUDFImpl};
+    use datafusion_physical_expr::expressions::{Column, Literal};
+    use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+
+    use super::SlidingFrameAggregate;
+    use crate::aggregate::approx_percentile::ApproxPercentileCont;
+
+    fn column(values: &[i64]) -> ArrayRef {
+        Arc::new(Int64Array::from(values.to_vec()))
+    }
+
+    #[test]
+    fn frame_results_follow_the_rows_in_the_frame() -> Result<()> {
+        let udaf =
+            SlidingFrameAggregate::new(Arc::new(AggregateUDF::from(ApproxPercentileCont::new())));
+        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+        let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![
+            Arc::new(Column::new("v", 0)),
+            Arc::new(Literal::new(ScalarValue::Float64(Some(0.5)))),
+        ];
+        let expr_fields = vec![
+            Arc::new(Field::new("v", DataType::Int64, true)),
+            Arc::new(Field::new("p", DataType::Float64, false)),
+        ];
+        let mut accumulator = udaf.create_sliding_accumulator(AccumulatorArgs {
+            return_field: Arc::new(Field::new("r", DataType::Int64, true)),
+            schema: &schema,
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "r",
+            is_distinct: false,
+            exprs: &exprs,
+            expr_fields: &expr_fields,
+        })?;
+        // A frame of 40 or 41 rows, entered one row at a time and left two at a time.
+        let values = (0..200).map(|i| (i * 37) % 101).collect::<Vec<i64>>();
+        let mut start = 0;
+        for end in 1..=values.len() {
+            accumulator.update_batch(&[column(&values[end - 1..end])])?;
+            if end - start > 41 {
+                accumulator.retract_batch(&[column(&values[start..start + 2])])?;
+                start += 2;
+            }
+            let mut frame = values[start..end].to_vec();
+            frame.sort_unstable();
+            let expected = ScalarValue::Int64(Some(frame[frame.len().div_ceil(2) - 1]));
+            assert_eq!(accumulator.evaluate()?, expected);
+            assert_eq!(accumulator.evaluate()?, expected);
+        }
+        Ok(())
     }
 }
