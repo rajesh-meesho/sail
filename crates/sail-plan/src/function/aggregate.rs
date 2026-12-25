@@ -287,7 +287,7 @@ pub(super) fn coerce_string_sum_arguments(
                         };
                         Ok(cast(argument, DataType::Float64))
                     } else {
-                        Ok(try_cast(argument, DataType::Float64))
+                        Ok(legacy_cast_string_to_number(argument, &DataType::Float64))
                     }
                 }
                 _ => Ok(argument),
@@ -1176,8 +1176,9 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         .collect()
 }
 
-/// Aggregate functions whose string argument Spark casts to DOUBLE.
-const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
+/// Aggregate functions whose string argument Spark casts to DOUBLE, also when they run over a
+/// window.
+pub(super) const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
     "avg",
     "corr",
     "covar_pop",
@@ -1668,7 +1669,10 @@ mod tests {
                 coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), false)?;
             assert_eq!(
                 legacy_arguments,
-                vec![try_cast(col("value"), DataType::Float64)]
+                vec![legacy_cast_string_to_number(
+                    col("value"),
+                    &DataType::Float64
+                )]
             );
         }
         Ok(())

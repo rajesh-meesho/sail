@@ -47,8 +47,8 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::{
-    coerce_string_sum_arguments, coerce_string_value_argument, narrow_decimal_sum,
-    widen_decimal_sum_arguments,
+    STRING_AS_DOUBLE_AGGREGATES, coerce_string_sum_arguments, coerce_string_value_argument,
+    narrow_decimal_sum, widen_decimal_sum_arguments,
 };
 use crate::function::common::{
     WinFunction, WinFunctionBuilder, WinFunctionInput, coalesce_to_empty_array,
@@ -64,7 +64,7 @@ lazy_static! {
         list_built_in_window_functions()
             .into_iter()
             .map(|(name, f)| {
-                if STRING_AS_DOUBLE_WINDOW_FUNCTIONS.contains(&name) {
+                if STRING_AS_DOUBLE_AGGREGATES.contains(&name) {
                     (name, string_argument_as_double(f))
                 } else {
                     (name, f)
@@ -72,25 +72,6 @@ lazy_static! {
             })
     );
 }
-
-/// Aggregate window functions whose string argument Spark casts to DOUBLE, other than those
-/// whose builders convert strings themselves.
-const STRING_AS_DOUBLE_WINDOW_FUNCTIONS: &[&str] = &[
-    "corr",
-    "covar_pop",
-    "covar_samp",
-    "kurtosis",
-    "regr_avgx",
-    "regr_avgy",
-    "skewness",
-    "std",
-    "stddev",
-    "stddev_pop",
-    "stddev_samp",
-    "var_pop",
-    "var_samp",
-    "variance",
-];
 
 /// With ANSI mode off, passes a string argument of `f` as a legacy cast to DOUBLE, which is NULL
 /// for text that is not a number.
@@ -749,13 +730,13 @@ fn median(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
-        function_context: _,
+        function_context,
     } = input;
     Ok(cast(
         expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
             fun: WindowFunctionDefinition::AggregateUDF(median::median_udaf()),
             params: WindowFunctionParams {
-                args: arguments,
+                args: coerce_string_value_argument(arguments, None, &function_context)?,
                 partition_by,
                 order_by,
                 window_frame,
@@ -1085,7 +1066,7 @@ mod tests {
     use arrow::datatypes::Schema;
     use datafusion::prelude::SessionContext;
     use datafusion_common::DFSchema;
-    use datafusion_expr::{ExprSchemable, col, try_cast};
+    use datafusion_expr::{ExprSchemable, col};
 
     use super::*;
     use crate::config::PlanConfig;
@@ -1133,7 +1114,7 @@ mod tests {
             let expected_argument = if ansi_mode {
                 cast(col("value"), DataType::Float64)
             } else {
-                try_cast(col("value"), DataType::Float64)
+                legacy_cast_string_to_number(col("value"), &DataType::Float64)
             };
             assert_eq!(sum.params.args, vec![expected_argument]);
             assert_eq!(sum.params.partition_by, partition_by);
