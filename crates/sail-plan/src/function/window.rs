@@ -47,7 +47,7 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::{
-    STRING_AS_DOUBLE_AGGREGATES, coerce_string_sum_arguments, coerce_string_value_argument,
+    STRING_AS_DOUBLE_AGGREGATES, cast_string_arguments_to_double, coerce_string_value_argument,
     narrow_decimal_sum, widen_decimal_sum_arguments,
 };
 use crate::function::common::{
@@ -73,24 +73,16 @@ lazy_static! {
     );
 }
 
-/// With ANSI mode off, passes a string argument of `f` as a legacy cast to DOUBLE, which is NULL
-/// for text that is not a number.
+/// Passes a string argument of `f` as a cast to DOUBLE, as `cast_string_arguments_to_double`
+/// describes.
 fn string_argument_as_double(f: WinFunction) -> WinFunction {
     Arc::new(move |mut input: WinFunctionInput| {
-        if !input.function_context.plan_config.ansi_mode {
-            let schema = input.function_context.schema;
-            input.arguments = input
-                .arguments
-                .into_iter()
-                .map(|arg| {
-                    Ok(if arg.get_type(schema)?.is_string() {
-                        legacy_cast_string_to_number(arg, &DataType::Float64)
-                    } else {
-                        arg
-                    })
-                })
-                .collect::<PlanResult<Vec<_>>>()?;
-        }
+        input.arguments = cast_string_arguments_to_double(
+            input.arguments,
+            None,
+            input.function_context.schema,
+            input.function_context.plan_config.ansi_mode,
+        )?;
         f(input)
     })
 }
@@ -189,7 +181,7 @@ fn spark_sum(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         distinct,
         function_context,
     } = input;
-    let arguments = coerce_string_sum_arguments(
+    let arguments = cast_string_arguments_to_double(
         arguments,
         None,
         function_context.schema.as_ref(),
@@ -1112,7 +1104,7 @@ mod tests {
                 return Err(PlanError::internal("expected window SUM expression"));
             };
             let expected_argument = if ansi_mode {
-                cast(col("value"), DataType::Float64)
+                crate::function::aggregate::ansi_cast_string_to_double(col("value"))?
             } else {
                 legacy_cast_string_to_number(col("value"), &DataType::Float64)
             };
