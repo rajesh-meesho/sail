@@ -66,7 +66,7 @@ fn left_columns<'a>((on, filter): &'a Condition, right: &DFSchema) -> Vec<&'a Co
 
 /// Returns whether the plan reads one table and keeps only the rows of some filter, or reads
 /// a list of values, through projections, aliases, duplicate eliminations and repartitions.
-fn is_selective_relation(plan: &LogicalPlan) -> bool {
+pub(crate) fn is_selective_relation(plan: &LogicalPlan) -> bool {
     let mut filtered = false;
     let mut node = plan;
     loop {

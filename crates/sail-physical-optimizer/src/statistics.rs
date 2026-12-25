@@ -600,6 +600,24 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
 
         let mut adjusted_rows = rows;
         let mut modified = false;
+        let mut recompute_bytes = false;
+
+        // DataFusion estimates an anti join as the outer rows minus a semi join estimate that
+        // assumes every key matches, which is a lower bound that nears zero when the outer
+        // input is filtered. The outer row count is used instead, as Spark does.
+        let outer = match join.join_type() {
+            JoinType::LeftAnti => Some(&input_bases[0]),
+            JoinType::RightAnti => Some(&input_bases[1]),
+            _ => None,
+        };
+        if let Some(&outer_rows) = outer.and_then(|stats| stats.num_rows.get_value())
+            && outer_rows > rows
+        {
+            adjusted_rows = outer_rows;
+            base.num_rows = Precision::Inexact(adjusted_rows);
+            modified = true;
+            recompute_bytes = true;
+        }
 
         if join.filter().is_some()
             && rows > 0
@@ -615,7 +633,8 @@ impl StatisticsProvider for HashJoinStatisticsProvider {
 
         if base.total_byte_size.get_value().is_none() || modified {
             let schema = join.schema();
-            let estimated_bytes = if let Some(&builtin_bytes) = base.total_byte_size.get_value()
+            let estimated_bytes = if !recompute_bytes
+                && let Some(&builtin_bytes) = base.total_byte_size.get_value()
                 && rows > 0
             {
                 let ratio = (adjusted_rows as f64) / (rows as f64);
