@@ -8,8 +8,8 @@ pub mod encode_decode;
 pub mod format_float;
 pub mod format_number;
 pub mod initcap;
-pub mod java_regex;
 pub mod jaro_winkler;
+pub mod java_regex;
 pub mod length;
 pub mod levenshtein;
 pub mod lower;
@@ -34,3 +34,4 @@ pub mod upper;
 mod utils;
 
 pub use utils::decimal_format;
+pub(crate) use utils::memo;

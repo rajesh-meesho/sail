@@ -7,9 +7,24 @@ mod blocks;
 mod columns;
 mod translate;
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 pub(crate) use columns::{Patterns, Strings, coerce_arguments, finish, rows};
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use translate::{Anchors, translate};
+
+/// The most patterns that [`JavaRegex::shared`] keeps compiled.
+const SHARED_CAPACITY: usize = 256;
+
+/// Compiled expressions by pattern, with the time each was last used.
+#[derive(Default)]
+struct SharedExpressions {
+    expressions: HashMap<String, (Arc<JavaRegex>, u64)>,
+    clock: u64,
+}
+
+static SHARED: LazyLock<Mutex<SharedExpressions>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone)]
 enum Engine {
@@ -39,6 +54,11 @@ pub struct JavaRegex {
     /// The pattern with exact anchors, used for haystacks whose line terminators or non-ASCII
     /// characters change what the anchors match.
     exact: Option<Engine>,
+    /// The pattern without those anchors. A haystack it does not match from a position has no
+    /// exact match from there, so it skips the slower exact search.
+    loose: Option<regex::Regex>,
+    /// The part before a final `.*$`; see [`translate::Translation::prefix`].
+    prefix: Option<regex::Regex>,
     anchors: Anchors,
     groups: usize,
     names: Vec<(String, usize)>,
@@ -49,6 +69,7 @@ pub struct JavaRegex {
 pub struct Groups {
     spans: Vec<Option<(usize, usize)>>,
     locations: Option<regex::CaptureLocations>,
+    prefix_locations: Option<regex::CaptureLocations>,
 }
 
 impl Groups {
@@ -64,6 +85,13 @@ impl Groups {
 
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+fn has_line_terminator(haystack: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    memchr::memchr2(b'\n', b'\r', bytes).is_some()
+        || (memchr::memchr2(0xC2, 0xE2, bytes).is_some()
+            && haystack.chars().any(is_line_terminator))
 }
 
 fn has_line_terminator_other_than_newline(haystack: &str) -> bool {
@@ -93,14 +121,62 @@ impl JavaRegex {
                     .map_err(error)?,
             ),
         };
+        // The engines can reject what the translation writes, in which case the shortcuts
+        // are left out.
+        let shortcut = |pattern: &Option<String>| {
+            pattern
+                .as_deref()
+                .and_then(|pattern| regex::Regex::new(pattern).ok())
+        };
         Ok(Self {
             pattern: pattern.to_string(),
             plain,
+            loose: exact.as_ref().and(shortcut(&translation.loose)),
             exact,
+            prefix: shortcut(&translation.prefix),
             anchors: translation.anchors,
             groups: translation.groups,
             names: translation.names,
         })
+    }
+
+    /// The compiled expression for a pattern, from a cache that all queries share, so that a
+    /// pattern compiles once rather than once per batch. Threads that use the expression at
+    /// once share its match caches.
+    pub fn shared(pattern: &str) -> Result<Arc<Self>> {
+        let lock = || SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut shared = lock();
+            shared.clock += 1;
+            let clock = shared.clock;
+            if let Some((regex, used)) = shared.expressions.get_mut(pattern) {
+                *used = clock;
+                return Ok(Arc::clone(regex));
+            }
+        }
+        let regex = Arc::new(Self::new(pattern)?);
+        let mut shared = lock();
+        if shared.expressions.len() >= SHARED_CAPACITY {
+            let oldest = shared
+                .expressions
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(pattern, _)| pattern.clone());
+            if let Some(oldest) = oldest {
+                shared.expressions.remove(&oldest);
+            }
+        }
+        let clock = shared.clock;
+        shared
+            .expressions
+            .insert(pattern.to_string(), (Arc::clone(&regex), clock));
+        Ok(regex)
+    }
+
+    /// The compiled expression for a pattern, from the shared cache, with match caches of its
+    /// own, for one thread that matches it against many values.
+    pub fn owned(pattern: &str) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self::shared(pattern)?.as_ref().clone()))
     }
 
     /// The Java pattern.
@@ -128,12 +204,15 @@ impl JavaRegex {
                 Engine::Plain(regex) => Some(regex.capture_locations()),
                 Engine::Fancy(_) => None,
             },
+            prefix_locations: self.prefix.as_ref().map(|p| p.capture_locations()),
         }
     }
 
-    fn engine(&self, haystack: &str) -> &Engine {
+    /// The engine for a haystack, and the loose expression that filters its searches when it
+    /// is the exact one.
+    fn engine(&self, haystack: &str) -> (&Engine, Option<&regex::Regex>) {
         let Some(exact) = &self.exact else {
-            return &self.plain;
+            return (&self.plain, None);
         };
         let Anchors {
             end,
@@ -146,18 +225,84 @@ impl JavaRegex {
             || (line_start && (haystack.is_empty() || ends_with_terminator))
             || ((line_end || line_start) && has_line_terminator_other_than_newline(haystack))
             || (word && !haystack.is_ascii());
-        if needs_exact { exact } else { &self.plain }
+        if needs_exact {
+            (exact, self.loose.as_ref())
+        } else {
+            (&self.plain, None)
+        }
+    }
+
+    /// The first position from `start` where the loose expression matches, which is where an
+    /// exact search can start, or `None` if it does not match.
+    fn filtered_start(
+        filter: Option<&regex::Regex>,
+        haystack: &str,
+        start: usize,
+    ) -> Option<usize> {
+        match filter {
+            Some(filter) => filter.find_at(haystack, start).map(|m| m.start()),
+            None => Some(start),
+        }
+    }
+
+    /// The groups of the whole haystack as a match of a `^P.*$` pattern, from a match of `P`,
+    /// or `None` if the full expression must decide.
+    fn prefix_captures(&self, haystack: &str, groups: &mut Groups) -> Option<bool> {
+        let prefix = self.prefix.as_ref()?;
+        let locations = groups
+            .prefix_locations
+            .get_or_insert_with(|| prefix.capture_locations());
+        // Where `P` does not match, neither does the pattern.
+        let Some(found) = prefix.captures_read(locations, haystack) else {
+            return Some(false);
+        };
+        if has_line_terminator(&haystack[found.end()..]) {
+            return None;
+        }
+        groups.spans.clear();
+        groups.spans.push(Some((0, haystack.len())));
+        groups
+            .spans
+            .extend((1..locations.len()).map(|i| locations.get(i)));
+        Some(true)
+    }
+
+    /// The span of the whole haystack as a match of a `^P.*$` pattern, from a match of `P`, or
+    /// `None` if the full expression must decide.
+    fn prefix_match(&self, haystack: &str) -> Option<Option<(usize, usize)>> {
+        let found = self.prefix.as_ref()?.find(haystack);
+        match found {
+            None => Some(None),
+            Some(found) if !has_line_terminator(&haystack[found.end()..]) => {
+                Some(Some((0, haystack.len())))
+            }
+            Some(_) => None,
+        }
     }
 
     /// Whether the expression matches anywhere in the haystack.
     pub fn is_match(&self, haystack: &str) -> Result<bool> {
-        match self.engine(haystack) {
+        if let Some(found) = self.prefix_match(haystack) {
+            return Ok(found.is_some());
+        }
+        let (engine, filter) = self.engine(haystack);
+        if filter.is_some() {
+            return Ok(Self::find_at((engine, filter), haystack, 0)?.is_some());
+        }
+        match engine {
             Engine::Plain(regex) => Ok(regex.is_match(haystack)),
             Engine::Fancy(regex) => regex.is_match(haystack).map_err(runtime_error),
         }
     }
 
-    fn find_at(engine: &Engine, haystack: &str, start: usize) -> Result<Option<(usize, usize)>> {
+    fn find_at(
+        (engine, filter): (&Engine, Option<&regex::Regex>),
+        haystack: &str,
+        start: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(start) = Self::filtered_start(filter, haystack, start) else {
+            return Ok(None);
+        };
         match engine {
             Engine::Plain(regex) => {
                 Ok(regex.find_at(haystack, start).map(|m| (m.start(), m.end())))
@@ -170,11 +315,14 @@ impl JavaRegex {
     }
 
     fn captures_at(
-        engine: &Engine,
+        (engine, filter): (&Engine, Option<&regex::Regex>),
         haystack: &str,
         start: usize,
         groups: &mut Groups,
     ) -> Result<bool> {
+        let Some(start) = Self::filtered_start(filter, haystack, start) else {
+            return Ok(false);
+        };
         match engine {
             Engine::Plain(regex) => {
                 let locations = groups
@@ -207,11 +355,17 @@ impl JavaRegex {
 
     /// The span of the first match, as `Matcher.find` gives it.
     pub fn find(&self, haystack: &str) -> Result<Option<(usize, usize)>> {
+        if let Some(found) = self.prefix_match(haystack) {
+            return Ok(found);
+        }
         Self::find_at(self.engine(haystack), haystack, 0)
     }
 
     /// The first match, with its groups, as `Matcher.find` gives it.
     pub fn captures(&self, haystack: &str, groups: &mut Groups) -> Result<bool> {
+        if let Some(found) = self.prefix_captures(haystack, groups) {
+            return Ok(found);
+        }
         Self::captures_at(self.engine(haystack), haystack, 0, groups)
     }
 
@@ -231,6 +385,12 @@ impl JavaRegex {
         haystack: &str,
         mut f: impl FnMut((usize, usize)) -> Result<()>,
     ) -> Result<()> {
+        if let Some(found) = self.prefix_match(haystack) {
+            return match found {
+                Some(span) => f(span),
+                None => Ok(()),
+            };
+        }
         let engine = self.engine(haystack);
         let mut start = 0;
         while let Some(span) = Self::find_at(engine, haystack, start)? {
@@ -250,6 +410,10 @@ impl JavaRegex {
         groups: &mut Groups,
         mut f: impl FnMut(&Groups) -> Result<()>,
     ) -> Result<()> {
+        // A pattern that starts with `^` matches at most once.
+        if let Some(found) = self.prefix_captures(haystack, groups) {
+            return if found { f(groups) } else { Ok(()) };
+        }
         let engine = self.engine(haystack);
         let mut start = 0;
         while Self::captures_at(engine, haystack, start, groups)? {
@@ -398,18 +562,21 @@ impl JavaRegex {
         out.push_str(&haystack[..from]);
         let region = &haystack[from..];
         let mut last = 0;
-        self.for_each_captures(region, groups, |groups| {
+        let uses_groups = replacement
+            .0
+            .as_ref()
+            .is_ok_and(|pieces| pieces.iter().any(|p| matches!(p, Piece::Group(_))));
+        let mut replace = |groups: Option<&Groups>, (start, end): (usize, usize)| {
             let pieces = replacement
                 .0
                 .as_ref()
                 .map_err(|e| DataFusionError::Execution(e.clone()))?;
-            let (start, end) = groups.whole();
             out.push_str(&region[last..start]);
             for piece in pieces {
                 match piece {
                     Piece::Literal(text) => out.push_str(text),
                     Piece::Group(group) => {
-                        if let Some((s, e)) = groups.get(*group) {
+                        if let Some((s, e)) = groups.and_then(|groups| groups.get(*group)) {
                             out.push_str(&region[s..e]);
                         }
                     }
@@ -417,7 +584,15 @@ impl JavaRegex {
             }
             last = end;
             Ok(())
-        })?;
+        };
+        // Spans are enough for a replacement without group references, and cheaper to find.
+        if uses_groups {
+            self.for_each_captures(region, groups, |groups| {
+                replace(Some(groups), groups.whole())
+            })?;
+        } else {
+            self.for_each_match(region, |span| replace(None, span))?;
+        }
         out.push_str(&region[last..]);
         Ok(())
     }
@@ -548,6 +723,7 @@ mod tests {
     /// Results of Spark 4.3 on JDK 17 for each function, pattern and input.
     #[test]
     fn results_match_spark() -> Result<()> {
+        const URL: &str = "^https?://(?:www\\.)?([^/]+)/.*$";
         let replacements = [
             ("aaab", "a*+", "x", "xxbx"),
             ("aaab", "a?+", "x", "xxxxbx"),
@@ -578,6 +754,15 @@ mod tests {
             ),
             ("a b\u{3000}c", "[\\s]+", "_", "a_b\u{3000}c"),
             ("a.b+c", "\\Q.b+\\E", "-", "a-c"),
+            ("https://www.a.com/x", URL, "$1", "a.com"),
+            ("http://b.org/p\nq", URL, "$1", "http://b.org/p\nq"),
+            ("http://c.net/p\n", URL, "$1", "c.net\n"),
+            ("http://d.io/p\u{2028}", URL, "$1", "d.io\u{2028}"),
+            ("http://e.in/ü€", URL, "<$1>", "<e.in>"),
+            ("ftp://x/", URL, "$1", "ftp://x/"),
+            ("साड़ी saree", "\\bsaree\\b", "X", "साड़ी X"),
+            ("करsaree", "\\bsaree\\b", "X", "करsaree"),
+            ("साड़ीsaree", "\\bsaree\\b", "X", "साड़ीX"),
             ("a\r\nb", ".", "x", "x\r\nx"),
             ("a\nb\n", "(?m)$", "!", "a!\nb!\n!"),
         ];
@@ -617,6 +802,14 @@ mod tests {
             ("aa", "^a{2}+$", true),
             ("aab", "a++b", true),
             ("aaa", "a++a", false),
+            ("aaaaaa", "^a{2}{3}$", false),
+            ("aa", "^a{2}{3}$", true),
+            ("a", "a{1,2}{3}", true),
+            ("ab", "{2}ab", true),
+            ("a", "(a)\\2", false),
+            ("A", "\\101", false),
+            ("aa01", "(a)\\101", true),
+            ("a01", "(a)\\101", false),
         ];
         for (input, pattern, expected) in matches_spark {
             assert_eq!(matches(pattern, input), expected, "{pattern} on {input:?}");
@@ -630,6 +823,9 @@ mod tests {
             "(?P<n>a)",
             "a{2,1}",
             "(",
+            "a{2}{x}",
+            "a{2}*",
+            "\\p{IsEmoji}",
         ] {
             assert!(JavaRegex::new(pattern).is_err(), "{pattern}");
         }
@@ -651,6 +847,48 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(all, ["", "b", "", ""]);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_expressions_are_reused() -> Result<()> {
+        let a = JavaRegex::shared("shared-test-[0-9]+")?;
+        let b = JavaRegex::shared("shared-test-[0-9]+")?;
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(JavaRegex::shared("shared-test-(").is_err());
+        assert!(!Arc::ptr_eq(&a, &JavaRegex::owned("shared-test-[0-9]+")?));
+        Ok(())
+    }
+
+    #[test]
+    fn loose_and_prefix_forms_agree_with_the_full_expression() -> Result<()> {
+        let regex = JavaRegex::new(r"\bsaree\b")?;
+        assert!(regex.loose.is_some());
+        let haystack = "साड़ी saree";
+        assert_eq!(
+            regex.find(haystack)?,
+            Some((haystack.len() - 5, haystack.len()))
+        );
+        assert_eq!(regex.find("करsaree sarees")?, None);
+        let regex = JavaRegex::new(r"^https?://(?:www\.)?([^/]+)/.*$")?;
+        assert!(regex.prefix.is_some());
+        let mut groups = regex.groups();
+        assert!(regex.captures("http://a.b/c\r", &mut groups)?);
+        assert_eq!(groups.get(1), Some((7, 10)));
+        assert_eq!(groups.whole(), (0, 12));
+        assert!(regex.captures("http://a.b/c", &mut groups)?);
+        assert_eq!(groups.whole(), (0, 12));
+        assert!(!regex.captures("http://a.b/c\nd", &mut groups)?);
+        for pattern in [
+            "^a|b.*$",
+            "(?m)^a.*$",
+            "(?s)^a.*$",
+            "^a.*\\b$",
+            "^a.*$b",
+            "^a.*?$",
+        ] {
+            assert!(JavaRegex::new(pattern)?.prefix.is_none(), "{pattern}");
+        }
         Ok(())
     }
 

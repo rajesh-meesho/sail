@@ -162,9 +162,8 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
             let pattern_len = pattern.len_();
             let idx_len = idx.len();
 
-            let pattern_scalar_opt = (pattern_len == 1 && pattern.is_valid_(0))
-                .then(|| parse_regex(RegexpExtract::NAME, pattern.value_(0)))
-                .transpose()?;
+            // A scalar pattern is compiled when a row first needs it.
+            let mut pattern_scalar_opt = None;
             let idx_scalar_opt = (idx_len == 1 && idx.is_valid(0)).then(|| idx.value(0));
             let is_pattern_null = pattern_len == 1 && pattern.is_null_(0);
             let is_idx_null = idx_len == 1 && idx.is_null(0);
@@ -187,6 +186,10 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
                 if pattern_is_null || idx_is_null || values.is_null(i) {
                     builder.append_null();
                 } else {
+                    if pattern_len == 1 && pattern_scalar_opt.is_none() {
+                        pattern_scalar_opt =
+                            Some(owned_regex(RegexpExtract::NAME, pattern.value_(0))?);
+                    }
                     let re = regex_memo.resolve(
                         pattern_scalar_opt.as_ref(),
                         || pattern.value_(i),
@@ -228,9 +231,8 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
             let pattern_len = pattern.len_();
             let idx_len = idx.len();
 
-            let pattern_scalar_opt = (pattern_len == 1 && pattern.is_valid_(0))
-                .then(|| parse_regex(RegexpExtractAll::NAME, pattern.value_(0)))
-                .transpose()?;
+            // A scalar pattern is compiled when a row first needs it.
+            let mut pattern_scalar_opt = None;
             let idx_scalar_opt = (idx_len == 1 && idx.is_valid(0)).then(|| idx.value(0));
             let is_pattern_null = pattern_len == 1 && pattern.is_null_(0);
             let is_idx_null = idx_len == 1 && idx.is_null(0);
@@ -253,6 +255,10 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
                 if pattern_is_null || idx_is_null || values.is_null(i) {
                     builder.append_null();
                 } else {
+                    if pattern_len == 1 && pattern_scalar_opt.is_none() {
+                        pattern_scalar_opt =
+                            Some(owned_regex(RegexpExtractAll::NAME, pattern.value_(0))?);
+                    }
                     let re = regex_memo.resolve(
                         pattern_scalar_opt.as_ref(),
                         || pattern.value_(i),
@@ -320,7 +326,6 @@ fn coerce_regexp_extract_types(
 
 trait StringArrayLike {
     fn len_(&self) -> usize;
-    fn is_valid_(&self, i: usize) -> bool;
     fn is_null_(&self, i: usize) -> bool;
     fn value_(&self, i: usize) -> &str;
 }
@@ -328,9 +333,6 @@ trait StringArrayLike {
 impl<O: OffsetSizeTrait> StringArrayLike for GenericStringArray<O> {
     fn len_(&self) -> usize {
         self.len()
-    }
-    fn is_valid_(&self, i: usize) -> bool {
-        self.is_valid(i)
     }
     fn is_null_(&self, i: usize) -> bool {
         self.is_null(i)
@@ -355,9 +357,6 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
     fn len_(&self) -> usize {
         (**self).len_()
     }
-    fn is_valid_(&self, i: usize) -> bool {
-        (**self).is_valid_(i)
-    }
     fn is_null_(&self, i: usize) -> bool {
         (**self).is_null_(i)
     }
@@ -366,8 +365,12 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
     }
 }
 
-fn parse_regex(function_name: &str, pattern: &str) -> Result<JavaRegex> {
-    JavaRegex::new(pattern).map_err(|e| generic_exec_err(function_name, &e.to_string()))
+fn parse_regex(function_name: &str, pattern: &str) -> Result<Arc<JavaRegex>> {
+    JavaRegex::shared(pattern).map_err(|e| generic_exec_err(function_name, &e.to_string()))
+}
+
+fn owned_regex(function_name: &str, pattern: &str) -> Result<Arc<JavaRegex>> {
+    JavaRegex::owned(pattern).map_err(|e| generic_exec_err(function_name, &e.to_string()))
 }
 
 fn validate_group_idx(function_name: &str, group_idx: i64) -> Result<usize> {

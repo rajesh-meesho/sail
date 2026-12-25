@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, StringBuilder};
@@ -10,8 +11,19 @@ use datafusion_expr::{
 };
 
 use crate::scalar::string::java_regex::{
-    Patterns, Replacement, Strings, coerce_arguments, finish, rows,
+    Groups, Patterns, Replacement, Strings, coerce_arguments, finish, rows,
 };
+
+/// The most pairs of pattern and replacement whose parsed form a batch keeps.
+const MAX_PARSED: usize = 512;
+
+/// A parsed replacement, with the groups its matches reuse.
+struct Parsed {
+    pattern: String,
+    replacement: String,
+    groups: Groups,
+    parsed: Replacement,
+}
 
 /// `regexp_replace(str, regexp, rep[, position])` with a Java regular expression and the
 /// replacement syntax of `Matcher.appendReplacement`. Matching starts at `position`, counted
@@ -93,7 +105,11 @@ impl ScalarUDFImpl for RegexpReplace {
         let position = position.map(|p| p.to_array(rows)).transpose()?;
         let positions = position.as_ref().map(|p| p.as_primitive::<Int32Type>());
         let mut builder = StringBuilder::with_capacity(rows, 0);
-        let mut parsed: Option<(String, String, Replacement)> = None;
+        // The parsed replacements of the batch, by pattern and replacement, and the entry of
+        // the last row, which the next row most often uses again.
+        let mut parsed: Vec<Parsed> = vec![];
+        let mut index: HashMap<(String, String), usize> = HashMap::new();
+        let mut last = 0;
         let mut out = String::new();
         for row in 0..rows {
             // The pattern of a row is compiled only when the other arguments are not null.
@@ -131,20 +147,33 @@ impl ScalarUDFImpl for RegexpReplace {
                 continue;
             };
             let reuse = parsed
-                .as_ref()
-                .is_some_and(|(p, r, _)| p == regex.as_str() && r == replacement);
+                .get(last)
+                .is_some_and(|p| p.pattern == regex.as_str() && p.replacement == replacement);
             if !reuse {
-                parsed = Some((
-                    regex.as_str().to_string(),
-                    replacement.to_string(),
-                    regex.replacement(replacement),
-                ));
+                let key = (regex.as_str().to_string(), replacement.to_string());
+                last = match index.get(&key) {
+                    Some(i) => *i,
+                    None => {
+                        if parsed.len() >= MAX_PARSED {
+                            parsed.clear();
+                            index.clear();
+                        }
+                        parsed.push(Parsed {
+                            groups: regex.groups(),
+                            parsed: regex.replacement(replacement),
+                            pattern: key.0.clone(),
+                            replacement: key.1.clone(),
+                        });
+                        index.insert(key, parsed.len() - 1);
+                        parsed.len() - 1
+                    }
+                };
             }
-            let Some((_, _, replacement)) = &parsed else {
+            let Some(entry) = parsed.get_mut(last) else {
                 return internal_err!("regexp_replace replacement was not parsed");
             };
             out.clear();
-            regex.replace_all(value, from, replacement, &mut regex.groups(), &mut out)?;
+            regex.replace_all(value, from, &entry.parsed, &mut entry.groups, &mut out)?;
             builder.append_value(&out);
         }
         finish(Arc::new(builder.finish()), scalar)

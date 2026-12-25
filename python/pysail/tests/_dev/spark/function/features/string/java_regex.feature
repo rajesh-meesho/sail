@@ -126,6 +126,43 @@ Feature: Regular expressions follow java.util.regex
         | a    | b    | c                | d           |
         | true | true | /é/ /ab_c/ /d1/ | X कcat cats |
 
+  Rule: A pattern that ends with a dot star and a dollar matches as in Java
+
+    Scenario: The match ends before a final line terminator
+      When query
+        """
+        SELECT
+          regexp_replace('https://www.a.com/x', r'^https?://(?:www\.)?([^/]+)/.*$', '$1') AS a,
+          hex(regexp_replace(concat('http://c.net/p', char(10)), r'^https?://(?:www\.)?([^/]+)/.*$', '$1')) AS b,
+          hex(regexp_replace(concat('http://c.net/p', char(13)), r'^https?://(?:www\.)?([^/]+)/.*$', '<$1>')) AS c,
+          hex(regexp_replace(concat('http://b.org/p', char(10), 'q'), r'^https?://(?:www\.)?([^/]+)/.*$', '$1')) AS d,
+          regexp_extract('http://e.in/ü€', r'^https?://(?:www\.)?([^/]+)/.*$', 1) AS e,
+          'ftp://x/' RLIKE r'^https?://([^/]+)/.*$' AS f,
+          concat('http://x/', char(13), char(10)) RLIKE r'^https?://([^/]+)/.*$' AS g,
+          concat('http://x/', char(10), char(10)) RLIKE r'^https?://([^/]+)/.*$' AS h
+        """
+      Then query result
+        | a     | b            | c                | d                              | e    | f     | g    | h     |
+        | a.com | 632E6E65740A | 3C632E6E65743E0D | 687474703A2F2F622E6F72672F700A71 | e.in | false | true | false |
+
+  Rule: A word boundary is found on rows that contain the rest of the pattern
+
+    Scenario: Rows with and without the word around non-ASCII letters
+      When query
+        """
+        SELECT id, regexp_replace(s, r'\bsaree\b', 'X') = r AS replaced, s RLIKE r'\bsaree\b' AS m
+        FROM VALUES (1, 'साड़ी saree', 'साड़ी X'), (2, 'साड़ीsaree', 'साड़ीX'), (3, 'करsaree', 'करsaree'),
+                    (4, 'sarees saree', 'sarees X'), (5, 'no match', 'no match') AS t(id, s, r)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | replaced | m     |
+        | 1  | true     | true  |
+        | 2  | true     | true  |
+        | 3  | true     | false |
+        | 4  | true     | true  |
+        | 5  | true     | false |
+
   Rule: An empty match may follow a nonempty match
 
     Scenario: Functions see the empty matches that Matcher.find returns
@@ -199,6 +236,49 @@ Feature: Regular expressions follow java.util.regex
         | result |
         | xyz    |
 
+  Rule: A pattern is compiled only for rows whose other arguments are not null
+
+    Scenario: An invalid literal pattern with a null input gives null
+      When query
+        """
+        SELECT
+          regexp_replace(NULL, '(', 'x') AS a,
+          regexp_extract(CAST(NULL AS STRING), '(', 1) AS b,
+          regexp_extract_all(CAST(NULL AS STRING), '(', 1) AS c,
+          split(CAST(NULL AS STRING), '(') AS d,
+          regexp_count(CAST(NULL AS STRING), '(') AS e
+        """
+      Then query result
+        | a    | b    | c    | d    | e    |
+        | NULL | NULL | NULL | NULL | NULL |
+
+    Scenario: str_to_map with a null delimiter gives null
+      When query
+        """
+        SELECT str_to_map(s, ',', CAST(NULL AS STRING)) AS m
+        FROM VALUES ('a:1'), ('b:2') AS t(s)
+        """
+      Then query result
+        | m    |
+        | NULL |
+        | NULL |
+
+  Rule: Counted repeats and back-references compile as in Java
+
+    Scenario: A repeat after a repeat and a reference to a missing group
+      When query
+        """
+        SELECT
+          'aaaaaa' RLIKE '^a{2}{3}$' AS a,
+          'aa' RLIKE '^a{2}{3}$' AS b,
+          'a' RLIKE r'(a)\2' AS c,
+          'A' RLIKE r'\101' AS d,
+          'aa01' RLIKE r'(a)\101' AS e
+        """
+      Then query result
+        | a     | b    | c     | d     | e    |
+        | false | true | false | false | true |
+
   Rule: Matching starts at the position counted in characters
 
     Scenario: regexp_replace replaces matches from the position
@@ -235,3 +315,5 @@ Feature: Regular expressions follow java.util.regex
         | [[]        |
         | (?P<n>a)   |
         | a{2,1}     |
+        | a{2}*      |
+        | \\p{IsEmoji} |
