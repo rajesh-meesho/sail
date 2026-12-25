@@ -2,7 +2,7 @@
 
 use chumsky::container::OrderedSeq;
 use chumsky::extra::ParserExtra;
-use chumsky::prelude::{any, choice, just, none_of};
+use chumsky::prelude::{any, choice, just, none_of, one_of};
 use chumsky::{IterParser, Parser};
 
 use crate::options::ParserOptions;
@@ -125,12 +125,11 @@ where
         just("\\Z").map(|_| Char::One('\x1a')),
         just("\\%").map(|_| Char::Two('\\', '%')),
         just("\\_").map(|_| Char::Two('\\', '_')),
+        // Spark reads an octal escape only as three digits up to `\177`, and `\0` as NUL.
         just('\\')
-            .ignore_then(octal().repeated().at_least(1).at_most(3).to_slice())
+            .ignore_then(one_of("01").then(octal()).then(octal()).to_slice())
             .map_with(|s, e| Char::from_str::<8>(s, e.slice())),
-        just("\\x")
-            .ignore_then(hex().repeated().at_least(1).at_most(2).to_slice())
-            .map_with(|s, e| Char::from_str::<16>(s, e.slice())),
+        just("\\0").map(|_| Char::One('\0')),
         just("\\u")
             .ignore_then(hex().repeated().exactly(4).to_slice())
             .map_with(|s, e| Char::from_str::<16>(s, e.slice())),
@@ -361,6 +360,16 @@ mod tests {
     use super::StringValue;
     use crate::options::ParserOptions;
     use crate::token::StringStyle;
+
+    #[test]
+    fn test_escapes_follow_spark() {
+        let value = StringStyle::SingleQuoted { prefix: None }
+            .parse(r"'\5\12\777\101\0\x41\a\u004'", &ParserOptions::default());
+        assert!(matches!(
+            value,
+            StringValue::Valid { value, .. } if value == "512777A\0x41au004"
+        ));
+    }
 
     #[test]
     fn test_invalid_escape_preserves_first_error() {
