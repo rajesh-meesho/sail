@@ -29,6 +29,7 @@ use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
 use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
 use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
+use sail_function::aggregate::decimal_sum::DecimalSum;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
@@ -171,11 +172,23 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         arguments
     };
-    let (arguments, decimal_result) =
-        widen_decimal_sum_arguments(arguments, function_context.schema.as_ref())?;
+    let decimal_sum = wide_decimal_sum_result(&arguments, function_context.schema.as_ref())?;
+    let (func, arguments, decimal_result) = match decimal_sum {
+        // Sums the 128-bit values into an exact 256-bit total without casting each value.
+        Some(result) if !distinct && order_by.is_empty() => (
+            Arc::new(AggregateUDF::from(DecimalSum::new())),
+            arguments,
+            Some(result),
+        ),
+        _ => {
+            let (arguments, decimal_result) =
+                widen_decimal_sum_arguments(arguments, function_context.schema.as_ref())?;
+            (sum::sum_udaf(), arguments, decimal_result)
+        }
+    };
 
     let sum = expr::Expr::AggregateFunction(AggregateFunction {
-        func: sum::sum_udaf(),
+        func,
         params: AggregateFunctionParams {
             args: arguments,
             distinct,
@@ -205,20 +218,35 @@ pub(super) fn widen_decimal_sum_arguments(
     arguments: Vec<expr::Expr>,
     schema: &DFSchema,
 ) -> PlanResult<(Vec<expr::Expr>, Option<DataType>)> {
+    let Some(result) = wide_decimal_sum_result(&arguments, schema)? else {
+        return Ok((arguments, None));
+    };
     let [argument] = arguments.as_slice() else {
         return Ok((arguments, None));
+    };
+    let DataType::Decimal128(precision, scale) = argument.get_type(schema)? else {
+        return Ok((arguments, None));
+    };
+    let argument = cast(argument.clone(), DataType::Decimal256(precision, scale));
+    Ok((vec![argument], Some(result)))
+}
+
+/// The type to narrow the total of `SUM` to, for a single decimal argument whose total may not
+/// fit the result type.
+fn wide_decimal_sum_result(
+    arguments: &[expr::Expr],
+    schema: &DFSchema,
+) -> PlanResult<Option<DataType>> {
+    let [argument] = arguments else {
+        return Ok(None);
     };
     match argument.get_type(schema)? {
         DataType::Decimal128(precision, scale)
             if precision + SUM_DECIMAL_EXTRA_PRECISION > DECIMAL128_MAX_PRECISION =>
         {
-            let argument = cast(argument.clone(), DataType::Decimal256(precision, scale));
-            Ok((
-                vec![argument],
-                Some(DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)),
-            ))
+            Ok(Some(DataType::Decimal128(DECIMAL128_MAX_PRECISION, scale)))
         }
-        _ => Ok((arguments, None)),
+        _ => Ok(None),
     }
 }
 

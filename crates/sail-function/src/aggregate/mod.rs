@@ -11,6 +11,7 @@ pub mod bool_and_or;
 pub mod central_moment;
 pub mod co_moment;
 pub mod count_min_sketch;
+pub mod decimal_sum;
 pub mod first_last;
 pub mod frame_lanes;
 pub mod grouping_id;

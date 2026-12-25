@@ -431,6 +431,7 @@ message ExtendedAggregateUdf {
     CountMinSketchUdaf count_min_sketch = 9;
     HllSketchAggUdaf hll_sketch_agg = 10;
     SlidingFrameUdaf sliding_frame = 11;
+    DecimalSumUdaf decimal_sum = 12;
   }
 }
 
@@ -711,6 +712,8 @@ message ConvertTzUdf {
 }
 
 message StandardUdaf {}
+
+message DecimalSumUdaf {}
 
 message ExtendedWindowUdf {
   oneof UdwfKind {
