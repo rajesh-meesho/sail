@@ -713,3 +713,27 @@ Feature: Approximate percentiles select observations within the requested rank e
         | approx_percentile | 10       |
         | approx_percentile | 100      |
         | percentile_approx | 1000     |
+
+  Rule: Calls on the same value, accuracy and filter give the results of separate calls
+
+    Scenario: Several percentiles of one column by group
+      When query
+        """
+        SELECT g,
+               percentile_approx(v, 0.25) AS p25,
+               percentile_approx(v, 0.5) AS p50,
+               approx_percentile(v, 0.9) AS p90,
+               percentile_approx(v, 0.5) FILTER (WHERE v > 2) AS p50_big,
+               percentile_approx(v, 0.9) FILTER (WHERE v > 2) AS p90_big,
+               percentile_approx(v, 0.5, 100) AS p50_100,
+               percentile_approx(w, 0.5) AS w50,
+               percentile_approx(w, 1.0) AS w100
+        FROM VALUES ('a', 1, 10.0D), ('a', 2, 20.0D), ('a', 3, 30.0D), ('a', 4, 40.0D),
+                    ('b', 5, 50.0D), ('b', CAST(NULL AS INT), 60.0D) AS t(g, v, w)
+        GROUP BY g
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | p25 | p50 | p90 | p50_big | p90_big | p50_100 | w50  | w100 |
+        | a | 1   | 2   | 4   | 3       | 4       | 2       | 20.0 | 40.0 |
+        | b | 5   | 5   | 5   | 5       | 5       | 5       | 50.0 | 60.0 |

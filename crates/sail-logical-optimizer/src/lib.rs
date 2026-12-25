@@ -32,6 +32,7 @@ mod scalar_subquery_domain;
 mod scalar_subquery_keys;
 mod semi_join_through_join;
 mod session_timestamp;
+mod shared_percentile;
 mod simplify_expressions;
 mod sliding_frame_aggregate;
 mod subquery_aliases;
@@ -172,6 +173,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // folding can change the type or nullability of higher-order function
     // arguments, and the lambda variable fields must be refreshed to match.
     custom.push(Arc::new(ResolveLambdaVariables));
+    custom.push(Arc::new(shared_percentile::ShareApproxPercentileSummaries));
     custom.push(Arc::new(
         sliding_frame_aggregate::WrapSlidingFrameAggregates,
     ));
