@@ -179,6 +179,7 @@ use sail_function::aggregate::percentile::Percentile;
 use sail_function::aggregate::percentile_disc::PercentileDisc;
 use sail_function::aggregate::product::Product;
 use sail_function::aggregate::regr::{Regr, RegrType};
+use sail_function::aggregate::row_order_sum::RowOrderSum;
 use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::sliding_frame::SlidingFrameAggregate;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
@@ -6141,6 +6142,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 }
                 "theta_sketch_agg" => Ok(Arc::new(AggregateUDF::from(ThetaSketchAgg::new()))),
                 "theta_union_agg" => Ok(Arc::new(AggregateUDF::from(ThetaUnionAgg::new()))),
+                "sum" => Ok(Arc::new(AggregateUDF::from(RowOrderSum::new()))),
                 "try_avg" => Ok(Arc::new(AggregateUDF::from(TryAvg::new()))),
                 "try_sum" => Ok(Arc::new(AggregateUDF::from(SparkTrySum::new()))),
                 "vector_avg" => Ok(Arc::new(AggregateUDF::from(VectorAvg::new()))),
@@ -6342,6 +6344,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<ApproxPercentileCont>()
             || node.inner().is::<Product>()
             || node.inner().is::<Regr>()
+            || node.inner().is::<RowOrderSum>()
             || node.inner().is::<SchemaOfVariantAgg>()
             || node.inner().is::<ThetaIntersectionAgg>()
             || node.inner().is::<ThetaSketchAgg>()
@@ -8716,6 +8719,14 @@ mod tests {
             return plan_err!("expected a sliding frame aggregate");
         };
         assert!(func.row_ordered());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_row_order_sum() -> Result<()> {
+        let decoded = round_trip_udaf(AggregateUDF::from(RowOrderSum::new()))?;
+        assert!(decoded.inner().is::<RowOrderSum>());
+        assert_eq!(decoded.name(), "sum");
         Ok(())
     }
 

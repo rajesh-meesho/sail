@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::sum;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
@@ -17,7 +16,6 @@ use datafusion_expr::{
 use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_function::aggregate::average::Avg;
 use sail_function::scalar::explode::Explode;
 use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncreasingId;
 use sail_function::scalar::misc::partition_id::PartitionId;
@@ -867,19 +865,12 @@ impl PlanResolver<'_> {
         derivable.then_some(rewritten)
     }
 
-    fn requires_input_order(
-        aggregates: &[Expr],
-        schema: &DFSchemaRef,
-        has_grouping: bool,
-    ) -> PlanResult<bool> {
+    fn requires_input_order(aggregates: &[Expr], schema: &DFSchemaRef) -> PlanResult<bool> {
         for aggregate in aggregates {
             let Expr::AggregateFunction(function) = aggregate else {
                 return Ok(true);
             };
             let udf = function.func.as_ref();
-            if !has_grouping && (udf == sum::sum_udaf().as_ref() || udf.inner().is::<Avg>()) {
-                continue;
-            }
             if !is_order_irrelevant_aggregate(udf, &function.params.args, schema)? {
                 return Ok(true);
             }
@@ -896,12 +887,8 @@ impl PlanResolver<'_> {
                     return Ok(Transformed::no(plan));
                 };
                 let aggregate_exprs = find_aggregate_exprs(&aggregate.aggr_expr);
-                if !Self::requires_input_order(
-                    &aggregate_exprs,
-                    aggregate.input.schema(),
-                    !aggregate.group_expr.is_empty(),
-                )
-                .map_err(|error| DataFusionError::External(Box::new(error)))?
+                if !Self::requires_input_order(&aggregate_exprs, aggregate.input.schema())
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?
                 {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }

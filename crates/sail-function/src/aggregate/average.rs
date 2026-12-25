@@ -723,14 +723,21 @@ pub struct AvgAccumulator {
     count: u64,
 }
 
+impl AvgAccumulator {
+    /// Adds the values one at a time, as Spark's `Average` does: a sum over the batch adds the
+    /// values in lanes, which rounds differently.
+    fn add_in_order(&mut self, values: &PrimitiveArray<Float64Type>) {
+        for value in values.iter().flatten() {
+            self.sum = Some(self.sum.unwrap_or(0.0) + value);
+        }
+    }
+}
+
 impl Accumulator for AvgAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
         self.count += (values.len() - values.null_count()) as u64;
-        if let Some(x) = sum(values) {
-            let v = self.sum.get_or_insert(0.);
-            *v += x;
-        }
+        self.add_in_order(values);
         Ok(())
     }
 
@@ -767,10 +774,7 @@ impl Accumulator for AvgAccumulator {
         self.count += sum(states[0].as_primitive::<UInt64Type>()).unwrap_or_default();
 
         // sums are summed
-        if let Some(x) = sum(states[1].as_primitive::<Float64Type>()) {
-            let v = self.sum.get_or_insert(0.);
-            *v += x;
-        }
+        self.add_in_order(states[1].as_primitive::<Float64Type>());
         Ok(())
     }
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
