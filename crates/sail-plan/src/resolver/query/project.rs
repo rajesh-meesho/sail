@@ -27,6 +27,7 @@ use crate::resolver::tree::PlanRewriter;
 use crate::resolver::tree::exists::ExistsRewriter;
 use crate::resolver::tree::explode::ExplodeRewriter;
 use crate::resolver::tree::monotonic_id::MonotonicIdRewriter;
+use crate::resolver::tree::scalar_subquery::CorrelatedScalarSubqueryRewriter;
 use crate::resolver::tree::seeded_random::{
     SeededRandomRewriter, SeededRandomScope, contains_generator, contains_seeded_random_call,
 };
@@ -419,6 +420,7 @@ impl PlanResolver<'_> {
             let (next, named) =
                 self.rewrite_projection::<SeededRandomRewriter>(next, named, state)?;
             let (next, named) = self.rewrite_projection::<ExplodeRewriter>(next, named, state)?;
+            let (next, named) = self.rewrite_window_subqueries(next, named, state)?;
             let (next, named) = self.rewrite_projection::<WindowRewriter>(next, named, state)?;
             let (next, named) =
                 self.rewrite_projection::<SeededRandomRewriter>(next, named, state)?;
@@ -608,6 +610,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let (input, expressions) =
             self.materialize_window_input_file_metadata(input, expressions, &[], state)?;
+        let (input, expressions) = self.rewrite_window_subqueries(input, expressions, state)?;
         self.rewrite_projection::<WindowRewriter>(input, expressions, state)
     }
 
@@ -732,6 +735,25 @@ impl PlanResolver<'_> {
     where
         T: PlanRewriter<'s> + TreeNodeRewriter<Node = Expr>,
     {
+        let within: fn(&Expr) -> bool = if aggregate_functions_only {
+            |expr| matches!(expr, Expr::AggregateFunction(_))
+        } else {
+            |_| true
+        };
+        self.rewrite_projection_within::<T>(input, expr, within, state)
+    }
+
+    /// Rewrites the outermost subexpressions of the projection for which `within` holds.
+    fn rewrite_projection_within<'s, T>(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        within: fn(&Expr) -> bool,
+        state: &'s mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)>
+    where
+        T: PlanRewriter<'s> + TreeNodeRewriter<Node = Expr>,
+    {
         let mut rewriter = T::new_from_plan(input, state);
         let expr = expr
             .into_iter()
@@ -741,9 +763,9 @@ impl PlanResolver<'_> {
                     expr,
                     metadata,
                 } = e;
-                let expr = if aggregate_functions_only {
-                    expr.transform_down(|expr| {
-                        if !matches!(expr, Expr::AggregateFunction(_)) {
+                let expr = expr
+                    .transform_down(|expr| {
+                        if !within(&expr) {
                             return Ok(Transformed::no(expr));
                         }
                         let Transformed {
@@ -751,10 +773,7 @@ impl PlanResolver<'_> {
                         } = expr.rewrite(&mut rewriter)?;
                         Ok(Transformed::new(data, transformed, TreeNodeRecursion::Jump))
                     })?
-                    .data
-                } else {
-                    expr.rewrite(&mut rewriter)?.data
-                };
+                    .data;
                 Ok(NamedExpr {
                     name,
                     expr,
@@ -763,6 +782,23 @@ impl PlanResolver<'_> {
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Ok((rewriter.into_plan()?, expr))
+    }
+
+    /// Rewrites the subqueries in the window functions to columns of the input. Spark evaluates
+    /// the arguments of window functions in a projection below the window
+    /// (`ExtractWindowExpressions`), where its subquery rewrites apply.
+    fn rewrite_window_subqueries(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
+        let within: fn(&Expr) -> bool = |expr| matches!(expr, Expr::WindowFunction(_));
+        let (input, expr) =
+            self.rewrite_projection_within::<ExistsRewriter>(input, expr, within, state)?;
+        self.rewrite_projection_within::<CorrelatedScalarSubqueryRewriter>(
+            input, expr, within, state,
+        )
     }
 
     /// Rewrites only the expressions that contain generators.
