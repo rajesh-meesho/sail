@@ -2669,7 +2669,47 @@ fn from_ast_set_property(property: SetPropertyKeyValue) -> SqlResult<(String, Op
     let SetPropertyKeyValue { key, value, rest } = property;
     let key_is_string = matches!(key, PropertyKey::Literal(_));
     let key_is_plain = is_plain_config_key(&key);
+    let key_end = match &key {
+        PropertyKey::Name(ObjectName(parts)) => Some(
+            parts
+                .tail
+                .last()
+                .map_or(parts.head.span.end, |(_, ident)| ident.span.end),
+        ),
+        PropertyKey::Literal(_) => None,
+    };
     let key = from_ast_property_key(key)?;
+    let mut value = value.map(|(_, value)| value.value);
+    // A Spark key may contain ':', which the parser leaves at the start of the tail.
+    let (key, rest) = match rest {
+        Some(tail)
+            if value.is_none()
+                && key_is_plain
+                && Some(tail.span.start) == key_end
+                && tail.value.starts_with(':') =>
+        {
+            let suffix = match tail.value.split_once('=') {
+                Some((suffix, assigned)) => {
+                    value = Some(assigned.trim().to_string());
+                    suffix.trim_end()
+                }
+                None => tail.value.as_str(),
+            };
+            if !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\\' | '.' | ':'))
+            {
+                return Err(SqlError::invalid(INVALID_SET_SYNTAX));
+            }
+            (format!("{key}{suffix}"), None)
+        }
+        rest => (key, rest),
+    };
+    // Spark sets `name` for `SET hivevar:name=value`.
+    let key = match key.strip_prefix("hivevar:") {
+        Some(name) if value.is_some() && !name.is_empty() => name.to_string(),
+        _ => key,
+    };
     // A missing time zone is not a property named `time`.
     if value.is_none()
         && key.eq_ignore_ascii_case("time")
@@ -2684,7 +2724,7 @@ fn from_ast_set_property(property: SetPropertyKeyValue) -> SqlResult<(String, Op
     if rest.is_some() || key_is_string || !key_is_plain {
         return Err(SqlError::invalid(INVALID_SET_SYNTAX));
     }
-    Ok((key, value.map(|(_, value)| value.value)))
+    Ok((key, value))
 }
 
 fn from_ast_property_list(properties: PropertyList) -> SqlResult<Vec<(String, String)>> {

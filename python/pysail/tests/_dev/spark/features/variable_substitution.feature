@@ -28,6 +28,19 @@ Feature: Variable substitution in SQL text
         """
       Then query error Circular reference
 
+    Scenario: SET with the hivevar prefix sets the name after it
+      Given statement
+        """
+        SET hivevar:custom.substitution.hv = 7
+        """
+      When query
+        """
+        SELECT '${custom.substitution.hv}' AS a, '${hivevar:custom.substitution.hv}' AS b
+        """
+      Then query result
+        | a | b |
+        | 7 | 7 |
+
   Rule: Substitution can be turned off
 
     Scenario: spark.sql.variable.substitute is false
