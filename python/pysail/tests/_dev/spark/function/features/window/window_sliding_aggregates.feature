@@ -54,3 +54,40 @@ Feature: Aggregates that cannot retract values over sliding window frames
         | y | 1  | 7        | NULL   |
         | y | 2  | 7        | [7, 7] |
         | y | 3  | 6        | [7, 7] |
+
+  Rule: Floating-point aggregates add the values of each frame in the order of its rows
+
+    # Retracting a row that left the frame loses the small values next to a large one, and
+    # summing a frame in another order rounds differently, so each frame is evaluated anew.
+    Scenario: sum, avg and stddev of doubles over sliding and growing frames
+      When query
+        """
+        SELECT
+          id,
+          CAST(sum(m) OVER (ORDER BY id ROWS 1 PRECEDING) AS STRING) AS s1,
+          CAST(sum(z) OVER (ORDER BY id ROWS 2 PRECEDING) AS STRING) AS s2,
+          CAST(avg(z) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) AS STRING) AS a,
+          CAST(stddev(m) OVER (ORDER BY id ROWS 2 PRECEDING) AS STRING) AS sd,
+          CAST(sum(z) OVER (ORDER BY id DIV 4) AS STRING) AS g
+        FROM (SELECT id, id / 3.0D AS z, IF(id % 9 = 0, 1e16D, 0.1D) AS m FROM range(1, 31))
+        ORDER BY id
+        LIMIT 16
+        """
+      Then query result ordered
+        | id | s1     | s2                 | a                  | sd                   | g                  |
+        | 1  | 0.1    | 0.3333333333333333 | 0.5                | NULL                 | 2.0                |
+        | 2  | 0.2    | 1.0                | 0.6666666666666666 | 0.0                  | 2.0                |
+        | 3  | 0.2    | 2.0                | 0.8333333333333333 | 0.0                  | 2.0                |
+        | 4  | 0.2    | 3.0                | 1.0                | 0.0                  | 9.333333333333334  |
+        | 5  | 0.2    | 4.0                | 1.3333333333333335 | 0.0                  | 9.333333333333334  |
+        | 6  | 0.2    | 5.0                | 1.6666666666666667 | 0.0                  | 9.333333333333334  |
+        | 7  | 0.2    | 6.0                | 2.0                | 0.0                  | 9.333333333333334  |
+        | 8  | 0.2    | 7.0                | 2.333333333333333  | 0.0                  | 22.0               |
+        | 9  | 1.0E16 | 8.0                | 2.666666666666667  | 5.773502691896257E15 | 22.0               |
+        | 10 | 1.0E16 | 9.0                | 3.0                | 5.773502691896258E15 | 22.0               |
+        | 11 | 0.2    | 10.0               | 3.333333333333333  | 5.773502691896258E15 | 22.0               |
+        | 12 | 0.2    | 11.0               | 3.6666666666666665 | 0.0                  | 40.0               |
+        | 13 | 0.2    | 12.0               | 4.0                | 0.0                  | 40.0               |
+        | 14 | 0.2    | 13.0               | 4.333333333333334  | 0.0                  | 40.0               |
+        | 15 | 0.2    | 14.0               | 4.666666666666666  | 0.0                  | 40.0               |
+        | 16 | 0.2    | 15.0               | 5.0                | 0.0                  | 63.333333333333336 |
