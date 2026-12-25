@@ -290,3 +290,22 @@ Feature: percentile() aggregate function computes percentiles
       Then query result
         | a   | b   | c   | d                  | e   | f      |
         | 4.0 | 4.0 | 0.4 | 0.3999999999999999 | 6.0 | double |
+
+  Rule: The arguments follow Spark
+
+    Scenario: an empty array of percentages gives NULL
+      When query
+        """
+        SELECT percentile(x, array()) AS a, percentile(x, array(0.5)) AS b
+        FROM VALUES (1), (6), (7) AS t(x)
+        """
+      Then query result
+        | a    | b     |
+        | NULL | [6.0] |
+
+    Scenario: a BOOLEAN value is not accepted
+      When query
+        """
+        SELECT percentile(b, 0.5) FROM VALUES (true), (false) AS t(b)
+        """
+      Then query error BOOLEAN

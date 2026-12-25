@@ -106,3 +106,37 @@ Feature: Subqueries in window functions, aggregate arguments and grouping keys
         | true  | NULL | 2 |
         | true  | 0    | 1 |
         | true  | 1    | 1 |
+
+  Rule: A correlated scalar subquery in a grouping key is evaluated for each input row
+
+    Scenario: correlated scalar subquery as a grouping key by ordinal and by alias
+      When query
+        """
+        WITH t AS (SELECT id, IF(id = 4, NULL, id) AS v, id % 2 AS g FROM range(5)),
+             s AS (SELECT IF(id = 2, NULL, id) AS n FROM range(3))
+        SELECT (SELECT max(n) FROM s WHERE s.n <= t.v) AS k, count(*) AS c, sum(g) AS sg
+        FROM t
+        GROUP BY 1
+        ORDER BY 1
+        """
+      Then query result ordered
+        | k    | c | sg |
+        | NULL | 1 | 0  |
+        | 0    | 1 | 0  |
+        | 1    | 3 | 2  |
+
+    Scenario: IN subquery over a correlated scalar subquery as a grouping key
+      When query
+        """
+        WITH t AS (SELECT * FROM VALUES (1, 10), (1, 20), (2, 30), (3, NULL) AS t(a, b)),
+             u AS (SELECT * FROM VALUES (1, 5), (2, 7) AS u(a, c)),
+             w AS (SELECT * FROM VALUES (5), (9) AS w(c))
+        SELECT ((SELECT max(c) FROM u WHERE u.a = t.a) IN (SELECT c FROM w)) AS k, count(*) AS n
+        FROM t
+        GROUP BY 1
+        ORDER BY 1
+        """
+      Then query result ordered
+        | k     | n |
+        | false | 2 |
+        | true  | 2 |

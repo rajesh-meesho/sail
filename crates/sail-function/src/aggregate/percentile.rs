@@ -69,7 +69,11 @@ impl Percentile {
 
 impl AggregateUDFImpl for Percentile {
     fn name(&self) -> &str {
-        "percentile"
+        if self.reverse {
+            "percentile_reverse"
+        } else {
+            "percentile"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -106,6 +110,9 @@ impl AggregateUDFImpl for Percentile {
             }
         }
         let output_type = match value.data_type() {
+            DataType::Boolean => {
+                return plan_err!("percentile requires a numeric or interval value, got BOOLEAN");
+            }
             data_type @ (DataType::Interval(_) | DataType::Duration(_)) => data_type.clone(),
             _ => DataType::Float64,
         };
@@ -462,7 +469,8 @@ impl<I: Input> Accumulator for PercentileAccumulator<I> {
                 .map(|(&key, &count)| (key, count))
                 .collect(),
         };
-        if entries.is_empty() {
+        // Spark's percentile is NULL with no values or an empty array of percentages.
+        if entries.is_empty() || self.percentiles.is_empty() {
             return ScalarValue::try_from(&self.output_type());
         }
         entries.sort_unstable_by_key(|(key, _)| *key);

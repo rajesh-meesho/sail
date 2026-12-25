@@ -165,12 +165,14 @@ use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
 use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
+use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
+use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
+use sail_function::aggregate::frame_lanes::LaneFrame;
 use sail_function::aggregate::grouping_id::GroupingId;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
 use sail_function::aggregate::hll_sketch::{HllSketchAgg, HllUnionAgg};
-use sail_function::aggregate::kurtosis::Kurtosis;
 use sail_function::aggregate::max_min_by::{MaxBy, MinBy};
 use sail_function::aggregate::mode::Mode;
 use sail_function::aggregate::percentile::Percentile;
@@ -178,7 +180,6 @@ use sail_function::aggregate::percentile_disc::PercentileDisc;
 use sail_function::aggregate::product::Product;
 use sail_function::aggregate::regr::{Regr, RegrType};
 use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
-use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::sliding_frame::SlidingFrameAggregate;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
@@ -6129,13 +6130,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 "histogram_numeric" => Ok(Arc::new(AggregateUDF::from(HistogramNumeric::new()))),
                 "hll_sketch_agg" => Ok(Arc::new(AggregateUDF::from(HllSketchAgg::new()))),
                 "hll_union_agg" => Ok(Arc::new(AggregateUDF::from(HllUnionAgg::new()))),
-                "kurtosis" => Ok(Arc::new(AggregateUDF::from(Kurtosis::new()))),
                 "max" => Ok(Arc::new(AggregateUDF::from(Max::new()))),
                 "min" => Ok(Arc::new(AggregateUDF::from(Min::new()))),
                 "max_by" => Ok(Arc::new(AggregateUDF::from(MaxBy::new()))),
                 "min_by" => Ok(Arc::new(AggregateUDF::from(MinBy::new()))),
                 "mode" => Ok(Arc::new(AggregateUDF::from(Mode::new()))),
                 "percentile" => Ok(Arc::new(AggregateUDF::from(Percentile::new()))),
+                "percentile_reverse" => {
+                    Ok(Arc::new(AggregateUDF::from(Percentile::with_reverse(true))))
+                }
                 "percentile_approx" | "approx_percentile" => {
                     Ok(Arc::new(AggregateUDF::from(ApproxPercentileCont::new())))
                 }
@@ -6179,7 +6182,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 "schema_of_variant_agg" => {
                     Ok(Arc::new(AggregateUDF::from(SchemaOfVariantAgg::new())))
                 }
-                "skewness" => Ok(Arc::new(AggregateUDF::from(SkewnessFunc::new()))),
                 "theta_intersection_agg" => {
                     Ok(Arc::new(AggregateUDF::from(ThetaIntersectionAgg::new())))
                 }
@@ -6189,7 +6191,19 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 "try_sum" => Ok(Arc::new(AggregateUDF::from(SparkTrySum::new()))),
                 "vector_avg" => Ok(Arc::new(AggregateUDF::from(VectorAvg::new()))),
                 "vector_sum" => Ok(Arc::new(AggregateUDF::from(VectorSum::new()))),
-                _ => plan_err!("Could not find Aggregate Function: {name}"),
+                _ => {
+                    if let Some(statistic) = MomentStatistic::from_name(name) {
+                        Ok(Arc::new(AggregateUDF::from(CentralMomentAggregate::new(
+                            statistic,
+                        ))))
+                    } else if let Some(statistic) = PairStatistic::from_name(name) {
+                        Ok(Arc::new(AggregateUDF::from(CoMomentAggregate::new(
+                            statistic,
+                        ))))
+                    } else {
+                        plan_err!("Could not find Aggregate Function: {name}")
+                    }
+                }
             },
             Some(UdafKind::PySparkGroupAgg(r#gen::PySparkGroupAggUdaf {
                 name,
@@ -6325,11 +6339,28 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 Ok(Arc::new(AggregateUDF::from(udaf)))
             }
-            Some(UdafKind::SlidingFrame(r#gen::SlidingFrameUdaf { name, inner })) => {
+            Some(UdafKind::SlidingFrame(r#gen::SlidingFrameUdaf {
+                name,
+                inner,
+                lanes,
+                row_ordered,
+            })) => {
                 let inner = self.try_decode_udaf(&name, &inner)?;
-                Ok(Arc::new(AggregateUDF::from(SlidingFrameAggregate::new(
-                    inner,
-                ))))
+                let udaf = match lanes {
+                    Some(r#gen::SlidingFrameLanes {
+                        preceding,
+                        following,
+                    }) => SlidingFrameAggregate::with_lanes(
+                        inner,
+                        LaneFrame {
+                            preceding,
+                            following,
+                        },
+                    ),
+                    None => SlidingFrameAggregate::new(inner),
+                }
+                .with_row_order(row_ordered);
+                Ok(Arc::new(AggregateUDF::from(udaf)))
             }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
@@ -6348,7 +6379,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<GroupingId>()
             || node.inner().is::<HistogramNumeric>()
             || node.inner().is::<HllUnionAgg>()
-            || node.inner().is::<Kurtosis>()
+            || node.inner().is::<CentralMomentAggregate>()
+            || node.inner().is::<CoMomentAggregate>()
             || node.inner().is::<MaxBy>()
             || node.inner().is::<MinBy>()
             || node.inner().is::<Mode>()
@@ -6357,7 +6389,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node.inner().is::<Product>()
             || node.inner().is::<Regr>()
             || node.inner().is::<SchemaOfVariantAgg>()
-            || node.inner().is::<SkewnessFunc>()
             || node.inner().is::<ThetaIntersectionAgg>()
             || node.inner().is::<ThetaSketchAgg>()
             || node.inner().is::<ThetaUnionAgg>()
@@ -6461,6 +6492,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdafKind::SlidingFrame(r#gen::SlidingFrameUdaf {
                 name: func.inner().name().to_string(),
                 inner,
+                lanes: func.lanes().map(|lanes| r#gen::SlidingFrameLanes {
+                    preceding: lanes.preceding,
+                    following: lanes.following,
+                }),
+                row_ordered: func.row_ordered(),
             })
         } else {
             return Ok(());
@@ -8626,10 +8662,75 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_moment_udafs() -> Result<()> {
+        for statistic in [
+            MomentStatistic::VarianceSample,
+            MomentStatistic::VariancePopulation,
+            MomentStatistic::StddevSample,
+            MomentStatistic::StddevPopulation,
+            MomentStatistic::Skewness,
+            MomentStatistic::Kurtosis,
+        ] {
+            let decoded =
+                round_trip_udaf(AggregateUDF::from(CentralMomentAggregate::new(statistic)))?;
+            let Some(func) = decoded.inner().downcast_ref::<CentralMomentAggregate>() else {
+                return plan_err!("expected a central moment aggregate");
+            };
+            assert_eq!(func.statistic(), statistic);
+        }
+        for statistic in [
+            PairStatistic::CovarianceSample,
+            PairStatistic::CovariancePopulation,
+            PairStatistic::Correlation,
+        ] {
+            let decoded = round_trip_udaf(AggregateUDF::from(CoMomentAggregate::new(statistic)))?;
+            let Some(func) = decoded.inner().downcast_ref::<CoMomentAggregate>() else {
+                return plan_err!("expected a co-moment aggregate");
+            };
+            assert_eq!(func.statistic(), statistic);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_percentile_udafs() -> Result<()> {
+        for reverse in [false, true] {
+            let udaf = AggregateUDF::from(Percentile::with_reverse(reverse));
+            let decoded = round_trip_udaf(udaf.clone())?;
+            assert!(decoded.inner().is::<Percentile>());
+            assert_eq!(
+                decoded.inner().downcast_ref::<Percentile>(),
+                udaf.inner().downcast_ref::<Percentile>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_round_trip_approx_percentile_udaf() -> Result<()> {
         let decoded = round_trip_udaf(AggregateUDF::from(ApproxPercentileCont::new()))?;
         assert!(decoded.inner().is::<ApproxPercentileCont>());
         assert_eq!(decoded.name(), "percentile_approx");
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_sliding_frame_lanes() -> Result<()> {
+        let lanes = LaneFrame {
+            preceding: 6,
+            following: 2,
+        };
+        let decoded = round_trip_udaf(AggregateUDF::from(SlidingFrameAggregate::with_lanes(
+            Arc::new(AggregateUDF::from(CentralMomentAggregate::new(
+                MomentStatistic::StddevSample,
+            ))),
+            lanes,
+        )))?;
+        let Some(func) = decoded.inner().downcast_ref::<SlidingFrameAggregate>() else {
+            return plan_err!("expected a sliding frame aggregate");
+        };
+        assert_eq!(func.lanes(), Some(lanes));
+        assert!(func.inner().inner().is::<CentralMomentAggregate>());
         Ok(())
     }
 
@@ -8652,6 +8753,15 @@ mod tests {
             return plan_err!("expected a sliding frame aggregate");
         };
         assert_eq!(func.inner().name(), "median");
+        assert!(!func.row_ordered());
+        let decoded = round_trip_udaf(AggregateUDF::from(
+            SlidingFrameAggregate::new(datafusion::functions_aggregate::sum::sum_udaf())
+                .with_row_order(true),
+        ))?;
+        let Some(func) = decoded.inner().downcast_ref::<SlidingFrameAggregate>() else {
+            return plan_err!("expected a sliding frame aggregate");
+        };
+        assert!(func.row_ordered());
         Ok(())
     }
 

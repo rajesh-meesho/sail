@@ -7,11 +7,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, FieldRef, Float64Type, Schema};
-use datafusion::functions_aggregate::correlation::Correlation;
-use datafusion::functions_aggregate::covariance::{CovariancePopulation, CovarianceSample};
-use datafusion::functions_aggregate::stddev::{Stddev, StddevPop};
 use datafusion::functions_aggregate::sum::Sum;
-use datafusion::functions_aggregate::variance::{VariancePopulation, VarianceSample};
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
 use datafusion_expr::function::{
@@ -26,6 +22,7 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use crate::aggregate::average::Avg;
+use crate::aggregate::frame_lanes::{LaneAccumulator, LaneAggregate, LaneFrame};
 use crate::aggregate::regr::Regr;
 
 /// An aggregate function of a window expression, evaluated over each frame as Spark does. It
@@ -33,19 +30,69 @@ use crate::aggregate::regr::Regr;
 /// - when the aggregate cannot retract the rows that leave a frame, or retracts them with
 ///   rounding errors, its sliding accumulator keeps the rows of the frame and evaluates the
 ///   aggregate over them;
-/// - a sum or average of doubles adds the values in the order of the rows.
+/// - a sum or average of doubles adds the values in the order of the rows;
+/// - with `lanes`, the window frame ends `FRAME_LANES` rows after the ROWS frame `lanes`, and the
+///   accumulator evaluates the frames of `lanes` for neighbouring rows together;
+/// - with `row_ordered`, the result depends on the order in which the rows of a frame are added,
+///   so the window is not evaluated over the rows in reversed order.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SlidingFrameAggregate {
     inner: Arc<AggregateUDF>,
+    lanes: Option<LaneFrame>,
+    row_ordered: bool,
 }
 
 impl SlidingFrameAggregate {
     pub fn new(inner: Arc<AggregateUDF>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            lanes: None,
+            row_ordered: false,
+        }
+    }
+
+    pub fn with_lanes(inner: Arc<AggregateUDF>, lanes: LaneFrame) -> Self {
+        Self {
+            inner,
+            lanes: Some(lanes),
+            row_ordered: false,
+        }
+    }
+
+    pub fn with_row_order(self, row_ordered: bool) -> Self {
+        Self {
+            row_ordered,
+            ..self
+        }
+    }
+
+    pub fn lanes(&self) -> Option<LaneFrame> {
+        self.lanes
+    }
+
+    pub fn row_ordered(&self) -> bool {
+        self.row_ordered
     }
 
     pub fn inner(&self) -> &Arc<AggregateUDF> {
         &self.inner
+    }
+
+    fn lane_accumulator(
+        &self,
+        args: &AccumulatorArgs,
+        lanes: LaneFrame,
+    ) -> Result<Box<dyn Accumulator>> {
+        let arg_types = args
+            .expr_fields
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        let Some(aggregate) = LaneAggregate::try_new(&self.inner, &arg_types, args.is_distinct)
+        else {
+            return internal_err!("{} cannot evaluate window frames in lanes", self.name());
+        };
+        Ok(Box::new(LaneAccumulator::try_new(aggregate, lanes)?))
     }
 
     /// The sum or average of doubles that adds the values of a frame in the order of its rows, as
@@ -71,25 +118,19 @@ impl SlidingFrameAggregate {
         }
     }
 
-    /// Whether the wrapped accumulator retracts rows without changing the result. The variance,
-    /// covariance, correlation and regression accumulators undo floating-point updates, which
-    /// leaves rounding errors that evaluating each frame anew does not have.
+    /// Whether the wrapped accumulator retracts rows without changing the result. The
+    /// regression accumulators other than `regr_count` undo floating-point updates, which leaves
+    /// rounding errors that evaluating each frame anew does not have.
     fn retracts_exactly(&self) -> bool {
-        let inner = self.inner.inner();
-        !(inner.is::<VarianceSample>()
-            || inner.is::<VariancePopulation>()
-            || inner.is::<Stddev>()
-            || inner.is::<StddevPop>()
-            || inner.is::<CovarianceSample>()
-            || inner.is::<CovariancePopulation>()
-            || inner.is::<Correlation>()
-            || (inner.is::<Regr>() && self.inner.name() != "regr_count"))
+        !(self.inner.inner().is::<Regr>() && self.inner.name() != "regr_count")
     }
 
-    fn wrap(inner: Arc<dyn AggregateUDFImpl>) -> Arc<dyn AggregateUDFImpl> {
-        Arc::new(Self::new(Arc::new(AggregateUDF::new_from_shared_impl(
-            inner,
-        ))))
+    fn wrap(&self, inner: Arc<dyn AggregateUDFImpl>) -> Arc<dyn AggregateUDFImpl> {
+        Arc::new(Self {
+            inner: Arc::new(AggregateUDF::new_from_shared_impl(inner)),
+            lanes: self.lanes,
+            row_ordered: self.row_ordered,
+        })
     }
 }
 
@@ -135,6 +176,9 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(lanes) = self.lanes {
+            return self.lane_accumulator(&acc_args, lanes);
+        }
         if let Some(aggregate) = self.double_aggregate(&acc_args) {
             return Ok(Box::new(DoubleAccumulator::new(aggregate, false)));
         }
@@ -166,6 +210,9 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(lanes) = self.lanes {
+            return self.lane_accumulator(&args, lanes);
+        }
         if let Some(aggregate) = self.double_aggregate(&args) {
             return Ok(Box::new(DoubleAccumulator::new(aggregate, true)));
         }
@@ -188,7 +235,7 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     ) -> Result<Option<Arc<dyn AggregateUDFImpl>>> {
         Ok(Arc::clone(self.inner.inner())
             .with_beneficial_ordering(beneficial_ordering)?
-            .map(Self::wrap))
+            .map(|inner| self.wrap(inner)))
     }
 
     fn order_sensitivity(&self) -> AggregateOrderSensitivity {
@@ -212,6 +259,10 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     }
 
     fn reverse_expr(&self) -> ReversedUDAF {
+        // With lanes, the frame as planned is not that of the reversed order.
+        if self.lanes.is_some() || self.row_ordered {
+            return ReversedUDAF::NotSupported;
+        }
         match self.inner.reverse_udf() {
             ReversedUDAF::Reversed(udaf) => {
                 ReversedUDAF::Reversed(Arc::new(AggregateUDF::from(Self::new(udaf))))

@@ -5,10 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::functions_aggregate::approx_median::approx_median_udaf;
-use datafusion::functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
 use datafusion::functions_aggregate::count::count_udaf;
-use datafusion::functions_aggregate::stddev::stddev_udaf;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion_common::{Column, ExprSchema, ScalarValue};
 use datafusion_expr::expr::{AggregateFunctionParams, ScalarFunction};
@@ -20,7 +17,10 @@ use rand::{RngExt, rng};
 use sail_common::spec;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::average::avg_udaf;
+use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
+use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::scalar::math::random::Random;
 use sail_function::scalar::math::utils::partition_random::PartitionSeed;
 use sail_logical_plan::seeded_random::{SeededRandomColumn, SeededRandomNode};
@@ -54,27 +54,23 @@ impl PlanResolver<'_> {
             })
         })
         .collect();
-        let statistics: HashSet<String> = if statistics.is_empty() {
-            HashSet::from([
-                "count".to_string(),
-                "mean".to_string(),
-                "stddev".to_string(),
-                "min".to_string(),
-                "25%".to_string(),
-                "50%".to_string(),
-                "75%".to_string(),
-                "max".to_string(),
-            ])
+        // The rows follow the order of the statistics, as in Spark.
+        let statistics: Vec<String> = if statistics.is_empty() {
+            ["count", "mean", "stddev", "min", "25%", "50%", "75%", "max"]
+                .into_iter()
+                .map(String::from)
+                .collect()
         } else {
             statistics
                 .into_iter()
                 .map(|x| x.trim().to_lowercase())
                 .collect()
         };
+        let requested: HashSet<&str> = statistics.iter().map(String::as_str).collect();
 
         let mut all_aggregates = Vec::new();
         for column in &columns {
-            if statistics.contains("count") {
+            if requested.contains("count") {
                 let count = Expr::AggregateFunction(expr::AggregateFunction {
                     func: count_udaf(),
                     params: AggregateFunctionParams {
@@ -91,9 +87,7 @@ impl PlanResolver<'_> {
 
             if let Ok(field) = input.schema().field_from_column(column) {
                 let original_dtype = field.data_type().clone();
-                // DataFusion's approx_percentile_cont / approx_median return Float64,
-                // but Spark's `summary` preserves the input column's integer type for
-                // percentile rows, so we cast back when the source is integer.
+                // Spark's `summary` keeps the integer type of the column for percentile rows.
                 let percentile_cast = original_dtype.is_integer().then(|| original_dtype.clone());
                 let numeric_expr = if original_dtype.is_numeric() {
                     Some(Expr::Column(column.clone()))
@@ -106,7 +100,7 @@ impl PlanResolver<'_> {
                     None
                 };
                 if let Some(numeric_expr) = numeric_expr {
-                    if statistics.contains("mean") {
+                    if requested.contains("mean") {
                         let mean = Expr::AggregateFunction(expr::AggregateFunction {
                             func: avg_udaf(),
                             params: AggregateFunctionParams {
@@ -120,9 +114,11 @@ impl PlanResolver<'_> {
                         .alias(state.register_field_name(format!("mean_{}", column.name())));
                         all_aggregates.push(mean);
                     }
-                    if statistics.contains("stddev") {
+                    if requested.contains("stddev") {
                         let stddev = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: stddev_udaf(),
+                            func: Arc::new(AggregateUDF::from(CentralMomentAggregate::new(
+                                MomentStatistic::StddevSample,
+                            ))),
                             params: AggregateFunctionParams {
                                 args: vec![numeric_expr.clone()],
                                 distinct: false,
@@ -134,14 +130,11 @@ impl PlanResolver<'_> {
                         .alias(state.register_field_name(format!("stddev_{}", column.name())));
                         all_aggregates.push(stddev);
                     }
-                    if statistics.contains("25%") {
+                    if requested.contains("25%") {
                         let percentile_25_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_percentile_cont_udaf(),
+                            func: percentile_approx_udaf(),
                             params: AggregateFunctionParams {
-                                args: vec![
-                                    numeric_expr.clone(),
-                                    Expr::Literal(ScalarValue::Float64(Some(0.25_f64)), None),
-                                ],
+                                args: percentile_approx_args(&numeric_expr, 0.25),
                                 distinct: false,
                                 filter: None,
                                 order_by: vec![],
@@ -158,11 +151,11 @@ impl PlanResolver<'_> {
                         .alias(state.register_field_name(format!("25%_{}", column.name())));
                         all_aggregates.push(percentile_25);
                     }
-                    if statistics.contains("50%") {
+                    if requested.contains("50%") {
                         let percentile_50_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_median_udaf(),
+                            func: percentile_approx_udaf(),
                             params: AggregateFunctionParams {
-                                args: vec![numeric_expr.clone()],
+                                args: percentile_approx_args(&numeric_expr, 0.5),
                                 distinct: false,
                                 filter: None,
                                 order_by: vec![],
@@ -179,14 +172,11 @@ impl PlanResolver<'_> {
                         .alias(state.register_field_name(format!("50%_{}", column.name())));
                         all_aggregates.push(percentile_50);
                     }
-                    if statistics.contains("75%") {
+                    if requested.contains("75%") {
                         let percentile_75_expr = Expr::AggregateFunction(expr::AggregateFunction {
-                            func: approx_percentile_cont_udaf(),
+                            func: percentile_approx_udaf(),
                             params: AggregateFunctionParams {
-                                args: vec![
-                                    numeric_expr.clone(),
-                                    Expr::Literal(ScalarValue::Float64(Some(0.75_f64)), None),
-                                ],
+                                args: percentile_approx_args(&numeric_expr, 0.75),
                                 distinct: false,
                                 filter: None,
                                 order_by: vec![],
@@ -206,7 +196,7 @@ impl PlanResolver<'_> {
                 }
             }
 
-            if statistics.contains("min") {
+            if requested.contains("min") {
                 let min = Expr::AggregateFunction(expr::AggregateFunction {
                     func: Arc::new(AggregateUDF::from(Min::new())),
                     params: AggregateFunctionParams {
@@ -221,7 +211,7 @@ impl PlanResolver<'_> {
                 all_aggregates.push(min);
             }
 
-            if statistics.contains("max") {
+            if requested.contains("max") {
                 let max = Expr::AggregateFunction(expr::AggregateFunction {
                     func: Arc::new(AggregateUDF::from(Max::new())),
                     params: AggregateFunctionParams {
@@ -246,25 +236,29 @@ impl PlanResolver<'_> {
         };
 
         let summary_alias = state.register_field_name("summary");
-        let create_stat_row =
-            |stat_name: &str, stats_by_column: Vec<(String, Expr)>| -> PlanResult<LogicalPlan> {
-                let stats_plan_clone = stats_plan.clone();
-                let mut projections = vec![
-                    Expr::Literal(ScalarValue::Utf8(Some(stat_name.to_string())), None)
-                        .alias(&summary_alias),
-                ];
-                for (col_name, expr) in stats_by_column {
-                    let expr = expr.cast_to(&DataType::Utf8, stats_plan_clone.schema())?;
-                    projections.push(expr.alias(&col_name));
-                }
-                let plan = LogicalPlanBuilder::from(stats_plan_clone)
-                    .project(projections)?
-                    .build()?;
-                Ok(plan)
-            };
+        let order_alias = state.register_field_name("order");
+        let create_stat_row = |order: usize,
+                               stat_name: &str,
+                               stats_by_column: Vec<(String, Expr)>|
+         -> PlanResult<LogicalPlan> {
+            let stats_plan_clone = stats_plan.clone();
+            let mut projections = vec![
+                lit(order as u64).alias(&order_alias),
+                Expr::Literal(ScalarValue::Utf8(Some(stat_name.to_string())), None)
+                    .alias(&summary_alias),
+            ];
+            for (col_name, expr) in stats_by_column {
+                let expr = expr.cast_to(&DataType::Utf8, stats_plan_clone.schema())?;
+                projections.push(expr.alias(&col_name));
+            }
+            let plan = LogicalPlanBuilder::from(stats_plan_clone)
+                .project(projections)?
+                .build()?;
+            Ok(plan)
+        };
 
         let mut union_plan = None;
-        for stat_type in statistics {
+        for (order, stat_type) in statistics.iter().enumerate() {
             let stat_type = stat_type.as_str();
             let is_supported_statistic = matches!(
                 stat_type,
@@ -329,14 +323,28 @@ impl PlanResolver<'_> {
             }
 
             if is_supported_statistic {
-                let stat_row = create_stat_row(stat_type, stats_by_column)?;
+                let stat_row = create_stat_row(order, stat_type, stats_by_column)?;
                 union_plan = Some(match union_plan {
                     Some(plan) => LogicalPlanBuilder::from(plan).union(stat_row)?.build()?,
                     None => stat_row,
                 });
             }
         }
-        union_plan.ok_or_else(|| PlanError::internal("No describe statistics generated"))
+        let union_plan =
+            union_plan.ok_or_else(|| PlanError::internal("No describe statistics generated"))?;
+        let output = union_plan
+            .schema()
+            .columns()
+            .into_iter()
+            .filter(|column| column.name() != order_alias)
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+        Ok(LogicalPlanBuilder::from(union_plan)
+            .sort(vec![
+                Expr::Column(Column::new_unqualified(&order_alias)).sort(true, false),
+            ])?
+            .project(output)?
+            .build()?)
     }
 
     pub(super) async fn resolve_query_stat_describe(
@@ -476,7 +484,9 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let input = self.resolve_query_plan(input, state).await?;
         let covar_samp = Expr::AggregateFunction(expr::AggregateFunction {
-            func: datafusion::functions_aggregate::covariance::covar_samp_udaf(),
+            func: Arc::new(AggregateUDF::from(CoMomentAggregate::new(
+                PairStatistic::CovarianceSample,
+            ))),
             params: AggregateFunctionParams {
                 args: vec![
                     Expr::Column(self.resolve_one_column(
@@ -517,7 +527,9 @@ impl PlanResolver<'_> {
         }
         let input = self.resolve_query_plan(input, state).await?;
         let corr = Expr::AggregateFunction(expr::AggregateFunction {
-            func: datafusion::functions_aggregate::correlation::corr_udaf(),
+            func: Arc::new(AggregateUDF::from(CoMomentAggregate::new(
+                PairStatistic::Correlation,
+            ))),
             params: AggregateFunctionParams {
                 args: vec![
                     Expr::Column(self.resolve_one_column(
@@ -631,4 +643,14 @@ impl PlanResolver<'_> {
             .project(init_exprs)?
             .build()?)
     }
+}
+
+fn percentile_approx_udaf() -> Arc<AggregateUDF> {
+    Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))
+}
+
+/// The arguments of Spark's `percentile_approx` for a percentile row of `summary`, with the
+/// default accuracy (`ApproximatePercentile.DEFAULT_PERCENTILE_ACCURACY`).
+fn percentile_approx_args(value: &Expr, percentage: f64) -> Vec<Expr> {
+    vec![value.clone(), lit(percentage), lit(10000_i32)]
 }

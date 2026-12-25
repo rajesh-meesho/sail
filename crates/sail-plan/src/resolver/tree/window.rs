@@ -26,11 +26,11 @@ use crate::resolver::tree::{PlanRewriter, empty_logical_plan};
 pub(crate) struct WindowRewriter<'s> {
     plan: LogicalPlan,
     state: &'s mut PlanResolverState,
-    /// Cache of already-processed window functions keyed by schema name.
-    /// This deduplicates identical window function expressions that appear
-    /// multiple times in the expression tree (e.g. when a division-by-zero
-    /// guard wraps a window-function divisor in a CASE expression).
-    seen: HashMap<String, Expr>,
+    /// The replacement of each window function already processed, so that identical window
+    /// functions in the expression tree (e.g. a window-function divisor that a division-by-zero
+    /// guard repeats in a CASE expression) are evaluated once. The key is the expression, since
+    /// the schema name of two different expressions can be the same: it leaves out casts.
+    seen: HashMap<Expr, Expr>,
     input_order_initialized: bool,
     stable_ordering: Option<Vec<SortExpr>>,
     stable_ordering_enforced: bool,
@@ -154,15 +154,19 @@ impl TreeNodeRewriter for WindowRewriter<'_> {
                     self.stable_ordering = Some(desired);
                 }
                 let node = Expr::WindowFunction(function);
-                let name = node.schema_name().to_string();
-                if let Some(replacement) = self.seen.get(&name) {
+                if let Some(replacement) = self.seen.get(&node) {
                     return Ok(Transformed::yes(replacement.clone()));
                 }
+                let name = self
+                    .state
+                    .register_field_name(node.schema_name().to_string());
                 let plan = mem::replace(&mut self.plan, empty_logical_plan());
-                self.plan = LogicalPlan::Window(Window::try_new(vec![node], Arc::new(plan))?);
-                let alias = self.state.register_field_name(&name);
-                let replacement = ident(name.clone()).alias(alias);
-                self.seen.insert(name, replacement.clone());
+                self.plan = LogicalPlan::Window(Window::try_new(
+                    vec![node.clone().alias(&name)],
+                    Arc::new(plan),
+                )?);
+                let replacement = ident(name.clone()).alias(name);
+                self.seen.insert(node, replacement.clone());
                 Ok(Transformed::yes(replacement))
             }
             _ => Ok(Transformed::no(node)),

@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field};
 use datafusion::functions::expr_fn::isnan;
-use datafusion::functions_aggregate::{
-    approx_distinct, correlation, count, covariance, grouping, stddev, sum, variance,
-};
+use datafusion::functions_aggregate::{approx_distinct, count, grouping, sum};
 use datafusion::functions_nested::string::array_to_string;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_common::{DFSchema, ScalarValue};
@@ -28,12 +26,13 @@ use sail_function::aggregate::array_agg::ArrayAgg;
 use sail_function::aggregate::bitmap_and_agg::BitmapAndAgg;
 use sail_function::aggregate::bitmap_construct_agg::BitmapConstructAgg;
 use sail_function::aggregate::bitmap_or_agg::BitmapOrAgg;
+use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
+use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::grouping_id::GroupingId;
 use sail_function::aggregate::histogram_numeric::HistogramNumeric;
 use sail_function::aggregate::hll_sketch::{HllSketchAgg, HllUnionAgg};
-use sail_function::aggregate::kurtosis::Kurtosis;
 use sail_function::aggregate::max_min_by::{MaxBy, MinBy};
 use sail_function::aggregate::mode::Mode;
 use sail_function::aggregate::percentile::Percentile;
@@ -41,7 +40,6 @@ use sail_function::aggregate::percentile_disc::percentile_disc_udaf;
 use sail_function::aggregate::product::Product;
 use sail_function::aggregate::regr::{Regr, RegrType};
 use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
-use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
@@ -387,6 +385,30 @@ fn last_value(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
+fn central_moment_udaf(statistic: MomentStatistic) -> Arc<AggregateUDF> {
+    Arc::new(AggregateUDF::from(CentralMomentAggregate::new(statistic)))
+}
+
+fn co_moment_udaf(statistic: PairStatistic) -> Arc<AggregateUDF> {
+    Arc::new(AggregateUDF::from(CoMomentAggregate::new(statistic)))
+}
+
+/// Spark's `regr_avgx(y, x)` and `regr_avgy(y, x)`: the `avg` of `x` or `y` over the rows where
+/// neither is NULL, with the result type of `avg`.
+fn regr_average(input: AggFunctionInput, x: bool) -> PlanResult<expr::Expr> {
+    let AggFunctionInput { arguments, .. } = &input;
+    let (y_value, x_value) = arguments.clone().two()?;
+    let condition = y_value
+        .clone()
+        .is_not_null()
+        .and(x_value.clone().is_not_null());
+    let paired = when(condition, if x { x_value } else { y_value }).end()?;
+    avg(AggFunctionInput {
+        arguments: vec![paired],
+        ..input
+    })
+}
+
 fn kurtosis(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     let args = input
         .arguments
@@ -394,7 +416,7 @@ fn kurtosis(input: AggFunctionInput) -> PlanResult<expr::Expr> {
         .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
         .collect();
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(Kurtosis::new())),
+        func: central_moment_udaf(MomentStatistic::Kurtosis),
         params: AggregateFunctionParams {
             args,
             distinct: input.distinct,
@@ -528,7 +550,7 @@ fn skewness(input: AggFunctionInput) -> PlanResult<expr::Expr> {
         .map(|arg| expr::Expr::Cast(expr::Cast::new(Box::new(arg), DataType::Float64)))
         .collect();
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(SkewnessFunc::new())),
+        func: central_moment_udaf(MomentStatistic::Skewness),
         params: AggregateFunctionParams {
             args,
             distinct: input.distinct,
@@ -1134,6 +1156,8 @@ const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
     "covar_samp",
     "kurtosis",
     "mean",
+    "regr_avgx",
+    "regr_avgy",
     "skewness",
     "std",
     "stddev",
@@ -1203,12 +1227,21 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("collect_list", F::custom(array_agg_compacted)),
         ("collect_set", F::custom(collect_set)),
         ("collect_union", F::unknown("collect_union")),
-        ("corr", F::default(correlation::corr_udaf)),
+        (
+            "corr",
+            F::default(|| co_moment_udaf(PairStatistic::Correlation)),
+        ),
         ("count", F::custom(count)),
         ("count_if", F::custom(count_if)),
         ("count_min_sketch", F::custom(count_min_sketch)),
-        ("covar_pop", F::default(covariance::covar_pop_udaf)),
-        ("covar_samp", F::default(covariance::covar_samp_udaf)),
+        (
+            "covar_pop",
+            F::default(|| co_moment_udaf(PairStatistic::CovariancePopulation)),
+        ),
+        (
+            "covar_samp",
+            F::default(|| co_moment_udaf(PairStatistic::CovarianceSample)),
+        ),
         ("every", F::default(bool_and_or::bool_and_udaf)),
         ("first", F::custom(first_value)),
         ("first_value", F::custom(first_value)),
@@ -1246,14 +1279,8 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("percentile_cont", F::custom(percentile_cont)),
         ("percentile_disc", F::custom(percentile_disc)),
         ("product", F::custom(product)),
-        (
-            "regr_avgx",
-            F::default(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::AvgX, "regr_avgx")))),
-        ),
-        (
-            "regr_avgy",
-            F::default(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::AvgY, "regr_avgy")))),
-        ),
+        ("regr_avgx", F::custom(|input| regr_average(input, true))),
+        ("regr_avgy", F::custom(|input| regr_average(input, false))),
         (
             "regr_count",
             F::default(|| Arc::new(AggregateUDF::from(Regr::new(RegrType::Count, "regr_count")))),
@@ -1290,10 +1317,22 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("schema_of_variant_agg", F::custom(schema_of_variant_agg)),
         ("skewness", F::custom(skewness)),
         ("some", F::default(bool_and_or::bool_or_udaf)),
-        ("std", F::default(stddev::stddev_udaf)),
-        ("stddev", F::default(stddev::stddev_udaf)),
-        ("stddev_pop", F::default(stddev::stddev_pop_udaf)),
-        ("stddev_samp", F::default(stddev::stddev_udaf)),
+        (
+            "std",
+            F::default(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
+        (
+            "stddev",
+            F::default(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
+        (
+            "stddev_pop",
+            F::default(|| central_moment_udaf(MomentStatistic::StddevPopulation)),
+        ),
+        (
+            "stddev_samp",
+            F::default(|| central_moment_udaf(MomentStatistic::StddevSample)),
+        ),
         ("string_agg", F::custom(listagg)),
         ("sum", F::custom(spark_sum)),
         (
@@ -1322,9 +1361,18 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ),
         ("try_avg", F::custom(try_avg)),
         ("try_sum", F::custom(try_sum)),
-        ("var_pop", F::default(variance::var_pop_udaf)),
-        ("var_samp", F::default(variance::var_samp_udaf)),
-        ("variance", F::default(variance::var_samp_udaf)),
+        (
+            "var_pop",
+            F::default(|| central_moment_udaf(MomentStatistic::VariancePopulation)),
+        ),
+        (
+            "var_samp",
+            F::default(|| central_moment_udaf(MomentStatistic::VarianceSample)),
+        ),
+        (
+            "variance",
+            F::default(|| central_moment_udaf(MomentStatistic::VarianceSample)),
+        ),
         (
             "vector_avg",
             F::custom(|input| vector_aggregate(input, VectorAvg::new().into())),
