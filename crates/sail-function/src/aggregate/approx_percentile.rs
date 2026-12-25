@@ -265,14 +265,18 @@ impl AggregateUDFImpl for ApproxPercentileCont {
             dt if dt.is_numeric()
                 || matches!(
                     dt,
-                    DataType::Interval(IntervalUnit::YearMonth) | DataType::Duration(_)
+                    DataType::Date32
+                        | DataType::Date64
+                        | DataType::Timestamp(_, _)
+                        | DataType::Interval(IntervalUnit::YearMonth)
+                        | DataType::Duration(_)
                 ) =>
             {
                 dt.clone()
             }
             dt => {
                 return plan_err!(
-                    "percentile_approx requires numeric input or a supported interval, got {dt}"
+                    "percentile_approx requires numeric input, a date, a timestamp or a supported interval, got {dt}"
                 );
             }
         };
