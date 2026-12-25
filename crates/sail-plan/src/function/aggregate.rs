@@ -48,6 +48,7 @@ use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::conversion::cast_string_to_number::CastStringToNumber;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
@@ -156,7 +157,7 @@ fn spark_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let supports_linear_rewrite =
         !distinct && ignore_nulls.is_none() && filter.is_none() && order_by.is_empty();
-    let arguments = coerce_string_sum_arguments(
+    let arguments = cast_string_arguments_to_double(
         arguments,
         filter.as_deref(),
         function_context.schema.as_ref(),
@@ -264,7 +265,17 @@ pub(super) fn narrow_decimal_sum(
     }
 }
 
-pub(super) fn coerce_string_sum_arguments(
+/// Casts a string to DOUBLE as Spark's CAST does with ANSI mode on.
+pub(super) fn ansi_cast_string_to_double(argument: expr::Expr) -> PlanResult<expr::Expr> {
+    let udf = CastStringToNumber::try_new_ansi(&DataType::Float64)
+        .ok_or_else(|| PlanError::internal("no ANSI string cast to DOUBLE"))?;
+    Ok(ScalarUDF::new_from_impl(udf).call(vec![argument]))
+}
+
+/// Casts the string arguments to DOUBLE as Spark's CAST does. With ANSI mode off, text that is
+/// not a number gives NULL. With ANSI mode on, it raises an error, so the rows that `filter`
+/// excludes are masked first, since grouped aggregates evaluate their arguments before FILTER.
+pub(super) fn cast_string_arguments_to_double(
     arguments: Vec<expr::Expr>,
     filter: Option<&expr::Expr>,
     schema: &DFSchema,
@@ -285,7 +296,7 @@ pub(super) fn coerce_string_sum_arguments(
                         } else {
                             argument
                         };
-                        Ok(cast(argument, DataType::Float64))
+                        ansi_cast_string_to_double(argument)
                     } else {
                         Ok(legacy_cast_string_to_number(argument, &DataType::Float64))
                     }
@@ -1042,7 +1053,7 @@ pub(super) fn coerce_string_value_argument(
         return Ok(arguments);
     }
     let rest = arguments.split_off(1);
-    let mut arguments = coerce_string_sum_arguments(
+    let mut arguments = cast_string_arguments_to_double(
         arguments,
         filter,
         function_context.schema.as_ref(),
@@ -1198,24 +1209,16 @@ pub(super) const STRING_AS_DOUBLE_AGGREGATES: &[&str] = &[
     "variance",
 ];
 
-/// With ANSI mode off, passes a string argument of `f` as a legacy cast to DOUBLE, which is NULL
-/// for text that is not a number.
+/// Passes a string argument of `f` as a cast to DOUBLE, as [`cast_string_arguments_to_double`]
+/// describes.
 fn string_argument_as_double(f: AggFunction) -> AggFunction {
     Arc::new(move |mut input: AggFunctionInput| {
-        if !input.function_context.plan_config.ansi_mode {
-            let schema = input.function_context.schema;
-            input.arguments = input
-                .arguments
-                .into_iter()
-                .map(|arg| {
-                    Ok(if arg.get_type(schema)?.is_string() {
-                        legacy_cast_string_to_number(arg, &DataType::Float64)
-                    } else {
-                        arg
-                    })
-                })
-                .collect::<PlanResult<Vec<_>>>()?;
-        }
+        input.arguments = cast_string_arguments_to_double(
+            input.arguments,
+            input.filter.as_deref(),
+            input.function_context.schema,
+            input.function_context.plan_config.ansi_mode,
+        )?;
         f(input)
     })
 }
@@ -1662,11 +1665,14 @@ mod tests {
         for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
             let schema = sum_test_schema(data_type)?;
             let ansi_arguments =
-                coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), true)?;
-            assert_eq!(ansi_arguments, vec![cast(col("value"), DataType::Float64)]);
+                cast_string_arguments_to_double(vec![col("value")], None, schema.as_ref(), true)?;
+            assert_eq!(
+                ansi_arguments,
+                vec![ansi_cast_string_to_double(col("value"))?]
+            );
 
             let legacy_arguments =
-                coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), false)?;
+                cast_string_arguments_to_double(vec![col("value")], None, schema.as_ref(), false)?;
             assert_eq!(
                 legacy_arguments,
                 vec![legacy_cast_string_to_number(
@@ -1709,7 +1715,7 @@ mod tests {
             when(filter.clone(), col("value")).otherwise(lit(ScalarValue::Utf8(None)))?;
         assert_eq!(
             sum.params.args,
-            vec![cast(masked_argument, DataType::Float64)]
+            vec![ansi_cast_string_to_double(masked_argument)?]
         );
         assert_eq!(sum.params.filter, Some(Box::new(filter)));
         assert!(sum.params.distinct);
