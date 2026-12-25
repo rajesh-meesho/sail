@@ -18,6 +18,7 @@ use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
 use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
 use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
+use sail_function::aggregate::decimal_sum::DecimalSum;
 use sail_function::aggregate::row_order_sum::RowOrderSum;
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
@@ -476,6 +477,7 @@ pub fn is_order_irrelevant_aggregate(
         || udf.inner().is::<BitwiseOperation>()
         || udf.inner().is::<BoolAnd>()
         || udf.inner().is::<BoolOr>()
+        || udf.inner().is::<DecimalSum>()
     {
         return Ok(true);
     }

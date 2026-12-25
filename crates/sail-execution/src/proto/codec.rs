@@ -168,6 +168,7 @@ use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::central_moment::{CentralMomentAggregate, MomentStatistic};
 use sail_function::aggregate::co_moment::{CoMomentAggregate, PairStatistic};
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
+use sail_function::aggregate::decimal_sum::DecimalSum;
 use sail_function::aggregate::first_last::{FirstValue, LastValue};
 use sail_function::aggregate::frame_lanes::LaneFrame;
 use sail_function::aggregate::grouping_id::GroupingId;
@@ -6364,6 +6365,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 .with_row_order(row_ordered);
                 Ok(Arc::new(AggregateUDF::from(udaf)))
             }
+            Some(UdafKind::DecimalSum(r#gen::DecimalSumUdaf {})) => {
+                Ok(Arc::new(AggregateUDF::from(DecimalSum::new())))
+            }
             None => plan_err!("ExtendedAggregateUdf: no UDF found for {name}"),
         }
     }
@@ -6489,6 +6493,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             UdafKind::HllSketchAgg(r#gen::HllSketchAggUdaf {
                 lg_config_k: func.lg_config_k().map(u32::from),
             })
+        } else if node.inner().is::<DecimalSum>() {
+            UdafKind::DecimalSum(r#gen::DecimalSumUdaf {})
         } else if let Some(func) = node.inner().downcast_ref::<SlidingFrameAggregate>() {
             let mut inner = vec![];
             self.try_encode_udaf(func.inner(), &mut inner)?;
@@ -8765,6 +8771,14 @@ mod tests {
             return plan_err!("expected a sliding frame aggregate");
         };
         assert!(func.row_ordered());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_decimal_sum() -> Result<()> {
+        let decoded = round_trip_udaf(AggregateUDF::from(DecimalSum::new()))?;
+        assert!(decoded.inner().is::<DecimalSum>());
+        assert_eq!(decoded.name(), "sum");
         Ok(())
     }
 
