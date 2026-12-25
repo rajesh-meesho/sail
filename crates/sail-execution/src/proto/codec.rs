@@ -381,6 +381,7 @@ use sail_physical_plan::remote_checkpoint::{
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::show_string::ShowStringExec;
+use sail_physical_plan::skippable_reduce::SkippableReduceExec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use sail_physical_plan::streaming::collector::StreamCollectorExec;
 use sail_physical_plan::streaming::filter::StreamFilterExec;
@@ -2097,6 +2098,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             ))),
             NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input }) => {
                 Ok(Arc::new(HashJoinFallbackInputExec::new(
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                )))
+            }
+            NodeKind::SkippableReduce(r#gen::SkippableReduceExecNode { input }) => {
+                Ok(Arc::new(SkippableReduceExec::new(
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
                 )))
             }
@@ -4081,6 +4087,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 fallback_input.input().clone(),
             )?;
             NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input })
+        } else if let Some(reduce) = node.downcast_ref::<SkippableReduceExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                reduce.input().clone(),
+            )?;
+            NodeKind::SkippableReduce(r#gen::SkippableReduceExecNode { input })
         } else if let Some(expand) = node.downcast_ref::<GroupingSetExpandExec>() {
             let group_by = expand.group_by();
             let encode_keys = |keys: &[(Arc<dyn PhysicalExpr>, String)]| {
@@ -9998,6 +10011,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_skippable_reduce() -> Result<()> {
+        use datafusion::physical_plan::aggregates::AggregateMode;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use sail_physical_plan::skippable_reduce::SkippableReduceExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let a = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let reduce = Arc::new(AggregateExec::try_new(
+            AggregateMode::PartialReduce,
+            PhysicalGroupBy::new_single(vec![(a, "a".to_string())]),
+            vec![],
+            vec![],
+            input,
+            Arc::clone(&schema),
+        )?);
+        let plan = Arc::new(SkippableReduceExec::new(reduce));
+        assert!(plan.can_skip());
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, plan)?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<SkippableReduceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a SkippableReduceExec"))?;
+        assert_eq!(decoded.schema(), schema);
+        assert!(decoded.can_skip());
         Ok(())
     }
 
