@@ -381,6 +381,53 @@ Feature: Approximate percentiles select observations within the requested rank e
         | percentile_approx | 10000      | [0, 1, 3] |
         | percentile_approx | 2147483647 | [0, 1, 3] |
 
+  Rule: Dates and timestamps select observed values of the input type
+    Scenario Outline: <function> of dates and timestamps per group
+      When query
+        """
+        SELECT k,
+               <function>(DATE'2024-01-01' + v, 0.5) AS d,
+               <function>(TIMESTAMP'2024-01-01 00:00:00' + make_interval(0, 0, 0, 0, v), 0.5) AS t,
+               <function>(TIMESTAMP_NTZ'2024-01-01 00:00:00' + make_interval(0, 0, 0, 0, v),
+                 array(0.5D, 1D)) AS n
+        FROM VALUES (1, 1), (1, 2), (1, 3), (2, NULL), (3, 5) AS t(k, v)
+        GROUP BY k
+        ORDER BY k
+        """
+      Then query result ordered
+        | k | d          | t                   | n                                          |
+        | 1 | 2024-01-03 | 2024-01-01 02:00:00 | [2024-01-01 02:00:00, 2024-01-01 03:00:00] |
+        | 2 | NULL       | NULL                | NULL                                       |
+        | 3 | 2024-01-06 | 2024-01-01 05:00:00 | [2024-01-01 05:00:00, 2024-01-01 05:00:00] |
+      Then query column types
+        | column | type                 |
+        | k      | int                  |
+        | d      | date                 |
+        | t      | timestamp            |
+        | n      | array<timestamp_ntz> |
+
+      Examples:
+        | function          |
+        | approx_percentile |
+        | percentile_approx |
+
+    Scenario Outline: <function> of dates and timestamps across partitions
+      When query
+        """
+        SELECT <function>(DATE'2024-01-01' + CAST(id AS INT), 0.5) AS d,
+               <function>(TIMESTAMP_NTZ'2024-01-01 00:00:00'
+                 + make_interval(0, 0, 0, 0, CAST(id AS INT)), array(0D, 1D)) AS n
+        FROM range(0, 5, 1, 2)
+        """
+      Then query result
+        | d          | n                                          |
+        | 2024-01-03 | [2024-01-01 00:00:00, 2024-01-01 04:00:00] |
+
+      Examples:
+        | function          |
+        | approx_percentile |
+        | percentile_approx |
+
   Rule: Invalid parameters and nonnumeric populations fail consistently
     @sail-only
     Scenario Outline: approx_percentile rejects <case> with <function>
@@ -396,7 +443,6 @@ Feature: Approximate percentiles select observations within the requested rank e
         | approx_percentile | extra argument               | id, 0.5, 10000, 1                               | requires 2 or 3 arguments                    |
         | approx_percentile | boolean input                | true, 0.5                                       | requires numeric input                       |
         | approx_percentile | string input                 | '1', 0.5                                        | requires numeric input                       |
-        | approx_percentile | date input                   | DATE '2000-01-01', 0.5                          | requires numeric input                       |
         | approx_percentile | array input                  | array(1), 0.5                                   | requires numeric input                       |
         | approx_percentile | negative percentage          | id, -0.1                                        | percentages must be between 0 and 1          |
         | approx_percentile | large percentage             | id, 1.1                                         | percentages must be between 0 and 1          |
@@ -420,7 +466,6 @@ Feature: Approximate percentiles select observations within the requested rank e
         | percentile_approx | extra argument               | id, 0.5, 10000, 1                               | requires 2 or 3 arguments                    |
         | percentile_approx | boolean input                | true, 0.5                                       | requires numeric input                       |
         | percentile_approx | string input                 | '1', 0.5                                        | requires numeric input                       |
-        | percentile_approx | date input                   | DATE '2000-01-01', 0.5                          | requires numeric input                       |
         | percentile_approx | array input                  | array(1), 0.5                                   | requires numeric input                       |
         | percentile_approx | negative percentage          | id, -0.1                                        | percentages must be between 0 and 1          |
         | percentile_approx | large percentage             | id, 1.1                                         | percentages must be between 0 and 1          |
@@ -441,12 +486,10 @@ Feature: Approximate percentiles select observations within the requested rank e
         | percentile_approx | column accuracy              | id, 0.5, id + 1                                 | must be constant expressions                 |
         | percentile_approx | volatile accuracy            | id, 0.5, CAST(rand() * 10 + 1 AS BIGINT)        | must be constant expressions                 |
         | approx_percentile | binary input                 | X'01', 0.5                                      | requires numeric input                       |
-        | approx_percentile | timestamp input              | TIMESTAMP '2000-01-01 00:00:00', 0.5            | requires numeric input                       |
         | approx_percentile | typed null accuracy          | id, 0.5, CAST(NULL AS BIGINT)                   | accuracy must be a positive integer constant |
         | approx_percentile | unsigned maximum accuracy    | id, 0.5, CAST('18446744073709551615' AS UINT64) | accuracy must be between 1 and 2147483647    |
         | approx_percentile | negative infinite percentage | id, CAST('-Infinity' AS DOUBLE)                 | percentages must be between 0 and 1          |
         | percentile_approx | binary input                 | X'01', 0.5                                      | requires numeric input                       |
-        | percentile_approx | timestamp input              | TIMESTAMP '2000-01-01 00:00:00', 0.5            | requires numeric input                       |
         | percentile_approx | typed null accuracy          | id, 0.5, CAST(NULL AS BIGINT)                   | accuracy must be a positive integer constant |
         | percentile_approx | unsigned maximum accuracy    | id, 0.5, CAST('18446744073709551615' AS UINT64) | accuracy must be between 1 and 2147483647    |
         | percentile_approx | negative infinite percentage | id, CAST('-Infinity' AS DOUBLE)                 | percentages must be between 0 and 1          |
