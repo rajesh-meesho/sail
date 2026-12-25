@@ -5,7 +5,6 @@ Feature: regexp_count output schema
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null literal input to regexp_count yields the schema Spark declares
       When query
         """
@@ -17,7 +16,6 @@ Feature: regexp_count output schema
          |-- result: integer (nullable = false)
         """
 
-    @sail-bug
     Scenario: a non-null column input to regexp_count yields the schema Spark declares
       When query
         """
@@ -29,7 +27,6 @@ Feature: regexp_count output schema
          |-- result: integer (nullable = false)
         """
 
-    @sail-bug
     Scenario: a nullable column input to regexp_count stays nullable
       When query
         """
