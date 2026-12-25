@@ -111,6 +111,8 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
     rules.push(Arc::new(OptimizeAggregateOrder::new()));
     rules.push(Arc::new(PushDownStructFieldAccess));
+    // Runs before projection pushdown, which moves projections into file scans, where the
+    // guards of `GuardBooleanEvaluation` do not reach them.
     rules.push(Arc::new(guarded_boolean::GuardProjectionEvaluation));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(OutputRequirements::new_remove_mode()));
@@ -119,8 +121,13 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(HashJoinBuffering::new()));
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
+    // Runs once the hash repartitioning below the final operator exists.
     rules.push(Arc::new(PartialFirstRowPerKey));
+    // Runs before the projection pushdown below, which can move the projection that it adds
+    // below the expansion into the scan.
     rules.push(Arc::new(ExpandPartialGroupingSets));
+    // Guards the projections that the rules above add, before the projection pushdown below
+    // moves them into file scans.
     rules.push(Arc::new(guarded_boolean::GuardProjectionEvaluation));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
@@ -142,7 +149,9 @@ pub fn get_physical_optimizers(
     }
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    // Runs after the rules that match file scans by their type, since it wraps scans.
     rules.push(Arc::new(PruneFilePartitionsAtExecution));
+    // Runs after the rules that match hash joins, since it wraps partitioned hash joins.
     rules.push(Arc::new(HashJoinFallback::new(
         options.hash_join_max_partition_build_bytes,
     )));
