@@ -641,7 +641,8 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<expr::E
         ))),
         _ => Ok(ScalarUDF::from(
             ToUtf8::new()
-                .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+                .with_timezone(Some(function_context.plan_config.session_timezone.clone()))
+                .with_java_decimal_notation(!function_context.plan_config.ansi_mode),
         )
         .call(vec![arg])),
     }
@@ -763,8 +764,6 @@ fn implicit_string_argument(
         NativeType::Binary => cast_to_logical_string_or_try(arg, schema, false)?,
         NativeType::FixedSizeBinary(_) => cast(cast(arg, DataType::Binary), DataType::Utf8),
         _ => {
-            // TODO: Match Spark's scientific notation for non-ANSI decimals
-            //  once the shared numeric formatter supports it.
             let mut arguments = vec![arg];
             if let Some(interval) = field
                 .metadata()
@@ -775,7 +774,8 @@ fn implicit_string_argument(
             }
             ScalarUDF::new_from_impl(
                 ToUtf8::new()
-                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+                    .with_timezone(Some(function_context.plan_config.session_timezone.clone()))
+                    .with_java_decimal_notation(!function_context.plan_config.ansi_mode),
             )
             .call(arguments)
         }
