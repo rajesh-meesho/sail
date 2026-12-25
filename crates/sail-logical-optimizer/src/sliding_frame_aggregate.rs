@@ -10,9 +10,10 @@ use datafusion_expr::logical_plan::Window;
 use datafusion_expr::{AggregateUDF, Expr, LogicalPlan};
 use sail_function::aggregate::sliding_frame::SlidingFrameAggregate;
 
-/// Wraps the aggregate functions of window expressions whose frame does not grow in
-/// [`SlidingFrameAggregate`], so that an aggregate that cannot retract rows is evaluated over
-/// the rows of each frame. It runs after the other rules, which read the aggregates as they are.
+/// Wraps aggregate functions of window expressions in [`SlidingFrameAggregate`], so that they
+/// are evaluated over each frame as Spark does. It wraps every aggregate whose frame does not
+/// grow, and the sum and average over any frame, which add doubles in the order of the rows.
+/// It runs after the other rules, which read the aggregates as they are.
 #[derive(Debug, Default)]
 pub struct WrapSlidingFrameAggregates;
 
@@ -70,7 +71,8 @@ fn wrap_sliding_frame_aggregate(expr: Expr) -> Result<Transformed<Expr>> {
     match &function.fun {
         WindowFunctionDefinition::AggregateUDF(udaf)
             if !udaf.inner().is::<SlidingFrameAggregate>()
-                && !function.params.window_frame.is_ever_expanding() =>
+                && (!function.params.window_frame.is_ever_expanding()
+                    || matches!(udaf.name(), "sum" | "avg")) =>
         {
             function.fun = WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
                 SlidingFrameAggregate::new(Arc::clone(udaf)),

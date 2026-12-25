@@ -4,9 +4,14 @@ use std::collections::VecDeque;
 use std::mem::size_of_val;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef};
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::concat;
-use arrow::datatypes::{DataType, FieldRef, Schema};
+use arrow::datatypes::{DataType, FieldRef, Float64Type, Schema};
+use datafusion::functions_aggregate::correlation::Correlation;
+use datafusion::functions_aggregate::covariance::{CovariancePopulation, CovarianceSample};
+use datafusion::functions_aggregate::stddev::{Stddev, StddevPop};
+use datafusion::functions_aggregate::sum::Sum;
+use datafusion::functions_aggregate::variance::{VariancePopulation, VarianceSample};
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
 use datafusion_expr::function::{
@@ -20,10 +25,15 @@ use datafusion_expr::{
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
-/// An aggregate function of a window expression whose frame does not grow, such as
-/// `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW`. It behaves as the aggregate it wraps, except that
-/// when the aggregate cannot retract the rows that leave the frame, its sliding accumulator keeps
-/// the rows of the frame and evaluates the aggregate over them, as Spark does for such frames.
+use crate::aggregate::average::Avg;
+use crate::aggregate::regr::Regr;
+
+/// An aggregate function of a window expression, evaluated over each frame as Spark does. It
+/// behaves as the aggregate it wraps, except that:
+/// - when the aggregate cannot retract the rows that leave a frame, or retracts them with
+///   rounding errors, its sliding accumulator keeps the rows of the frame and evaluates the
+///   aggregate over them;
+/// - a sum or average of doubles adds the values in the order of the rows.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SlidingFrameAggregate {
     inner: Arc<AggregateUDF>,
@@ -36,6 +46,44 @@ impl SlidingFrameAggregate {
 
     pub fn inner(&self) -> &Arc<AggregateUDF> {
         &self.inner
+    }
+
+    /// The sum or average of doubles that adds the values of a frame in the order of its rows, as
+    /// Spark does: retracting rows, or summing a batch in lanes as the wrapped accumulators do,
+    /// rounds differently.
+    fn double_aggregate(&self, args: &AccumulatorArgs) -> Option<DoubleAggregate> {
+        let [field] = args.expr_fields else {
+            return None;
+        };
+        if args.is_distinct
+            || field.data_type() != &DataType::Float64
+            || args.return_field.data_type() != &DataType::Float64
+        {
+            return None;
+        }
+        let inner = self.inner.inner();
+        if inner.is::<Sum>() {
+            Some(DoubleAggregate::Sum)
+        } else if inner.is::<Avg>() {
+            Some(DoubleAggregate::Average)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the wrapped accumulator retracts rows without changing the result. The variance,
+    /// covariance, correlation and regression accumulators undo floating-point updates, which
+    /// leaves rounding errors that evaluating each frame anew does not have.
+    fn retracts_exactly(&self) -> bool {
+        let inner = self.inner.inner();
+        !(inner.is::<VarianceSample>()
+            || inner.is::<VariancePopulation>()
+            || inner.is::<Stddev>()
+            || inner.is::<StddevPop>()
+            || inner.is::<CovarianceSample>()
+            || inner.is::<CovariancePopulation>()
+            || inner.is::<Correlation>()
+            || (inner.is::<Regr>() && self.inner.name() != "regr_count"))
     }
 
     fn wrap(inner: Arc<dyn AggregateUDFImpl>) -> Arc<dyn AggregateUDFImpl> {
@@ -87,6 +135,9 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(aggregate) = self.double_aggregate(&acc_args) {
+            return Ok(Box::new(DoubleAccumulator::new(aggregate, false)));
+        }
         self.inner.accumulator(acc_args)
     }
 
@@ -115,8 +166,11 @@ impl AggregateUDFImpl for SlidingFrameAggregate {
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if let Some(aggregate) = self.double_aggregate(&args) {
+            return Ok(Box::new(DoubleAccumulator::new(aggregate, true)));
+        }
         let accumulator = self.inner.create_sliding_accumulator(args.clone())?;
-        if accumulator.supports_retract_batch() {
+        if accumulator.supports_retract_batch() && self.retracts_exactly() {
             return Ok(accumulator);
         }
         Ok(Box::new(FrameAccumulator {
@@ -244,6 +298,114 @@ impl FrameArgs {
             exprs: &self.exprs,
             expr_fields: &self.expr_fields,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleAggregate {
+    Sum,
+    Average,
+}
+
+/// A sum or average of doubles that adds the values in the order of the rows, starting from
+/// zero, as Spark does. When rows can leave the frame, it keeps the values of the frame and adds
+/// them anew once the frame has changed; otherwise it keeps a running sum.
+#[derive(Debug)]
+struct DoubleAccumulator {
+    aggregate: DoubleAggregate,
+    /// The values of the frame in the order of their rows, kept when rows can leave it.
+    values: Option<VecDeque<Option<f64>>>,
+    sum: f64,
+    count: u64,
+    /// Whether `sum` and `count` are those of the kept values.
+    current: bool,
+}
+
+impl DoubleAccumulator {
+    fn new(aggregate: DoubleAggregate, sliding: bool) -> Self {
+        Self {
+            aggregate,
+            values: sliding.then(VecDeque::new),
+            sum: 0.0,
+            count: 0,
+            current: true,
+        }
+    }
+}
+
+impl Accumulator for DoubleAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let Some(array) = values.first() else {
+            return Ok(());
+        };
+        let array = array.as_primitive::<Float64Type>();
+        match &mut self.values {
+            Some(kept) => {
+                if !array.is_empty() {
+                    kept.extend(array.iter());
+                    self.current = false;
+                }
+            }
+            None => {
+                for value in array.iter().flatten() {
+                    self.sum += value;
+                    self.count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let rows = values.first().map_or(0, |array| array.len());
+        let Some(kept) = &mut self.values else {
+            return internal_err!("retracting rows from a frame that only grows");
+        };
+        if rows > kept.len() {
+            return internal_err!("retracting more rows than the window frame holds");
+        }
+        if rows > 0 {
+            kept.drain(..rows);
+            self.current = false;
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        self.values.is_some()
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if let (false, Some(kept)) = (self.current, &self.values) {
+            let (mut sum, mut count) = (0.0, 0);
+            for value in kept.iter().flatten() {
+                sum += value;
+                count += 1;
+            }
+            (self.sum, self.count) = (sum, count);
+            self.current = true;
+        }
+        let value = (self.count > 0).then(|| match self.aggregate {
+            DoubleAggregate::Sum => self.sum,
+            DoubleAggregate::Average => self.sum / self.count as f64,
+        });
+        Ok(ScalarValue::Float64(value))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self
+                .values
+                .as_ref()
+                .map_or(0, |kept| kept.capacity() * size_of::<Option<f64>>())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        not_impl_err!("the state of a window frame aggregate")
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        not_impl_err!("merging window frame aggregates")
     }
 }
 
@@ -390,7 +552,7 @@ impl Accumulator for FrameAccumulator {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::array::{ArrayRef, Float64Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{Result, ScalarValue};
     use datafusion_expr::function::AccumulatorArgs;
@@ -400,6 +562,7 @@ mod tests {
 
     use super::SlidingFrameAggregate;
     use crate::aggregate::approx_percentile::ApproxPercentileCont;
+    use crate::aggregate::average::avg_udaf;
 
     fn column(values: &[i64]) -> ArrayRef {
         Arc::new(Int64Array::from(values.to_vec()))
@@ -444,6 +607,49 @@ mod tests {
             assert_eq!(accumulator.evaluate()?, expected);
             assert_eq!(accumulator.evaluate()?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn double_frames_add_values_in_row_order() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("v", DataType::Float64, true)]);
+        let exprs: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("v", 0))];
+        let expr_fields = vec![Arc::new(Field::new("v", DataType::Float64, true))];
+        let args = AccumulatorArgs {
+            return_field: Arc::new(Field::new("r", DataType::Float64, true)),
+            schema: &schema,
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "r",
+            is_distinct: false,
+            exprs: &exprs,
+            expr_fields: &expr_fields,
+        };
+        let values =
+            |values: &[Option<f64>]| -> ArrayRef { Arc::new(Float64Array::from(values.to_vec())) };
+        let sum = SlidingFrameAggregate::new(datafusion::functions_aggregate::sum::sum_udaf());
+        let mut sliding = sum.create_sliding_accumulator(args.clone())?;
+        sliding.update_batch(&[values(&[Some(1e16), Some(0.1)])])?;
+        assert_eq!(sliding.evaluate()?, ScalarValue::Float64(Some(1e16)));
+        sliding.update_batch(&[values(&[Some(0.1)])])?;
+        sliding.retract_batch(&[values(&[Some(1e16)])])?;
+        assert_eq!(sliding.evaluate()?, ScalarValue::Float64(Some(0.2)));
+        sliding.retract_batch(&[values(&[Some(0.1), Some(0.1)])])?;
+        assert_eq!(sliding.evaluate()?, ScalarValue::Float64(None));
+
+        // The values are added one by one from zero, which rounds as Spark does.
+        let mut growing = sum.accumulator(args.clone())?;
+        growing.update_batch(&[values(&[Some(0.1), Some(0.2), None, Some(0.3)])])?;
+        assert_eq!(
+            growing.evaluate()?,
+            ScalarValue::Float64(Some(0.1 + 0.2 + 0.3))
+        );
+
+        let avg = SlidingFrameAggregate::new(avg_udaf());
+        let mut average = avg.create_sliding_accumulator(args)?;
+        average.update_batch(&[values(&[Some(1.0), None, Some(2.0)])])?;
+        assert_eq!(average.evaluate()?, ScalarValue::Float64(Some(1.5)));
         Ok(())
     }
 }
