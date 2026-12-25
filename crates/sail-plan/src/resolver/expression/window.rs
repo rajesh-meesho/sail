@@ -148,6 +148,11 @@ impl PlanResolver<'_> {
                                 "Expected a FILTER expression of the BOOLEAN type",
                             ));
                         }
+                        if filter.is_volatile() {
+                            return Err(PlanError::invalid(
+                                "Expected a deterministic FILTER expression",
+                            ));
+                        }
                         Some(filter)
                     }
                     None => None,

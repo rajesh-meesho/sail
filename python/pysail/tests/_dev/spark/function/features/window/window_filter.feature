@@ -72,6 +72,13 @@ Feature: Aggregates with FILTER over a window
         """
       Then query error BOOLEAN type
 
+    Scenario: A FILTER condition that is not deterministic
+      When query
+        """
+        SELECT max_by(id, id) FILTER (WHERE rand() < 0.5) OVER (PARTITION BY id % 2) FROM range(4)
+        """
+      Then query error deterministic FILTER expression
+
   Rule: FILTER on first over a ROWS frame from the start of the partition is not supported
 
     # Spark evaluates first over such a frame as nth_value(x, 1), which does not apply FILTER.
