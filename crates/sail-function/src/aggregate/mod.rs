@@ -24,6 +24,7 @@ pub mod percentile_disc;
 pub mod percentile_disc_groups;
 pub mod product;
 pub mod regr;
+pub mod row_order_sum;
 pub mod schema_of_variant_agg;
 pub mod sliding_frame;
 pub mod theta_sketch;

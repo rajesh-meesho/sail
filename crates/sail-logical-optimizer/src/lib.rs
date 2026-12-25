@@ -27,6 +27,7 @@ mod partition_sensitive_subquery;
 mod prune_seeded_random;
 mod resolve_lambda_variables;
 mod rewrite_binary_grouping;
+mod row_order_sum;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
@@ -92,6 +93,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         vec![Arc::new(DecorrelateLateralProjection::new())];
     for rule in rules {
         if rule.name() == simplify_expressions::SimplifyExpressions::default().name() {
+            custom.push(Arc::new(row_order_sum::WrapRowOrderSums));
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
             ));
@@ -177,6 +179,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     custom.push(Arc::new(
         sliding_frame_aggregate::WrapSlidingFrameAggregates,
     ));
+    custom.push(Arc::new(row_order_sum::WrapRowOrderSums));
     custom
 }
 
