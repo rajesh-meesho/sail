@@ -60,6 +60,7 @@ mod key_distribution;
 mod mixed_numeric;
 mod offset;
 mod partition_sensitive;
+mod partitioned_join;
 mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
@@ -75,6 +76,10 @@ pub struct PhysicalOptimizerOptions {
     /// The size in bytes of the build side of a partitioned hash join in one partition
     /// beyond which the partition runs as a sort-merge join. Zero keeps hash joins as they are.
     pub hash_join_max_partition_build_bytes: usize,
+    /// Whether a `CollectLeft` hash join over inputs that are already hash-partitioned on its
+    /// keys runs as a partitioned join. In a cluster, collecting the build side sends all of
+    /// it to every task.
+    pub partition_joins_over_partitioned_inputs: bool,
 }
 
 pub fn get_physical_optimizers(
@@ -128,6 +133,12 @@ pub fn get_physical_optimizers(
     // The key distributions are removed where the executed partitions satisfy them.
     rules.push(Arc::new(RemoveSatisfiedKeyDistribution));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
+    // Runs once the rules that change the partitioning of the join inputs have run.
+    if options.partition_joins_over_partitioned_inputs {
+        rules.push(Arc::new(
+            partitioned_join::PartitionCollectLeftJoinOverPartitionedInputs,
+        ));
+    }
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
     rules.push(Arc::new(PruneFilePartitionsAtExecution));

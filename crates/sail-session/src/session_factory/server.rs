@@ -226,6 +226,10 @@ impl ServerSessionFactory {
                     .config
                     .optimizer
                     .hash_join_max_partition_build_bytes,
+                partition_joins_over_partitioned_inputs: matches!(
+                    self.config.mode,
+                    ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
+                ),
                 ..Default::default()
             }))
             .with_statistics_registry(sail_statistics_registry())
