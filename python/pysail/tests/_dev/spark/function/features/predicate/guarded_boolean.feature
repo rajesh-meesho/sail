@@ -28,16 +28,17 @@ Feature: AND and OR guard the expressions on their other side
         | <n> |
 
       Examples:
-        | case                                      | expr                                                   | where                                                                    | n  |
-        | a filter guards a division with AND       | count(*)                                               | WHERE b <> 0 AND 10 / b > 1                                              | 9  |
-        | a filter guards a division with OR        | count(*)                                               | WHERE b = 0 OR 10 / b > 1                                                | 10 |
-        | a CASE condition guards a division        | sum(CASE WHEN b <> 0 AND 10 / b > 1 THEN 1 ELSE 0 END) |                                                                          | 9  |
-        | an aggregate argument guards a division   | count_if(b <> 0 AND 10 / b > 1)                        |                                                                          | 9  |
-        | a regular expression guards a cast        | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6                          | 7  |
-        | a LIKE guards a cast                      | count(*)                                               | WHERE s NOT LIKE 'x%' AND CAST(s AS INT) > 6                             | 7  |
-        | a regular expression guards a double cast | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS DOUBLE) > 6                       | 7  |
-        | a negated guard with OR                   | count(*)                                               | WHERE NOT s RLIKE '^[0-9]+$' OR CAST(s AS INT) > 6                       | 8  |
-        | guards in a chain                         | count(*)                                               | WHERE i > 0 AND s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AND 10 / b > 0 | 7  |
+        | case                                      | expr                                                   | where                                                                       | n  |
+        | a filter guards a division with AND       | count(*)                                               | WHERE b <> 0 AND 10 / b > 1                                                 | 9  |
+        | a filter guards a division with OR        | count(*)                                               | WHERE b = 0 OR 10 / b > 1                                                   | 10 |
+        | a CASE condition guards a division        | sum(CASE WHEN b <> 0 AND 10 / b > 1 THEN 1 ELSE 0 END) |                                                                             | 9  |
+        | an aggregate argument guards a division   | count_if(b <> 0 AND 10 / b > 1)                        |                                                                             | 9  |
+        | a regular expression guards a cast        | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6                             | 7  |
+        | a LIKE guards a cast                      | count(*)                                               | WHERE s NOT LIKE 'x%' AND CAST(s AS INT) > 6                                | 7  |
+        | a regular expression guards a double cast | count(*)                                               | WHERE s RLIKE '^[0-9]+$' AND CAST(s AS DOUBLE) > 6                          | 7  |
+        | a negated guard with OR                   | count(*)                                               | WHERE NOT s RLIKE '^[0-9]+$' OR CAST(s AS INT) > 6                          | 8  |
+        | guards in a chain                         | count(*)                                               | WHERE i > 0 AND s RLIKE '^[0-9]+$' AND CAST(s AS INT) > 6 AND 10 / b > 0    | 7  |
+        | a filter guards a decimal division        | count(*)                                               | WHERE b <> 0 AND CAST(10 AS DECIMAL(10, 2)) / CAST(b AS DECIMAL(10, 2)) > 1 | 9  |
 
     Scenario: a guarded filter in a derived table
       When query
@@ -89,6 +90,35 @@ Feature: AND and OR guard the expressions on their other side
         SELECT count(*) AS n FROM guarded_values WHERE i > 0 AND 10 / b > 0
         """
       Then query error (?i)(DIVIDE_BY_ZERO|division by zero|divide by zero)
+
+  Rule: Decimal arithmetic with ANSI mode off
+
+    # Decimal arithmetic gives NULL on overflow and division by zero, so there is nothing for a
+    # guard to rule out.
+
+    Background:
+      Given config spark.sql.ansi.enabled = false
+      Given statement
+        """
+        CREATE OR REPLACE TEMPORARY VIEW guarded_decimals AS SELECT * FROM VALUES
+          (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 0) AS t(i, b)
+        """
+
+    Scenario Outline: decimal arithmetic beside AND and OR: <case>
+      When query
+        """
+        SELECT <expr> AS n FROM guarded_decimals <where>
+        """
+      Then query result
+        | n   |
+        | <n> |
+
+      Examples:
+        | case                               | expr                                                                                                           | where                                                                       | n  |
+        | a decimal division by zero is NULL | count_if(CAST(10 AS DECIMAL(10, 2)) / CAST(b AS DECIMAL(10, 2)) IS NULL)                                       |                                                                             | 1  |
+        | a decimal division after AND       | count(*)                                                                                                       | WHERE b <> 0 AND CAST(10 AS DECIMAL(10, 2)) / CAST(b AS DECIMAL(10, 2)) > 1 | 9  |
+        | a decimal division after OR        | count(*)                                                                                                       | WHERE b = 0 OR CAST(10 AS DECIMAL(10, 2)) / CAST(b AS DECIMAL(10, 2)) > 1   | 10 |
+        | an overflowing decimal product     | count_if(CAST(i AS DECIMAL(38, 0)) * CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0)) IS NULL) |                                                                             | 9  |
 
   Rule: Guards over a Parquet table with ANSI mode on
 

@@ -4,15 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::Result;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{
-    BinaryExpr, CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr,
-    IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr,
-};
+use datafusion::physical_expr::expressions::BinaryExpr;
 use datafusion::physical_expr::utils::split_conjunction;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateInputMode, PhysicalGroupBy};
@@ -27,6 +25,7 @@ use sail_physical_plan::grouping_set_expand::GroupingSetExpandExec;
 use sail_physical_plan::guarded_boolean::{GuardedBooleanExpr, GuardedConjunctExpr};
 
 use crate::correlation_cast::same_properties;
+use crate::fallible::may_fail;
 
 /// Evaluates each side of an AND or OR only on the rows that the other side leaves
 /// undecided when evaluating both sides raises an error, as Spark does.
@@ -401,90 +400,15 @@ pub(crate) fn guard_expr(
     })
 }
 
-fn is_volatile(expr: &Arc<dyn PhysicalExpr>) -> bool {
-    let mut volatile = false;
-    let _ = expr.apply(|node| {
-        volatile = node.is_volatile_node();
-        Ok(if volatile {
-            TreeNodeRecursion::Stop
-        } else {
-            TreeNodeRecursion::Continue
-        })
-    });
-    volatile
-}
-
-/// Whether evaluating `expr` may raise an error. Only expressions known not to raise one are
-/// treated as such.
-fn may_fail(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
-    let is_floating =
-        |expr: &Arc<dyn PhysicalExpr>| expr.data_type(schema).is_ok_and(|t| t.is_floating());
-    // A guarded conjunct guards itself, and the conjunction around it stays native.
-    if expr.is::<GuardedConjunctExpr>() {
-        return false;
-    }
-    let node_may_fail = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-        match binary.op() {
-            Operator::Eq
-            | Operator::NotEq
-            | Operator::Lt
-            | Operator::LtEq
-            | Operator::Gt
-            | Operator::GtEq
-            | Operator::IsDistinctFrom
-            | Operator::IsNotDistinctFrom
-            | Operator::And
-            | Operator::Or
-            | Operator::LikeMatch
-            | Operator::ILikeMatch
-            | Operator::NotLikeMatch
-            | Operator::NotILikeMatch
-            | Operator::RegexMatch
-            | Operator::RegexIMatch
-            | Operator::RegexNotMatch
-            | Operator::RegexNotIMatch => false,
-            // Floating-point arithmetic gives infinity or NaN instead of an error; integer and
-            // decimal arithmetic may raise on overflow.
-            Operator::Plus | Operator::Minus | Operator::Multiply => {
-                !is_floating(binary.left()) || !is_floating(binary.right())
-            }
-            _ => true,
-        }
-    } else if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        !cast.cast_options().safe
-            && !cast
-                .expr()
-                .data_type(schema)
-                .is_ok_and(|from| cast.is_bigger_cast(&from))
-    } else {
-        // A dynamic filter compares its columns with the values that a join has seen.
-        !(expr.is::<Column>()
-            || expr.is::<Literal>()
-            || expr.is::<DynamicFilterPhysicalExpr>()
-            || expr.is::<GuardedBooleanExpr>()
-            || expr.is::<CaseExpr>()
-            || expr.is::<TryCastExpr>()
-            || expr.is::<InListExpr>()
-            || expr.is::<LikeExpr>()
-            || expr.is::<NotExpr>()
-            || expr.is::<IsNullExpr>()
-            || expr.is::<IsNotNullExpr>())
-    };
-    node_may_fail
-        || expr
-            .children()
-            .into_iter()
-            .any(|child| may_fail(child, schema))
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{JoinSide, JoinType, NullEquality, ScalarValue};
     use datafusion::physical_expr::ScalarFunctionExpr;
-    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::expressions::{CaseExpr, Literal, NotExpr, col};
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::joins::utils::ColumnIndex;
 
