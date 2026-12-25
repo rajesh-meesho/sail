@@ -313,11 +313,13 @@ enum DoubleAggregate {
 #[derive(Debug)]
 struct DoubleAccumulator {
     aggregate: DoubleAggregate,
-    /// The values of the frame in the order of their rows, kept when rows can leave it.
-    values: Option<VecDeque<Option<f64>>>,
+    /// The values of the frame in the order of their rows, kept when rows can leave it. A NULL
+    /// row holds 0.0: a sum that starts from zero is never -0.0, so adding 0.0 leaves it as it is.
+    values: Option<VecDeque<f64>>,
     sum: f64,
+    /// The number of rows with a value, in the frame or so far.
     count: u64,
-    /// Whether `sum` and `count` are those of the kept values.
+    /// Whether `sum` is that of the kept values.
     current: bool,
 }
 
@@ -342,7 +344,11 @@ impl Accumulator for DoubleAccumulator {
         match &mut self.values {
             Some(kept) => {
                 if !array.is_empty() {
-                    kept.extend(array.iter());
+                    match array.nulls() {
+                        None => kept.extend(array.values().iter().copied()),
+                        Some(_) => kept.extend(array.iter().map(|value| value.unwrap_or(0.0))),
+                    }
+                    self.count += (array.len() - array.null_count()) as u64;
                     self.current = false;
                 }
             }
@@ -357,15 +363,19 @@ impl Accumulator for DoubleAccumulator {
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let rows = values.first().map_or(0, |array| array.len());
+        let Some(array) = values.first() else {
+            return Ok(());
+        };
         let Some(kept) = &mut self.values else {
             return internal_err!("retracting rows from a frame that only grows");
         };
+        let rows = array.len();
         if rows > kept.len() {
             return internal_err!("retracting more rows than the window frame holds");
         }
         if rows > 0 {
             kept.drain(..rows);
+            self.count -= (rows - array.null_count()) as u64;
             self.current = false;
         }
         Ok(())
@@ -377,12 +387,12 @@ impl Accumulator for DoubleAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if let (false, Some(kept)) = (self.current, &self.values) {
-            let (mut sum, mut count) = (0.0, 0);
-            for value in kept.iter().flatten() {
+            let (front, back) = kept.as_slices();
+            let mut sum = 0.0;
+            for value in front.iter().chain(back) {
                 sum += value;
-                count += 1;
             }
-            (self.sum, self.count) = (sum, count);
+            self.sum = sum;
             self.current = true;
         }
         let value = (self.count > 0).then(|| match self.aggregate {
@@ -397,7 +407,7 @@ impl Accumulator for DoubleAccumulator {
             + self
                 .values
                 .as_ref()
-                .map_or(0, |kept| kept.capacity() * size_of::<Option<f64>>())
+                .map_or(0, |kept| kept.capacity() * size_of::<f64>())
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -650,6 +660,11 @@ mod tests {
         let mut average = avg.create_sliding_accumulator(args)?;
         average.update_batch(&[values(&[Some(1.0), None, Some(2.0)])])?;
         assert_eq!(average.evaluate()?, ScalarValue::Float64(Some(1.5)));
+        average.retract_batch(&[values(&[Some(1.0), None])])?;
+        assert_eq!(average.evaluate()?, ScalarValue::Float64(Some(2.0)));
+        average.update_batch(&[values(&[None])])?;
+        average.retract_batch(&[values(&[Some(2.0)])])?;
+        assert_eq!(average.evaluate()?, ScalarValue::Float64(None));
         Ok(())
     }
 }
