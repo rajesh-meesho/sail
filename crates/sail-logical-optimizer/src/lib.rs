@@ -7,6 +7,7 @@ use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateS
 use datafusion::optimizer::eliminate_cross_join::EliminateCrossJoin as DataFusionEliminateCrossJoin;
 use datafusion::optimizer::eliminate_join::EliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
@@ -23,6 +24,7 @@ mod input_file_metadata;
 mod lateral_join;
 mod multiple_distinct;
 mod nested_cast;
+mod outer_join_above_inner_join;
 mod partition_sensitive_subquery;
 mod prune_seeded_random;
 mod resolve_lambda_variables;
@@ -158,6 +160,18 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         if rule.name() == SingleDistinctToGroupBy::new().name() {
             custom.push(Arc::new(MultipleDistinctToGroupingSets));
             custom.push(rule);
+            continue;
+        }
+        if rule.name() == PushDownFilter::new().name() {
+            // Both rules read the filters at their place after pushdown: the filter on the
+            // outer join, and the filters on the tables that the inner joins read.
+            custom.push(rule);
+            custom.push(Arc::new(
+                outer_join_above_inner_join::OuterJoinUnmatchedToAntiJoin,
+            ));
+            custom.push(Arc::new(
+                outer_join_above_inner_join::PullUpOuterJoinThroughInnerJoins,
+            ));
             continue;
         }
         if rule.name() == DataFusionPushDownLimit::new().name() {
