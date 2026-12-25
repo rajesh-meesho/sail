@@ -79,7 +79,11 @@ fn create_groups_accumulator_helper<S: ValueState + 'static>(
     state: S,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     let Some(ordering) = LexOrdering::new(args.order_bys.to_vec()) else {
-        return internal_err!("Groups accumulator must have an ordering.");
+        return Ok(Box::new(UnorderedFirstLastGroupsAccumulator::new(
+            state,
+            args.ignore_nulls,
+            is_first,
+        )));
     };
 
     let ordering_dtypes = ordering
@@ -200,42 +204,41 @@ fn create_groups_accumulator(
 
 fn groups_accumulator_supported(args: &AccumulatorArgs) -> bool {
     use DataType::*;
-    !args.order_bys.is_empty()
-        && matches!(
-            args.return_field.data_type(),
-            Int8 | Int16
-                | Int32
-                | Int64
-                | UInt8
-                | UInt16
-                | UInt32
-                | UInt64
-                | Float16
-                | Float32
-                | Float64
-                | Decimal32(_, _)
-                | Decimal64(_, _)
-                | Decimal128(_, _)
-                | Decimal256(_, _)
-                | Date32
-                | Date64
-                | Time32(_)
-                | Time64(_)
-                | Timestamp(_, _)
-                | Utf8
-                | LargeUtf8
-                | Utf8View
-                | Binary
-                | LargeBinary
-                | BinaryView
-                | List(_)
-                | LargeList(_)
-                | ListView(_)
-                | LargeListView(_)
-                | FixedSizeList(_, _)
-                | Struct(_)
-                | Map(_, _)
-        )
+    matches!(
+        args.return_field.data_type(),
+        Int8 | Int16
+            | Int32
+            | Int64
+            | UInt8
+            | UInt16
+            | UInt32
+            | UInt64
+            | Float16
+            | Float32
+            | Float64
+            | Decimal32(_, _)
+            | Decimal64(_, _)
+            | Decimal128(_, _)
+            | Decimal256(_, _)
+            | Date32
+            | Date64
+            | Time32(_)
+            | Time64(_)
+            | Timestamp(_, _)
+            | Utf8
+            | LargeUtf8
+            | Utf8View
+            | Binary
+            | LargeBinary
+            | BinaryView
+            | List(_)
+            | LargeList(_)
+            | ListView(_)
+            | LargeListView(_)
+            | FixedSizeList(_, _)
+            | Struct(_)
+            | Map(_, _)
+    )
 }
 
 #[derive(PartialEq, Eq, Hash, Debug)]
@@ -899,6 +902,178 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
     }
 }
 
+/// [`GroupsAccumulator`] for `first_value` and `last_value` without `ORDER BY`.
+///
+/// Keeps the first or the last qualifying row of each group in input order, the row that
+/// [`TrivialFirstValueAccumulator`] and [`TrivialLastValueAccumulator`] keep, and writes each group
+/// a batch decides once. The state is `[value, is_set]`, as in those accumulators.
+struct UnorderedFirstLastGroupsAccumulator<S: ValueState> {
+    state: S,
+    /// `is_sets[group_idx]` is true once the group holds a value.
+    is_sets: BooleanBufferBuilder,
+    ignore_nulls: bool,
+    is_first: bool,
+    /// For `last_value`, the last qualifying row of each group in the current batch, and
+    /// `usize::MAX` for every group between batches.
+    last_rows: Vec<usize>,
+    /// For `last_value`, the groups the current batch has rows for.
+    touched: Vec<usize>,
+}
+
+impl<S: ValueState> UnorderedFirstLastGroupsAccumulator<S> {
+    fn new(state: S, ignore_nulls: bool, is_first: bool) -> Self {
+        Self {
+            state,
+            is_sets: BooleanBufferBuilder::new(0),
+            ignore_nulls,
+            is_first,
+            last_rows: vec![],
+            touched: vec![],
+        }
+    }
+
+    fn resize(&mut self, total_num_groups: usize) {
+        if self.is_sets.len() < total_num_groups {
+            self.state.resize(total_num_groups);
+            self.is_sets.resize(total_num_groups);
+            if !self.is_first {
+                self.last_rows.resize(total_num_groups, usize::MAX);
+            }
+        }
+    }
+
+    /// Stores the first qualifying row of each group that has no value yet, or the last
+    /// qualifying row of each group.
+    fn add_rows(
+        &mut self,
+        values: &ArrayRef,
+        group_indices: &[usize],
+        qualifies: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        if self.is_first {
+            for (idx, &group_idx) in group_indices.iter().enumerate() {
+                if !self.is_sets.get_bit(group_idx) && qualifies(idx) {
+                    self.state.update(group_idx, values, idx)?;
+                    self.is_sets.set_bit(group_idx, true);
+                }
+            }
+            return Ok(());
+        }
+        for (idx, &group_idx) in group_indices.iter().enumerate() {
+            if qualifies(idx) {
+                if self.last_rows[group_idx] == usize::MAX {
+                    self.touched.push(group_idx);
+                }
+                self.last_rows[group_idx] = idx;
+            }
+        }
+        // Taken so that an error leaves no touched group behind.
+        let mut touched = std::mem::take(&mut self.touched);
+        for &group_idx in &touched {
+            let idx = std::mem::replace(&mut self.last_rows[group_idx], usize::MAX);
+            self.state.update(group_idx, values, idx)?;
+            self.is_sets.set_bit(group_idx, true);
+        }
+        touched.clear();
+        self.touched = touched;
+        Ok(())
+    }
+
+    fn take(&mut self, emit_to: EmitTo) -> Result<(ArrayRef, BooleanBuffer)> {
+        let values = self.state.take(emit_to)?;
+        let is_sets = state::take_need(&mut self.is_sets, emit_to);
+        // Every entry is `usize::MAX` between batches, so the emitted groups are dropped from the end.
+        self.last_rows.truncate(self.is_sets.len());
+        Ok((values, is_sets))
+    }
+
+    fn name(&self) -> &'static str {
+        if self.is_first {
+            "first_value"
+        } else {
+            "last_value"
+        }
+    }
+}
+
+impl<S: ValueState + 'static> GroupsAccumulator for UnorderedFirstLastGroupsAccumulator<S> {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        let [values] = values else {
+            return internal_err!("{} expects 1 argument, got {}", self.name(), values.len());
+        };
+        self.resize(total_num_groups);
+        let ignore_nulls = self.ignore_nulls;
+        // A row passes the FILTER clause only when the predicate is `true`.
+        self.add_rows(values, group_indices, |idx| {
+            opt_filter.is_none_or(|f| f.is_valid(idx) && f.value(idx))
+                && !(ignore_nulls && values.is_null(idx))
+        })
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        Ok(self.take(emit_to)?.0)
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let (values, is_sets) = self.take(emit_to)?;
+        Ok(vec![values, Arc::new(BooleanArray::new(is_sets, None))])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        let [values, is_set] = values else {
+            return internal_err!(
+                "{}: expected 2 state columns, got {}",
+                self.name(),
+                values.len()
+            );
+        };
+        let is_set = as_boolean_array(is_set)?;
+        validate_is_set_flags(is_set, self.name())?;
+        self.resize(total_num_groups);
+        self.add_rows(values, group_indices, |idx| is_set.value(idx))
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let [values] = values else {
+            return internal_err!("{} expects 1 argument, got {}", self.name(), values.len());
+        };
+        let is_set = BooleanBuffer::collect_bool(values.len(), |idx| {
+            opt_filter.is_none_or(|f| f.is_valid(idx) && f.value(idx))
+                && !(self.ignore_nulls && values.is_null(idx))
+        });
+        Ok(vec![
+            Arc::clone(values),
+            Arc::new(BooleanArray::new(is_set, None)),
+        ])
+    }
+
+    fn size(&self) -> usize {
+        self.state.size()
+            + self.is_sets.capacity() / 8
+            + (self.last_rows.capacity() + self.touched.capacity()) * size_of::<usize>()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.last_rows.shrink_to_fit();
+        self.touched.shrink_to_fit();
+    }
+}
+
 /// This accumulator is used when there is no ordering specified for the
 /// `FIRST_VALUE` aggregation. It simply returns the first value it sees
 /// according to the pre-existing ordering of the input data, and provides
@@ -1356,6 +1531,7 @@ impl Accumulator for TrivialLastValueAccumulator {
             && !last.is_empty()
         {
             self.last = ScalarValue::try_from_array(last, last.len() - 1)?;
+            self.last.compact();
             self.is_set = true;
         }
         Ok(())
@@ -2949,5 +3125,237 @@ mod tests {
         assert_eq!(merged.evaluate()?, updated.evaluate()?);
         assert_eq!(merged.size(), updated.size());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod unordered_groups_tests {
+    use arrow::array::{Int64Array, ListArray, StringArray};
+
+    use super::*;
+
+    /// A deterministic sequence of pseudo-random numbers.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    struct Batch {
+        values: ArrayRef,
+        groups: Vec<usize>,
+        filter: Option<BooleanArray>,
+    }
+
+    const GROUPS: usize = 40;
+
+    fn batches(rng: &mut Lcg, strings: bool, count: usize) -> Vec<Batch> {
+        (0..count)
+            .map(|_| {
+                let rows = 1 + rng.below(60) as usize;
+                let numbers = (0..rows)
+                    .map(|_| (rng.below(4) != 0).then(|| rng.below(1000) as i64))
+                    .collect::<Vec<_>>();
+                let values: ArrayRef = if strings {
+                    Arc::new(StringArray::from_iter(
+                        numbers.iter().map(|v| v.map(|v| format!("value {v}"))),
+                    ))
+                } else {
+                    Arc::new(Int64Array::from(numbers))
+                };
+                let groups = (0..rows)
+                    .map(|_| rng.below(GROUPS as u64) as usize)
+                    .collect();
+                let filter = (rng.below(2) == 0).then(|| {
+                    BooleanArray::from_iter((0..rows).map(|_| match rng.below(4) {
+                        0 => None,
+                        1 => Some(false),
+                        _ => Some(true),
+                    }))
+                });
+                Batch {
+                    values,
+                    groups,
+                    filter,
+                }
+            })
+            .collect()
+    }
+
+    fn accumulator(
+        strings: bool,
+        ignore_nulls: bool,
+        is_first: bool,
+    ) -> Box<dyn GroupsAccumulator> {
+        if strings {
+            Box::new(UnorderedFirstLastGroupsAccumulator::new(
+                BytesValueState::try_new(DataType::Utf8).unwrap(),
+                ignore_nulls,
+                is_first,
+            ))
+        } else {
+            Box::new(UnorderedFirstLastGroupsAccumulator::new(
+                PrimitiveValueState::<Int64Type>::new(DataType::Int64),
+                ignore_nulls,
+                is_first,
+            ))
+        }
+    }
+
+    /// The value of each group, taking the rows one at a time.
+    fn expected(
+        batches: &[Batch],
+        ignore_nulls: bool,
+        is_first: bool,
+        data_type: &DataType,
+    ) -> ArrayRef {
+        let mut values: Vec<Option<ScalarValue>> = vec![None; GROUPS];
+        for batch in batches {
+            for (idx, &group) in batch.groups.iter().enumerate() {
+                let passed = batch
+                    .filter
+                    .as_ref()
+                    .is_none_or(|f| f.is_valid(idx) && f.value(idx));
+                if !passed || (ignore_nulls && batch.values.is_null(idx)) {
+                    continue;
+                }
+                if is_first && values[group].is_some() {
+                    continue;
+                }
+                values[group] = Some(ScalarValue::try_from_array(&batch.values, idx).unwrap());
+            }
+        }
+        let null = ScalarValue::try_from(data_type).unwrap();
+        ScalarValue::iter_to_array(values.into_iter().map(|v| v.unwrap_or(null.clone()))).unwrap()
+    }
+
+    fn update(acc: &mut dyn GroupsAccumulator, batches: &[Batch]) {
+        for batch in batches {
+            acc.update_batch(
+                std::slice::from_ref(&batch.values),
+                &batch.groups,
+                batch.filter.as_ref(),
+                GROUPS,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_unordered_first_last_groups_match_rows_in_order() {
+        let mut rng = Lcg(7);
+        for round in 0..64 {
+            let strings = round % 2 == 0;
+            let ignore_nulls = round % 4 < 2;
+            let is_first = round % 8 < 4;
+            let data_type = if strings {
+                DataType::Utf8
+            } else {
+                DataType::Int64
+            };
+            let count = 1 + rng.below(6) as usize;
+            let input = batches(&mut rng, strings, count);
+            let want = expected(&input, ignore_nulls, is_first, &data_type);
+
+            // Rows added directly.
+            let mut direct = accumulator(strings, ignore_nulls, is_first);
+            update(direct.as_mut(), &input);
+            assert_eq!(
+                direct.evaluate(EmitTo::All).unwrap().as_ref(),
+                want.as_ref()
+            );
+
+            // Two partial states merged in input order.
+            let split = input.len() / 2;
+            let mut merged = accumulator(strings, ignore_nulls, is_first);
+            for part in [&input[..split], &input[split..]] {
+                let mut partial = accumulator(strings, ignore_nulls, is_first);
+                update(partial.as_mut(), part);
+                let state = partial.state(EmitTo::All).unwrap();
+                let groups = (0..state[0].len()).collect::<Vec<_>>();
+                merged.merge_batch(&state, &groups, GROUPS).unwrap();
+            }
+            assert_eq!(
+                merged.evaluate(EmitTo::All).unwrap().as_ref(),
+                want.as_ref()
+            );
+
+            // Each row converted to a state and merged.
+            let mut converted = accumulator(strings, ignore_nulls, is_first);
+            for batch in &input {
+                let state = converted
+                    .convert_to_state(std::slice::from_ref(&batch.values), batch.filter.as_ref())
+                    .unwrap();
+                converted
+                    .merge_batch(&state, &batch.groups, GROUPS)
+                    .unwrap();
+            }
+            assert_eq!(
+                converted.evaluate(EmitTo::All).unwrap().as_ref(),
+                want.as_ref()
+            );
+
+            // The first groups emitted, then the rest.
+            let mut emitted = accumulator(strings, ignore_nulls, is_first);
+            update(emitted.as_mut(), &input);
+            let first = emitted.evaluate(EmitTo::First(10)).unwrap();
+            let rest = emitted.evaluate(EmitTo::All).unwrap();
+            assert_eq!(first.as_ref(), want.slice(0, 10).as_ref());
+            assert_eq!(rest.as_ref(), want.slice(10, GROUPS - 10).as_ref());
+        }
+    }
+
+    #[test]
+    fn test_unordered_groups_of_lists_and_after_spilled_state() {
+        let list = |rows: Vec<Option<Vec<Option<i64>>>>| -> ArrayRef {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows))
+        };
+        let data_type = DataType::new_list(DataType::Int64, true);
+        for is_first in [true, false] {
+            let mut acc: Box<dyn GroupsAccumulator> =
+                Box::new(UnorderedFirstLastGroupsAccumulator::new(
+                    GenericValueState::new(data_type.clone()),
+                    true,
+                    is_first,
+                ));
+            let values = list(vec![Some(vec![Some(1)]), None, Some(vec![Some(2), None])]);
+            acc.update_batch(std::slice::from_ref(&values), &[0, 1, 0], None, 2)
+                .unwrap();
+            // A spill emits the state, and the same instance merges it back.
+            let state = acc.state(EmitTo::All).unwrap();
+            acc.merge_batch(&state, &[0, 1], 2).unwrap();
+            let values = list(vec![Some(vec![Some(3)]), Some(vec![Some(4)])]);
+            acc.update_batch(std::slice::from_ref(&values), &[1, 0], None, 2)
+                .unwrap();
+            let want = if is_first {
+                list(vec![Some(vec![Some(1)]), Some(vec![Some(3)])])
+            } else {
+                list(vec![Some(vec![Some(4)]), Some(vec![Some(3)])])
+            };
+            assert_eq!(acc.evaluate(EmitTo::All).unwrap().as_ref(), want.as_ref());
+        }
+    }
+
+    #[test]
+    fn test_unordered_groups_continue_after_emitting_first_groups() {
+        let mut acc = accumulator(false, false, false);
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4]));
+        acc.update_batch(std::slice::from_ref(&values), &[0, 1, 2, 3], None, 4)
+            .unwrap();
+        let first = acc.evaluate(EmitTo::First(2)).unwrap();
+        assert_eq!(first.as_ref(), &Int64Array::from(vec![1, 2]) as &dyn Array);
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![5, 6, 7]));
+        acc.update_batch(std::slice::from_ref(&values), &[1, 2, 1], None, 3)
+            .unwrap();
+        let rest = acc.evaluate(EmitTo::All).unwrap();
+        let want = Int64Array::from(vec![Some(3), Some(7), Some(6)]);
+        assert_eq!(rest.as_ref(), &want as &dyn Array);
     }
 }
