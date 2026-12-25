@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -188,18 +189,19 @@ fn regexp_extract_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<Arra
                 } else {
                     if pattern_len == 1 && pattern_scalar_opt.is_none() {
                         pattern_scalar_opt =
-                            Some(owned_regex(RegexpExtract::NAME, pattern.value_(0))?);
+                            Some(owned_regex(RegexpExtract::NAME, pattern.value_(0)).map(matcher)?);
                     }
-                    let re = regex_memo.resolve(
+                    let (re, groups) = regex_memo.resolve(
                         pattern_scalar_opt.as_ref(),
                         || pattern.value_(i),
-                        |p| parse_regex(RegexpExtract::NAME, p),
+                        |p| parse_regex(RegexpExtract::NAME, p).map(matcher),
                     )?;
                     let group_idx = idx_scalar_opt.unwrap_or_else(|| idx.value(i));
                     builder.append_value(extract_first_match(
                         RegexpExtract::NAME,
                         values.value(i),
                         re,
+                        &mut groups.borrow_mut(),
                         group_idx,
                     )?);
                 }
@@ -256,19 +258,21 @@ fn regexp_extract_all_downcast<O: OffsetSizeTrait>(args: &[ArrayRef]) -> Result<
                     builder.append_null();
                 } else {
                     if pattern_len == 1 && pattern_scalar_opt.is_none() {
-                        pattern_scalar_opt =
-                            Some(owned_regex(RegexpExtractAll::NAME, pattern.value_(0))?);
+                        pattern_scalar_opt = Some(
+                            owned_regex(RegexpExtractAll::NAME, pattern.value_(0)).map(matcher)?,
+                        );
                     }
-                    let re = regex_memo.resolve(
+                    let (re, groups) = regex_memo.resolve(
                         pattern_scalar_opt.as_ref(),
                         || pattern.value_(i),
-                        |p| parse_regex(RegexpExtractAll::NAME, p),
+                        |p| parse_regex(RegexpExtractAll::NAME, p).map(matcher),
                     )?;
                     let group_idx = idx_scalar_opt.unwrap_or_else(|| idx.value(i));
                     let matches = extract_all_matches(
                         RegexpExtractAll::NAME,
                         values.value(i),
                         re,
+                        &mut groups.borrow_mut(),
                         group_idx,
                     )?;
                     builder.append_value(matches);
@@ -365,6 +369,16 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
     }
 }
 
+/// A compiled pattern with the spans of its matches, which the rows that use the pattern share:
+/// making the spans for each row would update the reference counts that every thread matching
+/// the pattern shares.
+type Matcher = (Arc<JavaRegex>, RefCell<Groups>);
+
+fn matcher(regex: Arc<JavaRegex>) -> Matcher {
+    let groups = RefCell::new(regex.groups());
+    (regex, groups)
+}
+
 fn parse_regex(function_name: &str, pattern: &str) -> Result<Arc<JavaRegex>> {
     JavaRegex::shared(pattern).map_err(|e| generic_exec_err(function_name, &e.to_string()))
 }
@@ -383,13 +397,13 @@ fn validate_group_idx(function_name: &str, group_idx: i64) -> Result<usize> {
 }
 
 /// The text of a group of a match, checking the index against the number of groups.
-fn extract_group(
+fn extract_group<'a>(
     function_name: &str,
-    value: &str,
+    value: &'a str,
     groups: &Groups,
     re: &JavaRegex,
     group_idx: usize,
-) -> Result<String> {
+) -> Result<&'a str> {
     let max_group_idx = re.group_count();
     if group_idx > max_group_idx {
         return Err(generic_exec_err(
@@ -399,33 +413,34 @@ fn extract_group(
     }
     Ok(groups
         .get(group_idx)
-        .map(|(start, end)| value[start..end].to_string())
+        .map(|(start, end)| &value[start..end])
         .unwrap_or_default())
 }
 
-fn extract_first_match(
+fn extract_first_match<'a>(
     function_name: &str,
-    value: &str,
+    value: &'a str,
     re: &JavaRegex,
+    groups: &mut Groups,
     group_idx: i64,
-) -> Result<String> {
+) -> Result<&'a str> {
     let group_idx = validate_group_idx(function_name, group_idx)?;
-    let mut groups = re.groups();
-    if !re.captures(value, &mut groups)? {
-        return Ok(String::new());
+    if !re.captures(value, groups)? {
+        return Ok("");
     }
-    extract_group(function_name, value, &groups, re, group_idx)
+    extract_group(function_name, value, groups, re, group_idx)
 }
 
-fn extract_all_matches(
+fn extract_all_matches<'a>(
     function_name: &str,
-    value: &str,
+    value: &'a str,
     re: &JavaRegex,
+    groups: &mut Groups,
     group_idx: i64,
-) -> Result<Vec<Option<String>>> {
+) -> Result<Vec<Option<&'a str>>> {
     let group_idx = validate_group_idx(function_name, group_idx)?;
     let mut results = Vec::new();
-    re.for_each_captures(value, &mut re.groups(), |groups| {
+    re.for_each_captures(value, groups, |groups| {
         results.push(Some(extract_group(
             function_name,
             value,
