@@ -49,7 +49,8 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::{
-    coerce_string_sum_arguments, narrow_decimal_sum, widen_decimal_sum_arguments,
+    coerce_string_sum_arguments, coerce_string_value_argument, narrow_decimal_sum,
+    widen_decimal_sum_arguments,
 };
 use crate::function::common::{
     WinFunction, WinFunctionBuilder, WinFunctionInput, coalesce_to_empty_array,
@@ -706,14 +707,40 @@ fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         window_frame,
         ignore_nulls,
         distinct,
-        function_context: _,
+        function_context,
     } = input;
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(Arc::new(
             AggregateUDF::from(Percentile::new()),
         )),
         params: WindowFunctionParams {
-            args: arguments,
+            args: coerce_string_value_argument(arguments, None, &function_context)?,
+            partition_by,
+            order_by,
+            window_frame,
+            filter: None,
+            null_treatment: get_null_treatment(ignore_nulls),
+            distinct,
+        },
+    })))
+}
+
+fn percentile_approx(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+    let WinFunctionInput {
+        arguments,
+        partition_by,
+        order_by,
+        window_frame,
+        ignore_nulls,
+        distinct,
+        function_context,
+    } = input;
+    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
+            ApproxPercentileCont::new(),
+        ))),
+        params: WindowFunctionParams {
+            args: coerce_string_value_argument(arguments, None, &function_context)?,
             partition_by,
             order_by,
             window_frame,
@@ -797,10 +824,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("any", F::aggregate(bool_and_or::bool_or_udaf)),
         ("any_value", F::custom(first_value)),
         ("approx_count_distinct", F::custom(approx_count_distinct)),
-        (
-            "approx_percentile",
-            F::aggregate(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("approx_percentile", F::custom(percentile_approx)),
         ("array_agg", F::custom(array_agg_compacted)),
         ("array_join", F::custom(listagg)),
         ("avg", F::custom(avg)),
@@ -873,10 +897,7 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
             F::aggregate(|| Arc::new(AggregateUDF::from(Mode::new()))),
         ),
         ("percentile", F::custom(percentile_exact_agg)),
-        (
-            "percentile_approx",
-            F::aggregate(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("percentile_approx", F::custom(percentile_approx)),
         ("percentile_cont", F::unknown("percentile_cont")),
         ("percentile_disc", F::unknown("percentile_disc")),
         ("product", F::custom(product)),

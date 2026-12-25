@@ -54,10 +54,10 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, legacy_cast_string_to_number,
-    normalize_distinct_floats, theta_args_with_default_lg,
+    AggFunction, AggFunctionInput, FunctionContextInput, coalesce_to_empty_array,
+    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    legacy_cast_string_to_number, normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -958,30 +958,71 @@ fn histogram_numeric(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-fn median(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    let mut args = input.arguments.clone();
-    args.push(lit(0.5_f64));
+fn median(mut input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    input.arguments.push(lit(0.5_f64));
+    percentile_exact(input)
+}
+
+fn percentile_exact(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let AggFunctionInput {
+        arguments,
+        distinct,
+        ignore_nulls,
+        filter,
+        order_by,
+        preserve_count_argument_columns: _,
+        function_context,
+    } = input;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
         func: Arc::new(AggregateUDF::from(Percentile::new())),
         params: AggregateFunctionParams {
-            args,
-            distinct: input.distinct,
-            filter: input.filter,
-            order_by: input.order_by,
-            null_treatment: get_null_treatment(input.ignore_nulls),
+            args: coerce_string_value_argument(arguments, filter.as_deref(), &function_context)?,
+            distinct,
+            filter,
+            order_by,
+            null_treatment: get_null_treatment(ignore_nulls),
         },
     }))
 }
 
-fn percentile_exact(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+/// Casts a string value, the first argument, to DOUBLE as in `sum`.
+pub(super) fn coerce_string_value_argument(
+    mut arguments: Vec<expr::Expr>,
+    filter: Option<&expr::Expr>,
+    function_context: &FunctionContextInput,
+) -> PlanResult<Vec<expr::Expr>> {
+    if arguments.is_empty() {
+        return Ok(arguments);
+    }
+    let rest = arguments.split_off(1);
+    let mut arguments = coerce_string_sum_arguments(
+        arguments,
+        filter,
+        function_context.schema.as_ref(),
+        function_context.plan_config.ansi_mode,
+    )?;
+    arguments.extend(rest);
+    Ok(arguments)
+}
+
+fn percentile_approx(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let AggFunctionInput {
+        arguments,
+        distinct,
+        ignore_nulls,
+        filter,
+        order_by,
+        preserve_count_argument_columns: _,
+        function_context,
+    } = input;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(Percentile::new())),
+        func: Arc::new(AggregateUDF::from(ApproxPercentileCont::new())),
         params: AggregateFunctionParams {
-            args: input.arguments,
-            distinct: input.distinct,
-            filter: input.filter,
-            order_by: input.order_by,
-            null_treatment: get_null_treatment(input.ignore_nulls),
+            args: coerce_string_value_argument(arguments, filter.as_deref(), &function_context)?,
+            distinct,
+            filter,
+            order_by,
+            null_treatment: get_null_treatment(ignore_nulls),
         },
     }))
 }
@@ -1136,10 +1177,7 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("any", F::default(bool_and_or::bool_or_udaf)),
         ("any_value", F::custom(first_value)),
         ("approx_count_distinct", F::custom(approx_count_distinct)),
-        (
-            "approx_percentile",
-            F::default(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("approx_percentile", F::custom(percentile_approx)),
         ("approx_top_k", F::unknown("approx_top_k")),
         (
             "approx_top_k_accumulate",
@@ -1207,10 +1245,7 @@ fn list_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("min_by", F::custom(min_by)),
         ("mode", F::custom(mode)),
         ("percentile", F::custom(percentile_exact)),
-        (
-            "percentile_approx",
-            F::default(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
-        ),
+        ("percentile_approx", F::custom(percentile_approx)),
         ("percentile_cont", F::custom(percentile_cont)),
         ("percentile_disc", F::custom(percentile_disc)),
         ("product", F::custom(product)),
@@ -1331,7 +1366,6 @@ mod tests {
 
     use super::*;
     use crate::config::PlanConfig;
-    use crate::function::common::FunctionContextInput;
 
     fn sum_test_schema(data_type: DataType) -> PlanResult<Arc<DFSchema>> {
         Ok(Arc::new(DFSchema::try_from(Schema::new(vec![

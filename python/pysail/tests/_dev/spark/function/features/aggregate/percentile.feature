@@ -161,3 +161,114 @@ Feature: percentile() aggregate function computes percentiles
         | NULL | 6.0 | 10.0 | 15 |
         | 1    | 2.0 | 2.0  | 11 |
         | 2    | 6.0 | 10.0 | 15 |
+
+  Rule: A frequency counts each row that many times
+
+    Scenario: percentile with a frequency, alone and with DISTINCT, grouped and over a window
+      When query
+        """
+        SELECT
+          percentile(x, 0.5, f) AS a,
+          percentile(DISTINCT x, 0.5, f) AS b,
+          percentile(x, array(0.25, 1.0), f) AS c
+        FROM VALUES (1, 3), (1, 0), (1, CAST(NULL AS INT)), (2, 2), (10, 1), (CAST(NULL AS INT), 4) AS t(x, f)
+        """
+      Then query result
+        | a   | b   | c           |
+        | 1.5 | 1.5 | [1.0, 10.0] |
+
+    Scenario: percentile with a frequency over a sliding window
+      When query
+        """
+        SELECT x, percentile(x, 0.5, f) OVER (ORDER BY x ROWS 1 PRECEDING) AS p
+        FROM VALUES (1, 2), (3, 1), (5, 0), (7, 4) AS t(x, f)
+        """
+      Then query result ordered
+        | x | p   |
+        | 1 | 1.0 |
+        | 3 | 1.0 |
+        | 5 | 3.0 |
+        | 7 | 7.0 |
+
+    Scenario: a large frequency is counted without a row per count
+      When query
+        """
+        SELECT percentile(x, 0.5, f) AS p
+        FROM VALUES (1, 3000000000L), (2, 1L), (5, 3000000000L) AS t(x, f)
+        """
+      Then query result
+        | p   |
+        | 2.0 |
+
+    Scenario: a negative frequency fails
+      When query
+        """
+        SELECT percentile(x, 0.5, f) FROM VALUES (1, -1), (2, 1) AS t(x, f)
+        """
+      Then query error (?i)negative value
+
+    Scenario: a frequency that is not integral fails
+      When query
+        """
+        SELECT percentile(x, 0.5, f) FROM VALUES (1, 1.5D), (2, 1D) AS t(x, f)
+        """
+      Then query error (?i)INTEGRAL
+
+  Rule: DISTINCT counts each value once
+
+    Scenario: percentile and median with DISTINCT under ROLLUP and with FILTER
+      When query
+        """
+        SELECT
+          k,
+          percentile(DISTINCT x, 0.5) AS a,
+          median(DISTINCT x) AS b,
+          percentile(x, 0.5) AS c,
+          percentile(DISTINCT x, 0.5) FILTER (WHERE x < 5) AS d
+        FROM VALUES (1, 1), (1, 1), (1, 1), (1, 2), (1, 10), (2, 3), (2, 3) AS t(k, x)
+        GROUP BY ROLLUP (k)
+        ORDER BY k
+        """
+      Then query result ordered
+        | k    | a   | b   | c   | d   |
+        | NULL | 2.5 | 2.5 | 2.0 | 2.0 |
+        | 1    | 2.0 | 2.0 | 1.0 | 1.5 |
+        | 2    | 3.0 | 3.0 | 3.0 | 3.0 |
+
+    Scenario: DISTINCT counts signed zeros and NaN once each
+      When query
+        """
+        SELECT CAST(percentile(DISTINCT d, array(0.0, 0.5, 1.0)) AS STRING) AS p
+        FROM VALUES (-0.0D), (0.0D), (CAST('NaN' AS DOUBLE)), (CAST('NaN' AS DOUBLE)), (1.0D) AS t(d)
+        """
+      Then query result
+        | p               |
+        | [0.0, 1.0, NaN] |
+
+  Rule: Strings are read as DOUBLE values and intervals keep their type
+
+    Scenario: percentile of strings
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT
+          percentile(s, 0.5) AS a,
+          typeof(percentile(s, 0.5)) AS b,
+          percentile(s, array(0.25, 0.75)) AS c
+        FROM VALUES ('1'), ('10'), ('9'), ('x') AS t(s)
+        """
+      Then query result
+        | a   | b      | c          |
+        | 9.0 | double | [5.0, 9.5] |
+
+    Scenario: percentile of a day-time interval with a frequency
+      When query
+        """
+        SELECT
+          percentile(i, 0.25, f) = INTERVAL '60' HOUR AS a,
+          typeof(percentile(i, 0.25, f)) AS b
+        FROM VALUES (INTERVAL '1' DAY, 1), (INTERVAL '3' DAY, 2), (INTERVAL '10' DAY, 1) AS t(i, f)
+        """
+      Then query result
+        | a    | b                      |
+        | true | interval day to second |
