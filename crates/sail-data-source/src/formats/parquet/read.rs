@@ -260,6 +260,12 @@ impl ParquetReadSchema<'_> {
                     && target.is_some_and(|ty| ty.is_binary() || ty.is_string());
                 let ty = match data_type {
                     _ if raw_decimal => Some(DataType::Binary),
+                    // A file's Arrow schema can store strings as views, while the table reads
+                    // them in the plain type. Decoding them in that type skips a cast.
+                    DataType::Utf8View if target == Some(&DataType::Utf8) => Some(DataType::Utf8),
+                    DataType::BinaryView if target == Some(&DataType::Binary) => {
+                        Some(DataType::Binary)
+                    }
                     DataType::Timestamp(_, None) if physical == PhysicalType::INT96 => {
                         self.int96_type.cloned()
                     }
@@ -1038,6 +1044,54 @@ fn clear_metadata(schema: Schema, has_spark_schema: bool) -> Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_view_strings_in_the_plain_table_type() -> Result<()> {
+        use datafusion::arrow::array::{BinaryViewArray, RecordBatch, StringViewArray};
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, true),
+            Field::new("b", DataType::BinaryView, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from(vec![Some("a"), None])),
+                Arc::new(BinaryViewArray::from(vec![Some(b"x".as_ref()), None])),
+            ],
+        )?;
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes))?;
+        let metadata = reader.metadata().file_metadata();
+        let physical =
+            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata())?;
+        assert_eq!(physical.field(0).data_type(), &DataType::Utf8View);
+        assert_eq!(physical.field(1).data_type(), &DataType::BinaryView);
+
+        let read = |s: DataType, b: DataType| {
+            let table = Fields::from(vec![Field::new("s", s, true), Field::new("b", b, true)]);
+            reconciled_read_schema(
+                metadata,
+                &physical,
+                DurationHints::Storage,
+                None,
+                None,
+                Some((&table, StructFieldMatching::Name)),
+            )
+        };
+        let Some(plain) = read(DataType::Utf8, DataType::Binary)? else {
+            return datafusion_common::internal_err!("expected the plain types");
+        };
+        assert_eq!(plain.field(0).data_type(), &DataType::Utf8);
+        assert_eq!(plain.field(1).data_type(), &DataType::Binary);
+        assert!(read(DataType::Utf8View, DataType::BinaryView)?.is_none());
+        Ok(())
+    }
 
     fn timestamp_field(name: &str, unit: TimeUnit, tz: Option<&str>) -> Field {
         Field::new(name, DataType::Timestamp(unit, tz.map(Into::into)), true)
