@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, IntervalMonthDayNano};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::simplify::SimplifyContextBuilder;
@@ -105,7 +106,7 @@ impl PlanResolver<'_> {
                 is_internal: _,
                 is_distinct,
                 ignore_nulls,
-                filter: None,
+                filter,
                 // TODO: `window` and `window_function` both have an `order_by` field.
                 //  Check: Which one should we use? Are they the same? Is one of them empty?
                 order_by: None,
@@ -139,7 +140,24 @@ impl PlanResolver<'_> {
                             )
                         })
                 });
+                let filter = match filter {
+                    Some(filter) => {
+                        let filter = self.resolve_expression(*filter, schema, state).await?;
+                        if filter.get_type(schema)? != DataType::Boolean {
+                            return Err(PlanError::invalid(
+                                "Expected a FILTER expression of the BOOLEAN type",
+                            ));
+                        }
+                        Some(filter)
+                    }
+                    None => None,
+                };
                 if let Some(udaf) = registered_udaf {
+                    if filter.is_some() {
+                        return Err(PlanError::unsupported(
+                            "FILTER in a user-defined window aggregate function",
+                        ));
+                    }
                     let (udaf, arguments, argument_display_names) = self
                         .resolve_registered_pyspark_udaf(
                             udaf,
@@ -166,6 +184,17 @@ impl PlanResolver<'_> {
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;
+                    let arguments = match filter {
+                        Some(filter) => filter_window_arguments(
+                            &canonical_function_name,
+                            is_distinct,
+                            ignore_nulls,
+                            &window_frame,
+                            arguments,
+                            filter,
+                        )?,
+                        None => arguments,
+                    };
                     let function = get_built_in_window_function(&canonical_function_name)?;
                     let input = WinFunctionInput {
                         arguments,
@@ -635,6 +664,78 @@ fn date_range_frame_invalid_type() -> PlanError {
          specification does not match the data type of the range frame offset: a RANGE frame \
          over a DATE takes an INT or an INTERVAL DAY.",
     )
+}
+
+/// The arguments of `f(args) FILTER (WHERE condition) OVER (...)` as those of the same aggregate
+/// without FILTER: each argument that holds row data is NULL on the rows where the condition is
+/// not true, which gives the filtered result for an aggregate that skips NULL inputs. The first
+/// argument holds row data, as do the later ones that read columns; constant parameters such as
+/// a percentage or a delimiter are kept. The aggregates that keep NULL inputs are rejected.
+fn filter_window_arguments(
+    function_name: &str,
+    is_distinct: bool,
+    ignore_nulls: Option<bool>,
+    window_frame: &WindowFrame,
+    arguments: Vec<expr::Expr>,
+    filter: expr::Expr,
+) -> PlanResult<Vec<expr::Expr>> {
+    match function_name {
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" | "lag"
+        | "lead" | "nth_value" => {
+            return Err(PlanError::invalid(format!(
+                "The function `{function_name}` does not support FILTER CLAUSE"
+            )));
+        }
+        // Spark evaluates these as `nth_value(x, 1)` over such a frame, which does not apply
+        // FILTER.
+        "first" | "first_value" | "any_value"
+            if window_frame.units == WindowFrameUnits::Rows
+                && window_frame.start_bound.is_unbounded()
+                && (matches!(window_frame.end_bound, WindowFrameBound::CurrentRow)
+                    || window_frame.end_bound.is_unbounded()) =>
+        {
+            return Err(PlanError::unsupported(format!(
+                "FILTER in {function_name} over a ROWS frame that starts at UNBOUNDED PRECEDING"
+            )));
+        }
+        "first" | "first_value" | "last" | "last_value" | "any_value"
+            if ignore_nulls != Some(true)
+                && !matches!(
+                    arguments.get(1),
+                    Some(expr::Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+                ) =>
+        {
+            return Err(PlanError::unsupported(format!(
+                "FILTER in {function_name} without IGNORE NULLS over a window"
+            )));
+        }
+        _ => {}
+    }
+    // Rows with a NULL ordering are skipped, so a constant ordering is masked too.
+    let mask_all = matches!(function_name, "max_by" | "min_by");
+    arguments
+        .into_iter()
+        .enumerate()
+        .map(|(i, argument)| {
+            #[expect(deprecated)]
+            let argument = match argument {
+                // `count(*)` counts the rows where the condition is true.
+                expr::Expr::Wildcard {
+                    qualifier: None, ..
+                } if !is_distinct => expr::Expr::Literal(COUNT_STAR_EXPANSION, None),
+                expr::Expr::Wildcard { .. } => {
+                    return Err(PlanError::unsupported(format!(
+                        "FILTER in {function_name} with a wildcard argument over a window"
+                    )));
+                }
+                argument => argument,
+            };
+            if i > 0 && !mask_all && !argument.any_column_refs() && !argument.is_volatile() {
+                return Ok(argument);
+            }
+            Ok(datafusion_expr::when(filter.clone(), argument).end()?)
+        })
+        .collect()
 }
 
 #[cfg(test)]
