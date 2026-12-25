@@ -773,3 +773,37 @@ Feature: Approximate percentiles select observations within the requested rank e
         | g | a | b | c               |
         | x | 2 | 1 | [0.0, 1.0, 2.0] |
         | y | 5 | 5 | [7.0, 7.0, 7.0] |
+
+    Scenario: A string value that is not a number is NULL with ANSI off
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT percentile_approx(s, 0.5) AS a, percentile_approx(DISTINCT s, 0.5) AS b
+        FROM VALUES ('1'), ('x'), ('3'), (''), ('5'), ('3') AS t(s)
+        """
+      Then query result
+        | a   | b   |
+        | 3.0 | 3.0 |
+
+    Scenario: A string value that is not a number is NULL over a window with ANSI off
+      Given config spark.sql.ansi.enabled = false
+      When query
+        """
+        SELECT s, percentile_approx(s, 0.5) OVER () AS p
+        FROM VALUES ('1'), ('x'), ('3'), ('5') AS t(s)
+        ORDER BY s
+        """
+      Then query result ordered
+        | s | p   |
+        | 1 | 3.0 |
+        | 3 | 3.0 |
+        | 5 | 3.0 |
+        | x | 3.0 |
+
+    Scenario: A string value that is not a number fails with ANSI on
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT percentile_approx(s, 0.5) AS a FROM VALUES ('1'), ('x') AS t(s)
+        """
+      Then query error (?i)cast
