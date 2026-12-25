@@ -37,6 +37,7 @@ use crate::resolver::state::{AggregateState, PlanResolverState};
 use crate::resolver::tree::exists::ExistsRewriter;
 use crate::resolver::tree::explode::ExplodeRewriter;
 use crate::resolver::tree::monotonic_id::MonotonicIdRewriter;
+use crate::resolver::tree::scalar_subquery::CorrelatedScalarSubqueryRewriter;
 use crate::resolver::tree::seeded_random::{
     SeededRandomRewriter, SeededRandomScope, seeded_random_calls,
 };
@@ -237,8 +238,10 @@ impl PlanResolver<'_> {
             }
         };
 
-        let (input, replacements) =
+        let (input, mut replacements) =
             Self::materialize_grouping_input_file_metadata(input, &grouping, state)?;
+        let (input, subqueries) = self.materialize_grouping_subqueries(input, &grouping, state)?;
+        replacements.extend(subqueries);
         let rewrite = |named: NamedExpr| -> PlanResult<NamedExpr> {
             Ok(NamedExpr {
                 expr: Self::replace_grouping_expressions(named.expr, &replacements)?,
@@ -522,10 +525,10 @@ impl PlanResolver<'_> {
                 )
             })
             .transpose()?;
-        // Spark rewrites the predicate subqueries in the aggregate functions to joins below the
-        // aggregate (`RewritePredicateSubquery`).
+        // Spark rewrites the subqueries in the aggregate functions to joins below the aggregate
+        // (`RewritePredicateSubquery`, `RewriteCorrelatedScalarSubquery`).
         let has_having = having.is_some();
-        let (input, mut projections) = self.rewrite_projection_with::<ExistsRewriter>(
+        let (input, projections) = self.rewrite_projection_with::<ExistsRewriter>(
             input,
             projections
                 .into_iter()
@@ -534,6 +537,13 @@ impl PlanResolver<'_> {
             true,
             state,
         )?;
+        let (input, mut projections) = self
+            .rewrite_projection_with::<CorrelatedScalarSubqueryRewriter>(
+                input,
+                projections,
+                true,
+                state,
+            )?;
         let having = if has_having {
             projections.pop().map(|named| named.expr)
         } else {
@@ -1501,6 +1511,42 @@ impl PlanResolver<'_> {
             })
             .collect();
         let input = LogicalPlan::Projection(Projection::try_new(projection, Arc::new(input))?);
+        Ok((input, replacements))
+    }
+
+    /// Rewrites the IN and EXISTS subqueries in the grouping expressions to joins below the
+    /// aggregate, as Spark does (`RewritePredicateSubquery`), and returns the expression that
+    /// replaces each subquery.
+    fn materialize_grouping_subqueries(
+        &self,
+        input: LogicalPlan,
+        grouping: &[NamedExpr],
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, GroupingReplacements)> {
+        let mut subqueries = Vec::new();
+        for group in grouping {
+            group.expr.apply(|expr| {
+                if matches!(expr, Expr::InSubquery(_) | Expr::Exists(_)) {
+                    if !subqueries.contains(expr) {
+                        subqueries.push(expr.clone());
+                    }
+                    return Ok(TreeNodeRecursion::Jump);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if subqueries.is_empty() {
+            return Ok((input, vec![]));
+        }
+        let named = subqueries
+            .iter()
+            .map(|expr| NamedExpr::new(vec![], expr.clone()))
+            .collect();
+        let (input, rewritten) = self.rewrite_projection::<ExistsRewriter>(input, named, state)?;
+        let replacements = subqueries
+            .into_iter()
+            .zip(rewritten.into_iter().map(|named| named.expr))
+            .collect();
         Ok((input, replacements))
     }
 
