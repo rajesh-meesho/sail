@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/70f2ed01b8392127fa0eb4f1fb5e57869c42ecfa/datafusion/functions-aggregate/src/approx_percentile_cont.rs
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::mem::size_of_val;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Result, ScalarValue, downcast_value, internal_datafusion_err, internal_err, not_impl_err,
+    Result, ScalarValue, downcast_value, internal_datafusion_err, internal_err,
     plan_datafusion_err, plan_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -52,9 +53,6 @@ impl ApproxPercentileCont {
     }
 
     fn parameters(&self, args: &AccumulatorArgs) -> Result<Parameters> {
-        if args.is_distinct {
-            return not_impl_err!("percentile_approx does not support DISTINCT");
-        }
         let percentage = get_parameter(&args.exprs[1])?;
         let percentiles = match percentage {
             ScalarValue::List(array) if !array.is_null(0) => {
@@ -85,6 +83,7 @@ impl ApproxPercentileCont {
     }
 }
 
+#[derive(Clone)]
 struct Parameters {
     accuracy: usize,
     percentiles: Vec<f64>,
@@ -93,6 +92,14 @@ struct Parameters {
 }
 
 impl Parameters {
+    fn any_accumulator(self) -> Box<dyn Accumulator> {
+        match value_kind(&self.value_type) {
+            ValueKind::Integer => self.accumulator::<i128>(),
+            ValueKind::Float => self.accumulator::<f64>(),
+            ValueKind::Scalar => self.accumulator::<ScalarValue>(),
+        }
+    }
+
     fn accumulator<T: NativeValue>(self) -> Box<dyn Accumulator> {
         Box::new(ApproxPercentileAccumulator::<T> {
             summary: QuantileSummary::new(self.accuracy),
@@ -193,11 +200,13 @@ impl AggregateUDFImpl for ApproxPercentileCont {
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let parameters = self.parameters(&acc_args)?;
-        Ok(match value_kind(&parameters.value_type) {
-            ValueKind::Integer => parameters.accumulator::<i128>(),
-            ValueKind::Float => parameters.accumulator::<f64>(),
-            ValueKind::Scalar => parameters.accumulator::<ScalarValue>(),
-        })
+        if acc_args.is_distinct {
+            return Ok(Box::new(DistinctApproxPercentileAccumulator {
+                values: HashSet::new(),
+                parameters,
+            }));
+        }
+        Ok(parameters.any_accumulator())
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -218,6 +227,13 @@ impl AggregateUDFImpl for ApproxPercentileCont {
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let value_type = args.input_fields[0].data_type();
+        if args.is_distinct {
+            return Ok(vec![Arc::new(Field::new_list(
+                format_state_name(args.name, "distinct_values"),
+                Field::new_list_field(value_type.clone(), true),
+                true,
+            ))]);
+        }
         Ok(vec![
             Field::new_list(
                 format_state_name(args.name, "values"),
@@ -274,6 +290,8 @@ impl AggregateUDFImpl for ApproxPercentileCont {
             {
                 dt.clone()
             }
+            // Spark casts a string value to DOUBLE.
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Float64,
             dt => {
                 return plan_err!(
                     "percentile_approx requires numeric input, a date, a timestamp or a supported interval, got {dt}"
@@ -292,6 +310,7 @@ impl AggregateUDFImpl for ApproxPercentileCont {
                 DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))
             }
             dt if dt.is_numeric() || dt == &DataType::Null => DataType::Float64,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => DataType::Float64,
             dt => {
                 return plan_err!(
                     "percentile_approx percentage must be numeric or a numeric array, got {dt}"
@@ -666,6 +685,91 @@ impl<T: NativeValue> Accumulator for ApproxPercentileAccumulator<T> {
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         for (sampled, count) in read_states::<T>(states)? {
             self.summary.merge(sampled, count);
+        }
+        Ok(())
+    }
+}
+
+/// The distinct values of a DISTINCT call, from which a summary is built when the result is
+/// read. As in Spark's grouping keys, -0.0 counts as 0.0 and every NaN as one value.
+struct DistinctApproxPercentileAccumulator {
+    values: HashSet<ScalarValue>,
+    parameters: Parameters,
+}
+
+impl Debug for DistinctApproxPercentileAccumulator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DistinctApproxPercentileAccumulator")
+            .field("values", &self.values.len())
+            .finish()
+    }
+}
+
+impl DistinctApproxPercentileAccumulator {
+    fn insert_all(&mut self, values: &ArrayRef) -> Result<()> {
+        for index in 0..values.len() {
+            if values.is_valid(index) {
+                // A float pattern compares with `==`, so `0.0` also matches -0.0.
+                let value = match ScalarValue::try_from_array(values, index)? {
+                    ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
+                    ScalarValue::Float64(Some(v)) if v.is_nan() => {
+                        ScalarValue::Float64(Some(f64::NAN))
+                    }
+                    ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
+                    ScalarValue::Float32(Some(v)) if v.is_nan() => {
+                        ScalarValue::Float32(Some(f32::NAN))
+                    }
+                    value => value,
+                };
+                self.values.insert(value);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for DistinctApproxPercentileAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.insert_all(&values[0])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let mut accumulator = self.parameters.clone().any_accumulator();
+        if !self.values.is_empty() {
+            // The values go in sorted, so that the summary does not depend on the set's order.
+            let mut values = self.values.iter().cloned().collect::<Vec<_>>();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            accumulator.update_batch(&[ScalarValue::iter_to_array(values)?])?;
+        }
+        accumulator.evaluate()
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self.values.iter().map(|value| value.size()).sum::<usize>()
+            + self.parameters.percentiles.capacity() * size_of_val(&0.0_f64)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values = if self.values.is_empty() {
+            new_empty_array(&self.parameters.value_type)
+        } else {
+            ScalarValue::iter_to_array(self.values.iter().cloned())?
+        };
+        Ok(vec![ScalarValue::List(Arc::new(ListArray::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([values.len()]),
+            values,
+            None,
+        )))])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let lists = states[0].as_list::<i32>();
+        for index in 0..lists.len() {
+            if lists.is_valid(index) {
+                self.insert_all(&lists.value(index))?;
+            }
         }
         Ok(())
     }

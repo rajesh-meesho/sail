@@ -91,12 +91,6 @@ def test_approx_percentile_filter(spark, function):
     assert result.collect() == [Row(filtered_value=2)]
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Sail does not support DISTINCT for approximate percentiles")
-def test_approx_percentile_rejects_distinct(spark, function):
-    with pytest.raises(PySparkException, match="does not support DISTINCT"):
-        spark.sql(f"SELECT {function}(DISTINCT value, 0.75) FROM VALUES (1), (1), (1), (2), (3) AS t(value)").collect()  # noqa: S608
-
-
 @pytest.mark.parametrize(
     ("percentage", "accuracy"),
     [

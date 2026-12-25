@@ -442,7 +442,6 @@ Feature: Approximate percentiles select observations within the requested rank e
         | approx_percentile | missing percentage           | id                                              | requires 2 or 3 arguments                    |
         | approx_percentile | extra argument               | id, 0.5, 10000, 1                               | requires 2 or 3 arguments                    |
         | approx_percentile | boolean input                | true, 0.5                                       | requires numeric input                       |
-        | approx_percentile | string input                 | '1', 0.5                                        | requires numeric input                       |
         | approx_percentile | array input                  | array(1), 0.5                                   | requires numeric input                       |
         | approx_percentile | negative percentage          | id, -0.1                                        | percentages must be between 0 and 1          |
         | approx_percentile | large percentage             | id, 1.1                                         | percentages must be between 0 and 1          |
@@ -465,7 +464,6 @@ Feature: Approximate percentiles select observations within the requested rank e
         | percentile_approx | missing percentage           | id                                              | requires 2 or 3 arguments                    |
         | percentile_approx | extra argument               | id, 0.5, 10000, 1                               | requires 2 or 3 arguments                    |
         | percentile_approx | boolean input                | true, 0.5                                       | requires numeric input                       |
-        | percentile_approx | string input                 | '1', 0.5                                        | requires numeric input                       |
         | percentile_approx | array input                  | array(1), 0.5                                   | requires numeric input                       |
         | percentile_approx | negative percentage          | id, -0.1                                        | percentages must be between 0 and 1          |
         | percentile_approx | large percentage             | id, 1.1                                         | percentages must be between 0 and 1          |
@@ -741,3 +739,37 @@ Feature: Approximate percentiles select observations within the requested rank e
         | g | p25 | p50 | p90 | p50_big | p90_big | p50_100 | w50  | w100 |
         | a | 1   | 2   | 4   | 3       | 4       | 2       | 20.0 | 40.0 |
         | b | 5   | 5   | 5   | 5       | 5       | 5       | 50.0 | 60.0 |
+
+  Rule: String arguments are cast to DOUBLE and DISTINCT reads each value once
+
+    Scenario: A string value and a string percentage
+      When query
+        """
+        SELECT
+          percentile_approx(s, 0.5) AS a,
+          typeof(percentile_approx(s, 0.5)) AS b,
+          percentile_approx(v, '0.5') AS c,
+          percentile_approx(s, array(0.0, 1.0)) AS d
+        FROM VALUES ('1', 1), ('2.5', 2), ('4', 3) AS t(s, v)
+        """
+      Then query result
+        | a   | b      | c | d          |
+        | 2.5 | double | 2 | [1.0, 4.0] |
+
+    Scenario: DISTINCT by group, with signed zeros counted once
+      When query
+        """
+        SELECT
+          g,
+          percentile_approx(DISTINCT v, 0.5) AS a,
+          percentile_approx(v, 0.5) AS b,
+          CAST(percentile_approx(DISTINCT d, array(0.0, 0.5, 1.0)) AS STRING) AS c
+        FROM VALUES ('x', 1, -0.0D), ('x', 1, 0.0D), ('x', 1, 1.0D), ('x', 2, 1.0D), ('x', 3, 2.0D),
+                    ('y', 5, CAST(NULL AS DOUBLE)), ('y', CAST(NULL AS INT), 7.0D) AS t(g, v, d)
+        GROUP BY g
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | a | b | c               |
+        | x | 2 | 1 | [0.0, 1.0, 2.0] |
+        | y | 5 | 5 | [7.0, 7.0, 7.0] |
