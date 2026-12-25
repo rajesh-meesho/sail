@@ -14,9 +14,9 @@ use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, Volatility};
 use datafusion_functions::utils::make_scalar_function;
-use regex::Regex;
 
 use crate::error::{generic_exec_err, generic_internal_err, unsupported_data_types_exec_err};
+use crate::scalar::string::java_regex::JavaRegex;
 use crate::scalar::string::utils::memo::StrMemo;
 use crate::utils::nested::opt_downcast_arg;
 
@@ -178,11 +178,13 @@ where
     }
 }
 
-pub fn parse_regex(format: &str) -> Result<Regex> {
-    Regex::new(format).map_err(|_| generic_exec_err(Split::NAME, "Invalid regex"))
+pub fn parse_regex(format: &str) -> Result<JavaRegex> {
+    JavaRegex::new(format).map_err(|e| generic_exec_err(Split::NAME, &e.to_string()))
 }
 
-pub fn split_to_array(value: &str, format: &Regex, limit: i32) -> Result<Vec<Option<String>>> {
+/// Splits a string as Spark does: on a Java regular expression, with Java's rules for empty
+/// matches, and with a limit of 0 or less taken as no limit.
+pub fn split_to_array(value: &str, format: &JavaRegex, limit: i32) -> Result<Vec<Option<String>>> {
     // Spark splits a string on an empty pattern into its characters, and with a positive limit
     // smaller than the length the last item holds the rest of the string. An empty string
     // gives one empty item.
@@ -207,15 +209,11 @@ pub fn split_to_array(value: &str, format: &Regex, limit: i32) -> Result<Vec<Opt
         values.push(Some(rest.to_string()));
         return Ok(values);
     }
-    let values: Vec<&str> = if limit > 0 {
-        format.splitn(value, limit as usize).collect::<Vec<&str>>()
-    } else {
-        format.split(value).collect::<Vec<&str>>()
-    };
-    Ok(values
-        .iter()
+    Ok(format
+        .split(value, limit)?
+        .into_iter()
         .map(|value| Some(value.to_string()))
-        .collect::<Vec<Option<String>>>())
+        .collect())
 }
 
 #[cfg(test)]

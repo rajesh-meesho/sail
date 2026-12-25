@@ -2,17 +2,19 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{NullArray, UInt64Array, make_array, new_null_array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Int32Builder, NullArray, UInt64Array, make_array, new_null_array,
+};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, take_arrays};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, take_arrays};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use datafusion_expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
-use datafusion_functions::regex::regexpinstr::regexp_instr_func;
 
+use crate::scalar::string::java_regex::{Patterns, Strings};
 use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -129,14 +131,42 @@ impl HigherOrderUDFImpl for RegexpInstr {
                 .nulls(index.logical_nulls())
                 .build()?,
         );
-        let result = regexp_instr_func(&[string, Arc::clone(pattern)])?;
-        let result = cast(result.as_ref(), &DataType::Int32)?;
+        let result = match_positions(&string, pattern)?;
         let result = match active_rows {
             Some(rows) => scatter_active_rows(result, &rows, args.number_rows)?,
             None => result,
         };
         Ok(ColumnarValue::Array(result))
     }
+}
+
+/// The position of the first match in each row, counted from 1 in characters, or 0 when nothing
+/// matches.
+fn match_positions(string: &ArrayRef, pattern: &ArrayRef) -> Result<ArrayRef> {
+    let strings = Strings::try_new(string)?;
+    let pattern = ColumnarValue::Array(Arc::clone(pattern));
+    let mut patterns = Patterns::try_new(&pattern)?;
+    let mut builder = Int32Builder::with_capacity(string.len());
+    for row in 0..string.len() {
+        // The pattern of a row is compiled only when the other arguments are not null.
+        let Some(value) = strings.get(row) else {
+            builder.append_null();
+            continue;
+        };
+        let Some(regex) = patterns.get(row)? else {
+            builder.append_null();
+            continue;
+        };
+        let position = match regex.find(value)? {
+            Some((start, _)) => value[..start].chars().count() + 1,
+            None => 0,
+        };
+        builder.append_value(
+            i32::try_from(position)
+                .map_err(|_| exec_datafusion_err!("regexp_instr position does not fit in INT"))?,
+        );
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 fn regexp_instr_arguments<V, L>(args: &[ValueOrLambda<V, L>]) -> Result<(&V, &V, &L)> {

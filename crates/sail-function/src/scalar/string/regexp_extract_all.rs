@@ -14,9 +14,9 @@ use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, Volatility};
 use datafusion_functions::utils::make_scalar_function;
-use regex::Regex;
 
 use crate::error::{generic_exec_err, generic_internal_err, unsupported_data_types_exec_err};
+use crate::scalar::string::java_regex::{Groups, JavaRegex};
 use crate::scalar::string::utils::memo::StrMemo;
 use crate::utils::nested::opt_downcast_arg;
 
@@ -366,64 +366,72 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
     }
 }
 
-fn parse_regex(function_name: &str, pattern: &str) -> Result<Regex> {
-    Regex::new(pattern).map_err(|_| generic_exec_err(function_name, "Invalid regex pattern"))
+fn parse_regex(function_name: &str, pattern: &str) -> Result<JavaRegex> {
+    JavaRegex::new(pattern).map_err(|e| generic_exec_err(function_name, &e.to_string()))
 }
 
 fn validate_group_idx(function_name: &str, group_idx: i64) -> Result<usize> {
-    if group_idx < 0 {
-        return Err(generic_exec_err(
+    usize::try_from(group_idx).map_err(|_| {
+        generic_exec_err(
             function_name,
             &format!("The group index must be non-negative, but got {group_idx}"),
-        ));
-    }
-    Ok(group_idx as usize)
+        )
+    })
 }
 
-fn extract_capture(
+/// The text of a group of a match, checking the index against the number of groups.
+fn extract_group(
     function_name: &str,
-    caps: &regex::Captures<'_>,
-    group_idx: i64,
+    value: &str,
+    groups: &Groups,
+    re: &JavaRegex,
+    group_idx: usize,
 ) -> Result<String> {
-    let group_idx = validate_group_idx(function_name, group_idx)?;
-    let max_group_idx = caps.len().saturating_sub(1);
+    let max_group_idx = re.group_count();
     if group_idx > max_group_idx {
         return Err(generic_exec_err(
             function_name,
             &format!("Expects group index between 0 and {max_group_idx}, but got {group_idx}"),
         ));
     }
-    Ok(caps
+    Ok(groups
         .get(group_idx)
-        .map(|m| m.as_str())
-        .unwrap_or("")
-        .to_string())
+        .map(|(start, end)| value[start..end].to_string())
+        .unwrap_or_default())
 }
 
 fn extract_first_match(
     function_name: &str,
     value: &str,
-    re: &Regex,
+    re: &JavaRegex,
     group_idx: i64,
 ) -> Result<String> {
-    validate_group_idx(function_name, group_idx)?;
-    match re.captures(value) {
-        Some(caps) => extract_capture(function_name, &caps, group_idx),
-        None => Ok(String::new()),
+    let group_idx = validate_group_idx(function_name, group_idx)?;
+    let mut groups = re.groups();
+    if !re.captures(value, &mut groups)? {
+        return Ok(String::new());
     }
+    extract_group(function_name, value, &groups, re, group_idx)
 }
 
 fn extract_all_matches(
     function_name: &str,
     value: &str,
-    re: &Regex,
+    re: &JavaRegex,
     group_idx: i64,
 ) -> Result<Vec<Option<String>>> {
-    validate_group_idx(function_name, group_idx)?;
+    let group_idx = validate_group_idx(function_name, group_idx)?;
     let mut results = Vec::new();
-    for caps in re.captures_iter(value) {
-        results.push(Some(extract_capture(function_name, &caps, group_idx)?));
-    }
+    re.for_each_captures(value, &mut re.groups(), |groups| {
+        results.push(Some(extract_group(
+            function_name,
+            value,
+            groups,
+            re,
+            group_idx,
+        )?));
+        Ok(())
+    })?;
     Ok(results)
 }
 
