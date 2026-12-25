@@ -65,6 +65,11 @@ impl CastStringToNumber {
         }
     }
 
+    /// Whether text that is not a number gives NULL, which holds unless ANSI mode is on.
+    pub fn null_on_invalid(&self) -> bool {
+        !self.ansi
+    }
+
     pub fn target(&self) -> &DataType {
         &self.target
     }

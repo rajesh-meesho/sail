@@ -38,7 +38,7 @@ pub(crate) fn cast_function(expression: &Expr) -> Option<CastFunction<'_>> {
     } else if let Some(integer) = inner.downcast_ref::<LegacyCastToInteger>() {
         (integer.target().clone(), false)
     } else if let Some(number) = inner.downcast_ref::<CastStringToNumber>() {
-        (number.target().clone(), true)
+        (number.target().clone(), number.null_on_invalid())
     } else if inner.is::<CastStringToInt32>() {
         (DataType::Int32, true)
     } else if let Some(boolean) = inner.downcast_ref::<CastStringToBoolean>() {
@@ -105,6 +105,8 @@ mod tests {
         );
         let number = CastStringToNumber::try_new(&DataType::Int64);
         assert_eq!(number.and_then(classify), Some((DataType::Int64, true)));
+        let number = CastStringToNumber::try_new_ansi(&DataType::Float64);
+        assert_eq!(number.and_then(classify), Some((DataType::Float64, false)));
         assert_eq!(
             classify(CastStringToBoolean::new(true)),
             Some((DataType::Boolean, true))
