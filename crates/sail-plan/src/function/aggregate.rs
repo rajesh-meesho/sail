@@ -6,8 +6,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field};
 use datafusion::functions::expr_fn::isnan;
 use datafusion::functions_aggregate::{
-    approx_distinct, correlation, count, covariance, grouping, percentile_cont, stddev, sum,
-    variance,
+    approx_distinct, correlation, count, covariance, grouping, stddev, sum, variance,
 };
 use datafusion::functions_nested::string::array_to_string;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
@@ -476,30 +475,28 @@ fn schema_of_variant_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
-/// Builds a percentile_cont aggregate expression from WITHIN GROUP syntax.
-///
-/// DataFusion's percentile_cont expects args = [column, percentile], but Spark's
-/// SQL syntax `percentile_cont(0.5) WITHIN GROUP (ORDER BY col)` puts the column
-/// in order_by and the percentile in arguments. This function combines them.
+/// Builds `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, which Spark evaluates as the exact
+/// percentile of `x`, over the values from the largest for `ORDER BY x DESC`.
 fn percentile_cont(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    // Extract the single column expression from ORDER BY (error if multiple)
-    let sort = input.order_by.clone().one()?;
-    let column = sort.expr;
-
-    // Get the percentile value from arguments
-    let percentile = input.arguments.one()?;
-
-    // Combine: [column, percentile] as DataFusion expects
-    let args = vec![column, percentile];
-
+    let AggFunctionInput {
+        arguments,
+        distinct,
+        ignore_nulls,
+        filter,
+        order_by,
+        preserve_count_argument_columns: _,
+        function_context,
+    } = input;
+    let sort = order_by.one()?;
+    let arguments = vec![sort.expr, arguments.one()?];
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: percentile_cont::percentile_cont_udaf(),
+        func: Arc::new(AggregateUDF::from(Percentile::with_reverse(!sort.asc))),
         params: AggregateFunctionParams {
-            args,
-            distinct: input.distinct,
-            filter: input.filter,
-            order_by: input.order_by,
-            null_treatment: get_null_treatment(input.ignore_nulls),
+            args: coerce_string_value_argument(arguments, filter.as_deref(), &function_context)?,
+            distinct,
+            filter,
+            order_by: vec![],
+            null_treatment: get_null_treatment(ignore_nulls),
         },
     }))
 }

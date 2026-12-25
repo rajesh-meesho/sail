@@ -272,3 +272,21 @@ Feature: percentile() aggregate function computes percentiles
       Then query result
         | a    | b                      |
         | true | interval day to second |
+
+  Rule: Between two values the result is lower + fraction * (higher - lower), as in Spark 4
+
+    Scenario: percentile, median and percentile_cont in both orders
+      When query
+        """
+        SELECT
+          percentile(x, 0.3) AS a,
+          percentile_cont(0.3) WITHIN GROUP (ORDER BY x) AS b,
+          percentile_cont(0.3) WITHIN GROUP (ORDER BY y DESC) AS c,
+          percentile(y, 0.7) AS d,
+          median(x) AS e,
+          typeof(percentile_cont(0.5) WITHIN GROUP (ORDER BY x)) AS f
+        FROM VALUES (1, 0.1D), (6, 0.2D), (7, 0.7D) AS t(x, y)
+        """
+      Then query result
+        | a   | b   | c   | d                  | e   | f      |
+        | 4.0 | 4.0 | 0.4 | 0.3999999999999999 | 6.0 | double |
