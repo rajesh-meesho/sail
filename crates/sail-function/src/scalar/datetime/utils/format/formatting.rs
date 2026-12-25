@@ -42,8 +42,41 @@ pub struct DateTimeFormatInput<'a> {
 impl DateTimeFormat {
     pub fn format(&self, input: DateTimeFormatInput<'_>) -> Result<String> {
         let mut output = String::new();
-        format_items(&self.items, input, self.locale.data(), &mut output)?;
+        self.format_into(input, &mut output)?;
         Ok(output)
+    }
+
+    /// Appends the formatted value to `output`.
+    pub fn format_into(&self, input: DateTimeFormatInput<'_>, output: &mut String) -> Result<()> {
+        format_items(&self.items, input, self.locale.data(), output)
+    }
+
+    /// Returns whether the text depends only on the local date, so that values on the same
+    /// local day format the same.
+    pub fn depends_only_on_date(&self) -> bool {
+        fn date_only(items: &[DateTimeItem]) -> bool {
+            items.iter().all(|item| match item {
+                DateTimeItem::Literal(_) => true,
+                DateTimeItem::Field(spec) => matches!(
+                    spec.kind,
+                    DateTimeField::Era
+                        | DateTimeField::ProlepticYear
+                        | DateTimeField::YearOfEra
+                        | DateTimeField::WeekBasedYear
+                        | DateTimeField::QuarterOfYear
+                        | DateTimeField::MonthOfYear
+                        | DateTimeField::DayOfMonth
+                        | DateTimeField::DayOfYear
+                        | DateTimeField::DayOfWeek
+                        | DateTimeField::WeekOfWeekBasedYear
+                        | DateTimeField::WeekOfMonth
+                        | DateTimeField::AlignedWeekOfMonth
+                ),
+                DateTimeItem::Fraction(_) | DateTimeItem::Zone(_) => false,
+                DateTimeItem::Optional(items) => date_only(items),
+            })
+        }
+        date_only(&self.items)
     }
 }
 
@@ -83,7 +116,7 @@ fn format_year(year: i32, count: usize, output: &mut String) {
 
 fn format_month(month: u32, count: usize, locale: &LocaleData, output: &mut String) {
     match count {
-        1 => output.push_str(&month.to_string()),
+        1 => push_digits(u64::from(month), 0, output),
         2 => push_exact_padded(month as i64, 2, output),
         3 => output.push_str(locale.months_short[(month - 1) as usize]),
         4 => output.push_str(locale.months_full[(month - 1) as usize]),
@@ -109,18 +142,26 @@ fn first_char(value: &str) -> &str {
 
 fn format_quarter(quarter: u32, count: usize, locale: &LocaleData, output: &mut String) {
     match count {
-        1 => output.push_str(&quarter.to_string()),
+        1 => push_digits(u64::from(quarter), 0, output),
         2 => push_exact_padded(quarter as i64, 2, output),
         3 => output.push_str(locale.quarters_short[(quarter - 1) as usize]),
         4 => output.push_str(locale.quarters_full[(quarter - 1) as usize]),
-        5 => output.push_str(&quarter.to_string()), // narrow style
-        _ => output.push_str(&quarter.to_string()),
+        _ => push_digits(u64::from(quarter), 0, output),
     }
 }
 
 fn format_fraction(nanos: u32, count: usize, output: &mut String) {
-    let digits = format!("{nanos:09}");
-    output.push_str(&digits[..count.min(9)]);
+    let mut digits = [b'0'; 9];
+    let mut rest = nanos % 1_000_000_000;
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    output.extend(
+        digits[..count.min(9)]
+            .iter()
+            .map(|&digit| char::from(digit)),
+    );
 }
 
 fn format_era(is_bc: bool, count: usize, locale: &LocaleData, output: &mut String) {
@@ -203,21 +244,35 @@ fn push_offset(
     }
 }
 
-fn push_padded(value: i64, width: usize, output: &mut String) {
-    if width == 0 {
-        output.push_str(&value.to_string());
-    } else {
-        push_exact_padded(value, width, output);
+/// Appends the decimal digits of `value`, with leading zeros up to `width` digits.
+fn push_digits(value: u64, width: usize, output: &mut String) {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    let mut rest = value;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
     }
+    let len = digits.len() - start;
+    output.extend(std::iter::repeat_n('0', width.saturating_sub(len)));
+    output.extend(digits[start..].iter().map(|&digit| char::from(digit)));
 }
 
+fn push_padded(value: i64, width: usize, output: &mut String) {
+    push_exact_padded(value, width, output);
+}
+
+/// Appends `value` with a leading minus sign if negative, and the digits of its magnitude
+/// padded with zeros to `width`.
 fn push_exact_padded(value: i64, width: usize, output: &mut String) {
     if value < 0 {
         output.push('-');
-        output.push_str(&format!("{:0width$}", value.abs(), width = width));
-    } else {
-        output.push_str(&format!("{value:0width$}"));
     }
+    push_digits(value.unsigned_abs(), width, output);
 }
 
 // New formatting functions for typed field specifications
@@ -444,5 +499,76 @@ fn format_zone_spec(spec: &ZoneSpec, input: DateTimeFormatInput<'_>, output: &mu
         ZoneField::ZoneName => {
             output.push_str(input.timezone.and_then(|tz| tz.name).unwrap_or("UTC"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_numbers_match_the_standard_formatting() {
+        let values = [
+            0_i64,
+            1,
+            7,
+            9,
+            10,
+            59,
+            99,
+            100,
+            2026,
+            99_999,
+            -1,
+            -7,
+            -45,
+            -2026,
+            i64::MAX,
+            i64::MIN + 1,
+        ];
+        for value in values {
+            for width in 0..12 {
+                let mut output = String::new();
+                push_exact_padded(value, width, &mut output);
+                let expected = if value < 0 {
+                    format!("-{:0width$}", value.unsigned_abs())
+                } else {
+                    format!("{value:0width$}")
+                };
+                assert_eq!(output, expected, "{value} {width}");
+            }
+        }
+        let mut output = String::new();
+        push_exact_padded(i64::MIN, 2, &mut output);
+        assert_eq!(output, i64::MIN.to_string());
+    }
+
+    #[test]
+    fn fractions_take_the_leading_digits_of_the_nanoseconds() {
+        for nanos in [0_u32, 5, 123_456_789, 999_999_999, 1_000_000, 10] {
+            for count in 1..=9 {
+                let mut output = String::new();
+                format_fraction(nanos, count, &mut output);
+                assert_eq!(output, format!("{nanos:09}")[..count], "{nanos} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn formats_with_only_date_fields_depend_only_on_the_date() -> Result<()> {
+        for (pattern, expected) in [
+            ("yyyy-MM-dd", true),
+            ("yyyyMMdd", true),
+            ("EEE, d MMM yyyy", true),
+            ("yyyy-MM-dd HH:mm:ss", false),
+            ("yyyy-MM-dd'T'HH", false),
+            ("yyyy-MM-dd XXX", false),
+            ("yyyy-MM-dd SSS", false),
+            ("yyyy-MM-dd a", false),
+        ] {
+            let format = DateTimeFormat::for_formatting(pattern)?;
+            assert_eq!(format.depends_only_on_date(), expected, "{pattern}");
+        }
+        Ok(())
     }
 }

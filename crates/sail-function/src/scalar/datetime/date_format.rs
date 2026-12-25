@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use chrono::{Offset, TimeZone};
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use datafusion::arrow::array::{
-    Array, Date32Array, Date64Array, StringArray, TimestampMicrosecondArray,
+    Array, Date32Array, Date64Array, StringArray, StringBuilder, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
@@ -479,10 +478,15 @@ fn get_or_parse_format<'a>(
     cache: &'a mut HashMap<String, DateTimeFormat>,
     pattern: &str,
 ) -> Result<&'a DateTimeFormat> {
-    match cache.entry(pattern.to_string()) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(entry) => Ok(entry.insert(DateTimeFormat::for_formatting(pattern)?)),
+    if !cache.contains_key(pattern) {
+        cache.insert(
+            pattern.to_string(),
+            DateTimeFormat::for_formatting(pattern)?,
+        );
     }
+    cache
+        .get(pattern)
+        .ok_or_else(|| exec_datafusion_err!("spark_date_format: missing format {pattern}"))
 }
 
 pub(crate) fn format_timestamp_value(
@@ -509,6 +513,18 @@ fn format_timestamp_in_zone(
     zone: Option<&ZoneArg<'_>>,
     format: &DateTimeFormat,
 ) -> Result<String> {
+    let (datetime, offset) = to_local(value, time_unit, zone)?;
+    let mut output = String::new();
+    format_local_into(datetime, offset, zone, format, &mut output)?;
+    Ok(output)
+}
+
+/// The wall-clock time of a timestamp in the zone, and the offset of the zone at that instant.
+fn to_local(
+    value: i64,
+    time_unit: &TimeUnit,
+    zone: Option<&ZoneArg<'_>>,
+) -> Result<(NaiveDateTime, Option<FixedOffset>)> {
     let naive_datetime = match time_unit {
         TimeUnit::Microsecond => {
             as_datetime::<datafusion::arrow::datatypes::TimestampMicrosecondType>(value)
@@ -527,39 +543,71 @@ fn format_timestamp_in_zone(
             value
         )
     })?;
+    let Some((_, zone)) = zone else {
+        return Ok((naive_datetime, None));
+    };
+    let offset = match zone {
+        SparkZone::Fixed(offset) => *offset,
+        SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
+    };
+    // The wall-clock time can be out of Chrono's range near its limits.
+    let datetime = naive_datetime.checked_add_offset(offset).ok_or_else(|| {
+        exec_datafusion_err!(
+            "spark_date_format: cannot convert timestamp value {} to datetime",
+            value
+        )
+    })?;
+    Ok((datetime, Some(offset)))
+}
 
-    match zone {
-        Some((tz_str, zone)) => {
-            let offset = match zone {
-                SparkZone::Fixed(offset) => *offset,
-                SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
-            };
-            // The wall-clock time can be out of Chrono's range near its limits.
-            let datetime = naive_datetime.checked_add_offset(offset).ok_or_else(|| {
-                exec_datafusion_err!(
-                    "spark_date_format: cannot convert timestamp value {} to datetime",
-                    value
-                )
-            })?;
-            format.format(DateTimeFormatInput {
-                datetime,
-                timezone: Some(TimeZoneDisplay {
-                    offset,
-                    name: Some(tz_str),
-                }),
-                zone_id: Some(tz_str),
-                timestamp_kind: TimestampKind::Normal,
-                precision: TimePrecision::Microsecond,
-            })
-        }
-        None => format.format(DateTimeFormatInput {
-            datetime: naive_datetime,
-            timezone: None,
-            zone_id: None,
+/// Appends a wall-clock time with the offset and name of its zone, if any.
+fn format_local_into(
+    datetime: NaiveDateTime,
+    offset: Option<FixedOffset>,
+    zone: Option<&ZoneArg<'_>>,
+    format: &DateTimeFormat,
+    output: &mut String,
+) -> Result<()> {
+    let name = zone.map(|(name, _)| *name);
+    format.format_into(
+        DateTimeFormatInput {
+            datetime,
+            timezone: offset.map(|offset| TimeZoneDisplay { offset, name }),
+            zone_id: name,
             timestamp_kind: TimestampKind::Normal,
             precision: TimePrecision::Microsecond,
-        }),
+        },
+        output,
+    )
+}
+
+/// Formats the values into a string array through one reused buffer. When the text depends
+/// only on the local date, a value on the same day as the previous value reuses its text.
+fn format_array<T>(
+    values: impl Iterator<Item = Option<T>>,
+    len: usize,
+    zone: Option<&ZoneArg<'_>>,
+    format: &DateTimeFormat,
+    mut to_local: impl FnMut(T) -> Result<(NaiveDateTime, Option<FixedOffset>)>,
+) -> Result<StringArray> {
+    let by_date = format.depends_only_on_date();
+    let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(16));
+    let mut text = String::new();
+    let mut last_date: Option<NaiveDate> = None;
+    for value in values {
+        let Some(value) = value else {
+            builder.append_null();
+            continue;
+        };
+        let (datetime, offset) = to_local(value)?;
+        if !by_date || last_date != Some(datetime.date()) {
+            text.clear();
+            format_local_into(datetime, offset, zone, format, &mut text)?;
+            last_date = by_date.then(|| datetime.date());
+        }
+        builder.append_value(&text);
     }
+    Ok(builder.finish())
 }
 
 fn format_date32_value(value: i32, format: &DateTimeFormat) -> Result<String> {
@@ -599,15 +647,14 @@ fn format_date32_array(
             exec_datafusion_err!("spark_date_format: failed to downcast to Date32Array")
         })?;
 
-    let result: Vec<Option<String>> = date_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| format_date32_value(value, format))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(date_array.iter(), date_array.len(), None, format, |value| {
+        let datetime = date32_to_datetime(value).ok_or_else(|| {
+            exec_datafusion_err!(
+                "spark_date_format: cannot convert date32 value {value} to datetime"
+            )
+        })?;
+        Ok((datetime, None))
+    })
 }
 
 fn format_date64_array(
@@ -621,15 +668,14 @@ fn format_date64_array(
             exec_datafusion_err!("spark_date_format: failed to downcast to Date64Array")
         })?;
 
-    let result: Vec<Option<String>> = date_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| format_date64_value(value, format))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(date_array.iter(), date_array.len(), None, format, |value| {
+        let datetime = date64_to_datetime(value).ok_or_else(|| {
+            exec_datafusion_err!(
+                "spark_date_format: cannot convert date64 value {value} to datetime"
+            )
+        })?;
+        Ok((datetime, None))
+    })
 }
 
 fn format_timestamp_array_microsecond(
@@ -647,17 +693,13 @@ fn format_timestamp_array_microsecond(
         })?;
 
     let zone = parse_zone(tz)?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_in_zone(value, &TimeUnit::Microsecond, zone.as_ref(), format)
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(
+        ts_array.iter(),
+        ts_array.len(),
+        zone.as_ref(),
+        format,
+        |value| to_local(value, &TimeUnit::Microsecond, zone.as_ref()),
+    )
 }
 
 fn format_timestamp_array_millisecond(
@@ -675,17 +717,13 @@ fn format_timestamp_array_millisecond(
         })?;
 
     let zone = parse_zone(tz)?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_in_zone(value, &TimeUnit::Millisecond, zone.as_ref(), format)
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(
+        ts_array.iter(),
+        ts_array.len(),
+        zone.as_ref(),
+        format,
+        |value| to_local(value, &TimeUnit::Millisecond, zone.as_ref()),
+    )
 }
 
 fn format_timestamp_array_second(
@@ -701,17 +739,13 @@ fn format_timestamp_array_second(
         })?;
 
     let zone = parse_zone(tz)?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_in_zone(value, &TimeUnit::Second, zone.as_ref(), format)
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(
+        ts_array.iter(),
+        ts_array.len(),
+        zone.as_ref(),
+        format,
+        |value| to_local(value, &TimeUnit::Second, zone.as_ref()),
+    )
 }
 
 fn format_timestamp_array_nanosecond(
@@ -729,17 +763,13 @@ fn format_timestamp_array_nanosecond(
         })?;
 
     let zone = parse_zone(tz)?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_in_zone(value, &TimeUnit::Nanosecond, zone.as_ref(), format)
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
+    format_array(
+        ts_array.iter(),
+        ts_array.len(),
+        zone.as_ref(),
+        format,
+        |value| to_local(value, &TimeUnit::Nanosecond, zone.as_ref()),
+    )
 }
 
 #[cfg(test)]
