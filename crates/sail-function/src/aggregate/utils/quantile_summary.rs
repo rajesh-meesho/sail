@@ -10,18 +10,58 @@ use datafusion_common::ScalarValue;
 // Retain native numeric values to avoid Spark's lossy conversion through double.
 const HEAD_SIZE: usize = 50000;
 
+/// A value that a [`QuantileSummary`] can hold: one type per summary, with a total order.
+pub(in crate::aggregate) trait SummaryValue: Clone {
+    fn compare(&self, other: &Self) -> Ordering;
+    /// Sorts the values in the order of [`SummaryValue::compare`], keeping equal values in their
+    /// input order.
+    fn sort(values: &mut [Self]);
+}
+
+impl SummaryValue for ScalarValue {
+    fn compare(&self, other: &Self) -> Ordering {
+        compare(self, other)
+    }
+
+    fn sort(values: &mut [Self]) {
+        sort_values(values);
+    }
+}
+
+/// Integers, decimals, dates, timestamps and intervals, by their integer representation.
+impl SummaryValue for i128 {
+    fn compare(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
+
+    fn sort(values: &mut [Self]) {
+        values.sort_unstable();
+    }
+}
+
+/// Floating-point values, ordered as [`compare`] orders them.
+impl SummaryValue for f64 {
+    fn compare(&self, other: &Self) -> Ordering {
+        float_key(*self).cmp(&float_key(*other))
+    }
+
+    fn sort(values: &mut [Self]) {
+        values.sort_by_key(|v| float_key(*v));
+    }
+}
+
 #[derive(Debug)]
-pub(in crate::aggregate) struct Sample {
-    pub value: ScalarValue,
+pub(in crate::aggregate) struct Sample<T> {
+    pub value: T,
     pub g: u64,
     pub delta: u64,
 }
 
 #[derive(Debug)]
-pub(in crate::aggregate) struct QuantileSummary {
-    pub sampled: Vec<Sample>,
+pub(in crate::aggregate) struct QuantileSummary<T> {
+    pub sampled: Vec<Sample<T>>,
     pub count: u64,
-    head: Vec<ScalarValue>,
+    head: Vec<T>,
     relative_error: f64,
 }
 
@@ -109,7 +149,7 @@ fn sort_values(values: &mut [ScalarValue]) {
     }
 }
 
-impl QuantileSummary {
+impl<T: SummaryValue> QuantileSummary<T> {
     pub fn new(accuracy: usize) -> Self {
         Self {
             sampled: vec![],
@@ -119,7 +159,7 @@ impl QuantileSummary {
         }
     }
 
-    pub fn insert(&mut self, value: ScalarValue) {
+    pub fn insert(&mut self, value: T) {
         self.head.push(value);
         if self.head.len() == HEAD_SIZE {
             self.compress();
@@ -128,14 +168,14 @@ impl QuantileSummary {
 
     pub fn compress(&mut self) {
         if !self.head.is_empty() {
-            sort_values(&mut self.head);
+            T::sort(&mut self.head);
             let mut samples = std::mem::take(&mut self.sampled).into_iter().peekable();
             let mut merged = Vec::with_capacity(samples.len() + self.head.len());
             let head_len = self.head.len();
             for (index, value) in self.head.drain(..).enumerate() {
                 while samples
                     .peek()
-                    .is_some_and(|s| compare(&s.value, &value) != Ordering::Greater)
+                    .is_some_and(|s| s.value.compare(&value) != Ordering::Greater)
                 {
                     merged.extend(samples.next());
                 }
@@ -177,7 +217,7 @@ impl QuantileSummary {
         self.sampled = result;
     }
 
-    pub fn merge(&mut self, sampled: Vec<Sample>, count: u64) {
+    pub fn merge(&mut self, sampled: Vec<Sample<T>>, count: u64) {
         self.compress();
         if count == 0 {
             return;
@@ -195,7 +235,7 @@ impl QuantileSummary {
         let mut left_seen = false;
         let mut right_seen = false;
         while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-            let (sample, delta) = if compare(&a.value, &b.value) == Ordering::Less {
+            let (sample, delta) = if a.value.compare(&b.value) == Ordering::Less {
                 left_seen = true;
                 (left.next(), if right_seen { self_delta } else { 0 })
             } else {
@@ -215,7 +255,7 @@ impl QuantileSummary {
     }
 
     // Called only on a nonempty compressed summary and a validated percentage.
-    pub fn quantile(&self, percentile: f64) -> ScalarValue {
+    pub fn quantile(&self, percentile: f64) -> T {
         let first = &self.sampled[0];
         let last = &self.sampled[self.sampled.len() - 1];
         if percentile <= self.relative_error {
@@ -243,7 +283,7 @@ impl QuantileSummary {
     }
 
     // Called only on a nonempty compressed summary and validated percentages.
-    pub fn quantiles(&self, percentiles: &[f64]) -> Vec<ScalarValue> {
+    pub fn quantiles(&self, percentiles: &[f64]) -> Vec<T> {
         if let [percentile] = percentiles {
             return vec![self.quantile(*percentile)];
         }
@@ -291,17 +331,18 @@ impl QuantileSummary {
         }
         let mut positions = (0..percentiles.len()).collect::<Vec<_>>();
         positions.sort_unstable_by(|a, b| percentiles[*a].total_cmp(&percentiles[*b]));
-        let mut values = vec![ScalarValue::Null; percentiles.len()];
+        let mut values = vec![None; percentiles.len()];
         for position in positions {
-            values[position] = query(percentiles[position]);
+            values[position] = Some(query(percentiles[position]));
         }
-        values
+        values.into_iter().flatten().collect()
     }
 
+    /// The memory of the summary, without memory that its values own outside it.
     pub fn size(&self) -> usize {
         size_of_val(self)
-            + self.head.capacity() * size_of_val(&ScalarValue::Null)
-            + self.sampled.capacity() * std::mem::size_of::<Sample>()
+            + self.head.capacity() * std::mem::size_of::<T>()
+            + self.sampled.capacity() * std::mem::size_of::<Sample<T>>()
     }
 }
 
@@ -327,6 +368,83 @@ mod tests {
         let mut actual = values;
         sort_values(&mut actual);
         assert_eq!(exact_text(&actual), exact_text(&expected));
+    }
+
+    /// Feeds the same values to a summary of scalars and to a native summary, through two
+    /// summaries that are merged, and checks that both keep the same samples.
+    fn assert_native_matches<T: SummaryValue>(
+        values: &[(ScalarValue, T)],
+        same: impl Fn(&ScalarValue, &T) -> bool,
+    ) {
+        let mut scalars = QuantileSummary::<ScalarValue>::new(100);
+        let mut natives = QuantileSummary::<T>::new(100);
+        let mut other_scalars = QuantileSummary::<ScalarValue>::new(100);
+        let mut other_natives = QuantileSummary::<T>::new(100);
+        for (i, (scalar, native)) in values.iter().enumerate() {
+            if i % 3 == 0 {
+                other_scalars.insert(scalar.clone());
+                other_natives.insert(native.clone());
+            } else {
+                scalars.insert(scalar.clone());
+                natives.insert(native.clone());
+            }
+        }
+        other_scalars.compress();
+        other_natives.compress();
+        scalars.merge(other_scalars.sampled, other_scalars.count);
+        natives.merge(other_natives.sampled, other_natives.count);
+        scalars.compress();
+        natives.compress();
+        assert_eq!(scalars.count, natives.count);
+        assert_eq!(scalars.sampled.len(), natives.sampled.len());
+        for (a, b) in scalars.sampled.iter().zip(&natives.sampled) {
+            assert!(same(&a.value, &b.value));
+            assert_eq!((a.g, a.delta), (b.g, b.delta));
+        }
+    }
+
+    #[test]
+    fn native_summaries_keep_the_samples_of_scalar_summaries() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            f64::NAN,
+            -f64::NAN,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let doubles = (0..120_000)
+            .map(|i| {
+                let r = next();
+                let value = if i % 7 == 0 {
+                    specials[(r % specials.len() as u64) as usize]
+                } else {
+                    (r % 10_000) as f64 / 8.0 - 600.0
+                };
+                (ScalarValue::Float64(Some(value)), value)
+            })
+            .collect::<Vec<_>>();
+        assert_native_matches(&doubles, |a, b| match a {
+            ScalarValue::Float64(Some(a)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        });
+        let longs = (0..120_000)
+            .map(|_| {
+                let value = (next() % 50_000) as i64 - 25_000;
+                (ScalarValue::Int64(Some(value)), i128::from(value))
+            })
+            .collect::<Vec<_>>();
+        assert_native_matches(
+            &longs,
+            |a, b| matches!(a, ScalarValue::Int64(Some(a)) if i128::from(*a) == *b),
+        );
     }
 
     #[test]

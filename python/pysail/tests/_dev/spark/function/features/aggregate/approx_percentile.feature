@@ -554,3 +554,119 @@ Feature: Approximate percentiles select observations within the requested rank e
         | percentile_approx | permuted     | (id * 7919) % 100000 | 100      | 13         |
         | percentile_approx | permuted     | (id * 7919) % 100000 | 1000     | 1          |
         | percentile_approx | permuted     | (id * 7919) % 100000 | 1000     | 13         |
+
+  Rule: Grouped aggregation keeps one summary per group
+    Scenario Outline: <function> per group with filters, nulls and native types
+      When query
+        """
+        SELECT k,
+               <function>(v, 0.5) AS p,
+               <function>(v, array(0D, 0.5D, 1D)) AS ps,
+               <function>(v, 0.5) FILTER (WHERE v > 1) AS f,
+               <function>(CAST(v AS DOUBLE), 0.5) AS d,
+               <function>(CAST(v AS DECIMAL(10, 2)), 0.5) AS m,
+               <function>(CAST(v AS FLOAT), array(0.5D)) AS fl,
+               <function>(CAST(v AS DECIMAL(30, 3)), 0.5) AS big
+        FROM VALUES (1, 1), (1, 2), (1, 3), (2, NULL), (2, NULL), (3, 5), (4, 7) AS t(k, v)
+        GROUP BY k
+        ORDER BY k
+        """
+      Then query result ordered
+        | k | p    | ps        | f    | d    | m    | fl    | big   |
+        | 1 | 2    | [1, 2, 3] | 2    | 2.0  | 2.00 | [2.0] | 2.000 |
+        | 2 | NULL | NULL      | NULL | NULL | NULL | NULL  | NULL  |
+        | 3 | 5    | [5, 5, 5] | 5    | 5.0  | 5.00 | [5.0] | 5.000 |
+        | 4 | 7    | [7, 7, 7] | 7    | 7.0  | 7.00 | [7.0] | 7.000 |
+      Then query column types
+        | column | type          |
+        | k      | int           |
+        | p      | int           |
+        | ps     | array<int>    |
+        | f      | int           |
+        | d      | double        |
+        | m      | decimal(10,2) |
+        | fl     | array<float>  |
+        | big    | decimal(30,3) |
+
+      Examples:
+        | function          |
+        | approx_percentile |
+        | percentile_approx |
+
+    Scenario Outline: <function> per group merges partial states across partitions
+      When query
+        """
+        SELECT id % 3 AS k, <function>(id, array(0D, 0.5D, 1D), 1000000) AS ps
+        FROM range(0, 30, 1, 4)
+        GROUP BY id % 3
+        ORDER BY k
+        """
+      Then query result ordered
+        | k | ps          |
+        | 0 | [0, 12, 27] |
+        | 1 | [1, 13, 28] |
+        | 2 | [2, 14, 29] |
+
+      Examples:
+        | function          |
+        | approx_percentile |
+        | percentile_approx |
+
+    Scenario Outline: <function> per group orders signed zeros, infinities and NaN
+      When query
+        """
+        SELECT k, CAST(<function>(v, 0.5) AS STRING) AS p
+        FROM VALUES (1, CAST('NaN' AS DOUBLE)), (1, CAST('Infinity' AS DOUBLE)), (1, -0.0D),
+                    (1, 0.0D), (1, CAST('-Infinity' AS DOUBLE)), (2, -0.0D),
+                    (3, CAST('NaN' AS DOUBLE)) AS t(k, v)
+        GROUP BY k
+        ORDER BY k
+        """
+      Then query result ordered
+        | k | p    |
+        | 1 | 0.0  |
+        | 2 | -0.0 |
+        | 3 | NaN  |
+
+      Examples:
+        | function          |
+        | approx_percentile |
+        | percentile_approx |
+
+    Scenario Outline: <function> rank bounds per group for accuracy <accuracy>
+      When query
+        """
+        WITH quantiles AS (
+          SELECT id % 2 AS k,
+                 <function>(id DIV 2,
+                   array(0.00D, 0.01D, 0.02D, 0.03D, 0.04D, 0.05D, 0.06D, 0.07D, 0.08D, 0.09D,
+                         0.10D, 0.11D, 0.12D, 0.13D, 0.14D, 0.15D, 0.16D, 0.17D, 0.18D, 0.19D,
+                         0.20D, 0.21D, 0.22D, 0.23D, 0.24D, 0.25D, 0.26D, 0.27D, 0.28D, 0.29D,
+                         0.30D, 0.31D, 0.32D, 0.33D, 0.34D, 0.35D, 0.36D, 0.37D, 0.38D, 0.39D,
+                         0.40D, 0.41D, 0.42D, 0.43D, 0.44D, 0.45D, 0.46D, 0.47D, 0.48D, 0.49D,
+                         0.50D, 0.51D, 0.52D, 0.53D, 0.54D, 0.55D, 0.56D, 0.57D, 0.58D, 0.59D,
+                         0.60D, 0.61D, 0.62D, 0.63D, 0.64D, 0.65D, 0.66D, 0.67D, 0.68D, 0.69D,
+                         0.70D, 0.71D, 0.72D, 0.73D, 0.74D, 0.75D, 0.76D, 0.77D, 0.78D, 0.79D,
+                         0.80D, 0.81D, 0.82D, 0.83D, 0.84D, 0.85D, 0.86D, 0.87D, 0.88D, 0.89D,
+                         0.90D, 0.91D, 0.92D, 0.93D, 0.94D, 0.95D, 0.96D, 0.97D, 0.98D, 0.99D,
+                         1.00D), <accuracy>) AS ps
+          FROM range(0, 200000, 1, 13)
+          GROUP BY id % 2
+        ), ranked AS (
+          SELECT k, pos, value FROM quantiles LATERAL VIEW posexplode(ps) AS pos, value
+        )
+        SELECT count(*) AS checked,
+               bool_and(value IS NOT NULL AND value BETWEEN 0 AND 99999 AND value + 1 BETWEEN
+                 greatest(1L, floor((pos / 100.0D - 1.0D / <accuracy>) * 100000)) AND
+                 least(100000L, ceil((pos / 100.0D + 1.0D / <accuracy>) * 100000))) AS valid
+        FROM ranked
+        """
+      Then query result
+        | checked | valid |
+        | 202     | true  |
+
+      Examples:
+        | function          | accuracy |
+        | approx_percentile | 10       |
+        | approx_percentile | 100      |
+        | percentile_approx | 1000     |
