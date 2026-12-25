@@ -84,6 +84,9 @@ pub struct PhysicalOptimizerOptions {
     /// keys runs as a partitioned join. In a cluster, collecting the build side sends all of
     /// it to every task.
     pub partition_joins_over_partitioned_inputs: bool,
+    /// Whether the probe input of a `CollectLeft` hash join keeps the parallelism that its scan
+    /// was planned with. In a cluster, the added round-robin exchange is a shuffle.
+    pub parallel_collect_left_probes: bool,
 }
 
 pub fn get_physical_optimizers(
@@ -110,7 +113,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
     rules.push(Arc::new(ResolveWriterInputs));
     rules.push(Arc::new(OffsetSafeRequirements));
-    rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
+    rules.push(Arc::new(scan_partitions::OptimizeScanPartitions {
+        parallel_probes: options.parallel_collect_left_probes,
+    }));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
     rules.push(Arc::new(OptimizeAggregateOrder::new()));
     rules.push(Arc::new(PushDownStructFieldAccess));

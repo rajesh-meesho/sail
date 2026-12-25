@@ -230,6 +230,7 @@ impl ServerSessionFactory {
                     self.config.mode,
                     ExecutionMode::LocalCluster | ExecutionMode::KubernetesCluster
                 ),
+                parallel_collect_left_probes: matches!(self.config.mode, ExecutionMode::Local),
                 ..Default::default()
             }))
             .with_statistics_registry(sail_statistics_registry())
