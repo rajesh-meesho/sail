@@ -330,7 +330,7 @@
 
 - key: cluster.join_filter.max_build_rows
   type: number
-  default: "4000000"
+  default: "1000000"
   description: |
     The most rows that the build input of a join may have, by its statistics, for the join
     to filter its probe input. The Bloom filter of the build keys is sized for this many
@@ -346,9 +346,9 @@
     statistics, for the join to filter its probe input. The join reads only these columns
     of the build input for the filter, and when they turn out to have more bytes, it stops
     reading at this many and filters no probe row. The default leaves room for the default
-    row limit at 16 bytes of keys a row: one or two 8-byte keys can reach the row limit, and
-    a key without a fixed width, which is assumed to take 32 bytes a value, half of it. A
-    higher row limit needs a higher byte limit.
+    row limit at 64 bytes of keys a row, which two keys without a fixed width take, since such
+    a key is assumed to take 32 bytes a value. A higher row limit may need a higher byte
+    limit.
   experimental: true
 
 - key: cluster.join_filter.max_values
