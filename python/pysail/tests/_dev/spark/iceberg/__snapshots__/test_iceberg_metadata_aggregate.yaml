@@ -265,26 +265,29 @@ data:
   |-
     == Physical Plan ==
     ProjectionExec: expr=[#1@0 as rows, #2@1 as minimum, #3@2 as nan_max]
-      ProjectionExec: expr=[2 as #1, __sail_residual_aggregate_1@0 as #2, isnan(__sail_residual_aggregate_2@1) as #3]
-        AggregateExec: mode=Single, gby=[], aggr=[min(?table?.#0) as __sail_residual_aggregate_1, max(?table?.#0) as __sail_residual_aggregate_2]
-          DataSourceExec: file_groups={1 group: [[<tmp>/floating.parquet]]}, projection=[v@0 as #0], file_type=parquet
+      ProjectionExec: expr=[count(Int64(1))@1 as #1, min(?table?.#0)@2 as #2, CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 ELSE false END as #3]
+        ProjectionExec: expr=[isnan(__sail_residual_aggregate_2@1) as __common_expr_1, 2 as count(Int64(1)), __sail_residual_aggregate_1@0 as min(?table?.#0)]
+          AggregateExec: mode=Single, gby=[], aggr=[min(?table?.#0) as __sail_residual_aggregate_1, max(?table?.#0) as __sail_residual_aggregate_2]
+            DataSourceExec: file_groups={1 group: [[<tmp>/floating.parquet]]}, projection=[v@0 as #0], file_type=parquet
 ---
 name: "test_float_extrema_require_complete_nan_metrics[positive-aggregate_table0]"
 data:
   |-
     == Physical Plan ==
     ProjectionExec: expr=[#1@0 as rows, #2@1 as minimum, #3@2 as nan_max]
-      ProjectionExec: expr=[2 as #1, __sail_residual_aggregate_1@0 as #2, isnan(__sail_residual_aggregate_2@1) as #3]
-        AggregateExec: mode=Single, gby=[], aggr=[min(?table?.#0) as __sail_residual_aggregate_1, max(?table?.#0) as __sail_residual_aggregate_2]
-          DataSourceExec: file_groups={1 group: [[<tmp>/floating.parquet]]}, projection=[v@0 as #0], file_type=parquet
+      ProjectionExec: expr=[count(Int64(1))@1 as #1, min(?table?.#0)@2 as #2, CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 ELSE false END as #3]
+        ProjectionExec: expr=[isnan(__sail_residual_aggregate_2@1) as __common_expr_1, 2 as count(Int64(1)), __sail_residual_aggregate_1@0 as min(?table?.#0)]
+          AggregateExec: mode=Single, gby=[], aggr=[min(?table?.#0) as __sail_residual_aggregate_1, max(?table?.#0) as __sail_residual_aggregate_2]
+            DataSourceExec: file_groups={1 group: [[<tmp>/floating.parquet]]}, projection=[v@0 as #0], file_type=parquet
 ---
 name: "test_float_extrema_require_complete_nan_metrics[zero-aggregate_table0]"
 data:
   |-
     == Physical Plan ==
     ProjectionExec: expr=[#1@0 as rows, #2@1 as minimum, #3@2 as nan_max]
-      ProjectionExec: expr=[2 as #1, 1 as #2, isnan(3) as #3]
-        PlaceholderRowExec
+      ProjectionExec: expr=[count(Int64(1))@1 as #1, min(?table?.#0)@2 as #2, CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 ELSE false END as #3]
+        ProjectionExec: expr=[isnan(3) as __common_expr_1, 2 as count(Int64(1)), 1 as min(?table?.#0)]
+          PlaceholderRowExec
 ---
 name: "test_null_files_do_not_require_bounds_or_data_reads[False]"
 data:
