@@ -330,7 +330,7 @@
 
 - key: cluster.join_filter.max_build_rows
   type: number
-  default: "1000000"
+  default: "4000000"
   description: |
     The most rows that the build input of a join may have, by its statistics, for the join
     to filter its probe input. The Bloom filter of the build keys is sized for this many
