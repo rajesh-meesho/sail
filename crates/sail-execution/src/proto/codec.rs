@@ -904,7 +904,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         ctx,
                         metadata_cache,
                     )
-                    .with_immutable_files(immutable_files),
+                    .with_immutable_files(immutable_files)
+                    .with_page_index(options.global.enable_page_index),
                 );
                 let reader_factory: Arc<dyn ParquetFileReaderFactory> =
                     if cast_mode == SchemaEvolutionCastMode::Parquet {
