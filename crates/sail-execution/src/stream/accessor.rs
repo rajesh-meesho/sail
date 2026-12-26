@@ -295,6 +295,15 @@ impl fmt::Debug for MultiChannelTaskStreamReader {
 #[tonic::async_trait]
 impl TaskStreamReader for MultiChannelTaskStreamReader {
     async fn open(&self, partition: usize) -> Result<TaskStreamSource> {
+        // Only the workers that hold the streams apply a projection.
+        if self.input.projection.is_some()
+            && !matches!(self.input.locator.as_ref(), TaskInputLocator::Worker { .. })
+        {
+            return Err(DataFusionError::Internal(format!(
+                "input stage {} has a projection, but its streams are not on workers",
+                self.input.stage
+            )));
+        }
         let streams = match self.input.locator.as_ref() {
             TaskInputLocator::Driver { keys } => {
                 let keys = keys.get(partition).ok_or_else(|| {
@@ -313,7 +322,8 @@ impl TaskStreamReader for MultiChannelTaskStreamReader {
                     DataFusionError::Execution(format!("input partition {partition} not found"))
                 })?;
                 let keys = worker_key_sets(self.key.job_id, self.input.stage, keys);
-                try_join_all(keys.into_iter().map(|(worker_id, keys)| {
+                try_join_all(keys.into_iter().map(|(worker_id, mut keys)| {
+                    keys.projection = self.input.projection.clone();
                     self.streams
                         .fetch_worker_streams(worker_id, keys, self.schema.clone())
                 }))
@@ -424,6 +434,7 @@ fn worker_key_sets(
                 tasks,
                 channels,
                 release: false,
+                projection: None,
             };
             sets.push((worker_id, keys));
         }

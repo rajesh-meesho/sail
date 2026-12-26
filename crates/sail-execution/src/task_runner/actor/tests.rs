@@ -59,6 +59,7 @@ fn keys(partitions: &[usize], channels: &[usize]) -> TaskStreamKeySet {
         tasks: partitions.iter().map(|&partition| (partition, 0)).collect(),
         channels: channels.to_vec(),
         release: false,
+        projection: None,
     }
 }
 
@@ -877,6 +878,7 @@ fn stop_task_during_preparation_and_before_running_report_allows_clean_retry()
             tasks: vec![(0, 1)],
             channels: vec![0],
             release: false,
+            projection: None,
         };
         run_task_batch(
             &runner,

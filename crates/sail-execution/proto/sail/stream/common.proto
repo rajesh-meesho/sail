@@ -17,6 +17,12 @@ message TaskStreamTicket {
   // Whether the reader releases the streams, which it will not read.
   // It receives no data.
   bool release = 6;
+  // The columns that the reader takes. All columns when absent.
+  TaskStreamProjection projection = 7;
+}
+
+message TaskStreamProjection {
+  repeated uint64 columns = 1;
 }
 
 message DriverTaskStreamTicket {

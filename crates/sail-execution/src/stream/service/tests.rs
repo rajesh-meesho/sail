@@ -43,7 +43,7 @@ use crate::id::{DriverId, JobId, TaskAttempt, TaskKey, TaskStreamKey, TaskStream
 use crate::rpc::{ClientOptions, server_options};
 use crate::shuffle::ShuffleCompression;
 use crate::stream::error::TaskStreamError;
-use crate::stream::r#gen::TaskStreamTicket;
+use crate::stream::r#gen::{TaskStreamProjection, TaskStreamTicket};
 use crate::stream::local::LocalStreamManager;
 use crate::stream::local::memory::MemoryStream;
 use crate::stream::local::queue::StreamMemory;
@@ -73,6 +73,7 @@ fn ticket_has_the_channels_of_several_tasks() -> Result<(), TestError> {
         attempt: vec![1, 0, 0],
         channel: vec![4, 0],
         release: false,
+        projection: None,
     };
     let keys = TaskStreamKeySet::decode(&ticket.encode_to_vec())?;
     let expected = TaskStreamKeySet {
@@ -81,6 +82,7 @@ fn ticket_has_the_channels_of_several_tasks() -> Result<(), TestError> {
         tasks: vec![(0, 1), (5, 0), (2, 0)],
         channels: vec![4, 0],
         release: false,
+        projection: None,
     };
     assert_eq!(keys, expected);
     // The ticket of a reader that releases the streams.
@@ -120,10 +122,35 @@ fn ticket_has_the_channels_of_several_tasks() -> Result<(), TestError> {
         attempt: vec![0],
         channel: vec![0],
         release: false,
+        projection: None,
     };
     assert_eq!(TaskStreamKey::try_from(ticket.clone())?, key(0, 0, 0));
     let keys = TaskStreamKeySet::decode(&ticket.encode_to_vec())?;
     assert_eq!(keys, key(0, 0, 0).into());
+    Ok(())
+}
+
+#[test]
+fn ticket_keeps_the_projection_of_its_reader() -> Result<(), TestError> {
+    let ticket = |projection: Option<Vec<u64>>| TaskStreamTicket {
+        job_id: 7,
+        stage: 3,
+        partition: vec![0],
+        attempt: vec![0],
+        channel: vec![0],
+        release: false,
+        projection: projection.map(|columns| TaskStreamProjection { columns }),
+    };
+    let projection = |ticket: TaskStreamTicket| -> Result<Option<Vec<usize>>, TestError> {
+        Ok(TaskStreamKeySet::decode(&ticket.encode_to_vec())?.projection)
+    };
+    assert_eq!(projection(ticket(None))?, None);
+    assert_eq!(projection(ticket(Some(vec![2, 0])))?, Some(vec![2, 0]));
+    // A projection without columns is not the absence of a projection.
+    assert_eq!(projection(ticket(Some(vec![])))?, Some(vec![]));
+    // The driver serves single streams, which it does not project.
+    assert!(TaskStreamKey::try_from(ticket(Some(vec![0]))).is_err());
+    assert!(TaskStreamKey::try_from(ticket(None)).is_ok());
     Ok(())
 }
 
@@ -136,6 +163,7 @@ fn ticket_without_tasks_or_channels_is_rejected() {
         attempt: attempt.to_vec(),
         channel: channel.to_vec(),
         release: false,
+        projection: None,
     };
     for invalid in [
         ticket(&[], &[], &[]),
@@ -238,6 +266,35 @@ async fn batches_of_several_tasks_are_encoded_in_one_stream() -> Result<(), Test
         actual.sort();
         assert_eq!(actual, expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_with_more_columns_than_the_schema_is_not_decoded() -> Result<(), TestError> {
+    // A reader that expects the key alone must not take the first of several columns.
+    let wide = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        wide,
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![2])),
+        ],
+    )?;
+    let source = Box::pin(futures::stream::iter([Ok(batch)])) as TaskStreamSource;
+    let runtime = RuntimeHandle::current();
+    let data = encode_task_stream(source, ShuffleCompression::None, &runtime)
+        .map_err(|e| e.to_string())?;
+    let narrow = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let result: Result<Vec<RecordBatch>, _> = decode_task_stream(data, narrow, &runtime)
+        .try_collect()
+        .await;
+    let Err(error) = result else {
+        return Err("a wider batch must fail the stream".into());
+    };
+    assert!(!CommonErrorCause::from(error).is_retryable());
     Ok(())
 }
 
@@ -1280,6 +1337,7 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
         tasks: vec![],
         channels: vec![],
         release: false,
+        projection: None,
     };
     let Err(status_err) = harness
         .client

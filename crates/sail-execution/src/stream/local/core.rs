@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use futures::StreamExt;
 use log::info;
 use sail_common::actor::ActorContext;
 use sail_common::process_memory::available_memory;
-use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
+use sail_common_datafusion::error::{CommonErrorCause, NonRetryableError, RemoteError};
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{
@@ -354,7 +355,9 @@ impl LocalStreamManager {
     /// error of the first such stream. All the other streams are still fetched, so
     /// that the reader gives up its place in each of them, and the tasks that write
     /// them learn that it does not read them. A reader that releases the streams
-    /// gives up its place in each of them and gets no data.
+    /// gives up its place in each of them and gets no data. A reader with a projection
+    /// gets only those columns of the batches, while other readers of the same streams
+    /// get all of them.
     pub fn fetch_streams(
         &mut self,
         ctx: &mut ActorContext<TaskRunnerActor>,
@@ -377,10 +380,15 @@ impl LocalStreamManager {
         if let Some(error) = error {
             return Err(error);
         }
-        if sources.len() == 1 {
-            return Ok(sources.swap_remove(0));
-        }
-        Ok(Box::pin(futures::stream::select_all(sources)))
+        let source = if sources.len() == 1 {
+            sources.swap_remove(0)
+        } else {
+            Box::pin(futures::stream::select_all(sources))
+        };
+        Ok(match &keys.projection {
+            Some(projection) => project_stream(source, projection.clone()),
+            None => source,
+        })
     }
 
     /// Gives up the place of a reader in a stream. The task that writes the stream
@@ -464,6 +472,18 @@ impl LocalStreamManager {
             *value = LocalStreamState::Failed { cause };
         }
     }
+}
+
+/// The batches of a stream with only the given columns. A column that a batch does not have
+/// is an error, which a retry would meet again.
+fn project_stream(source: TaskStreamSource, projection: Vec<usize>) -> TaskStreamSource {
+    Box::pin(source.map(move |batch| {
+        batch.and_then(|batch| {
+            batch
+                .project(&projection)
+                .map_err(|e| TaskStreamError::External(Arc::new(NonRetryableError::wrap(e.into()))))
+        })
+    }))
 }
 
 #[cfg(test)]
@@ -769,6 +789,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readers_of_one_stream_take_the_columns_of_their_projections() -> TestResult {
+        use datafusion::arrow::array::{Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager_with_memory_limit(usize::MAX)?;
+        let schema = Arc::new(Schema::new(
+            ["a", "k", "b"]
+                .map(|name| Field::new(name, DataType::Int64, false))
+                .to_vec(),
+        ));
+        let columns = [1, 2, 3].map(|x| Arc::new(Int64Array::from(vec![x])) as Arc<dyn Array>);
+        let batch = RecordBatch::try_new(schema.clone(), columns.to_vec())?;
+        let key = task_key(0);
+        let keys = |projection: Option<Vec<usize>>| TaskStreamKeySet {
+            projection,
+            ..key.task_stream_key(0).into()
+        };
+        let mut whole = manager.fetch_streams(&mut ctx, &keys(None))?;
+        let mut projected = manager.fetch_streams(&mut ctx, &keys(Some(vec![1])))?;
+        let mut sink = manager.create_stream(&key, 1, 2, false, schema)?;
+        sink.write(vec![Some(batch)]).await?;
+        sink.commit().await?;
+        let Some(Ok(whole)) = whole.next().await else {
+            return Err("the reader without a projection must get the batch".into());
+        };
+        let Some(Ok(projected)) = projected.next().await else {
+            return Err("the reader with a projection must get the batch".into());
+        };
+        assert_eq!(whole.num_columns(), 3);
+        assert_eq!(projected.schema().field(0).name(), "k");
+        assert_eq!(projected.num_columns(), 1);
+        assert_eq!(projected.column(0).as_ref(), whole.column(1).as_ref());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_projection_outside_the_columns_of_a_stream_is_an_error() -> TestResult {
+        let mut system = ActorSystem::new();
+        let mut ctx = ActorContext::new(&test_task_runner(&mut system, "local-stream-unit")?);
+        let mut manager = manager_with_memory_limit(usize::MAX)?;
+        let key = task_key(0);
+        let keys = TaskStreamKeySet {
+            projection: Some(vec![0]),
+            ..key.task_stream_key(0).into()
+        };
+        let mut reader = manager.fetch_streams(&mut ctx, &keys)?;
+        let mut sink = manager.create_stream(&key, 1, 1, false, Arc::new(Schema::empty()))?;
+        sink.write(vec![Some(batch()?)]).await?;
+        sink.commit().await?;
+        let Some(Err(error)) = reader.next().await else {
+            return Err("a projection outside the columns must fail the stream".into());
+        };
+        assert!(!CommonErrorCause::from(error).is_retryable());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn register_task_suppresses_creation_timeout_and_create_stream_wakes_waiters()
     -> TestResult {
         let mut system = ActorSystem::new();
@@ -960,6 +1039,7 @@ mod tests {
             tasks: vec![(0, 0), (4, 0)],
             channels: vec![0],
             release: false,
+            projection: None,
         };
         let Err(multi_err) = manager.fetch_streams(&mut ctx, &multi_keys) else {
             return Err("fetch_streams with a failed stream must return Err".into());
@@ -1202,6 +1282,7 @@ mod tests {
             tasks: vec![(0, 0), (1, 0)],
             channels: vec![0],
             release: false,
+            projection: None,
         };
         let Err(multi_err) = manager.fetch_streams(&mut ctx, &multi_keys) else {
             return Err("fetch_streams with fast-failed task must return Err".into());
@@ -1249,6 +1330,7 @@ mod tests {
             tasks: vec![(0, 0)],
             channels: vec![1],
             release: true,
+            projection: None,
         };
         let mut released = manager.fetch_streams(&mut ctx, &release_keys)?;
         assert!(released.next().await.is_none());

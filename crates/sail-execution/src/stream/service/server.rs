@@ -40,6 +40,7 @@ impl TryFrom<TaskStreamTicket> for TaskStreamKeySet {
             attempt,
             channel,
             release,
+            projection,
         } = ticket;
         if partition.is_empty() || partition.len() != attempt.len() || channel.is_empty() {
             return Err(Status::invalid_argument(
@@ -56,6 +57,8 @@ impl TryFrom<TaskStreamTicket> for TaskStreamKeySet {
                 .collect(),
             channels: channel.into_iter().map(|x| x as usize).collect(),
             release,
+            projection: projection
+                .map(|projection| projection.columns.into_iter().map(|x| x as usize).collect()),
         })
     }
 }
@@ -65,6 +68,11 @@ impl TryFrom<TaskStreamTicket> for TaskStreamKey {
 
     fn try_from(ticket: TaskStreamTicket) -> Result<Self, Status> {
         let keys = TaskStreamKeySet::try_from(ticket)?;
+        if keys.projection.is_some() {
+            return Err(Status::invalid_argument(
+                "task stream ticket for a single stream must have no projection",
+            ));
+        }
         match (keys.tasks.as_slice(), keys.channels.as_slice()) {
             (&[(partition, attempt)], &[channel]) => Ok(Self {
                 job_id: keys.job_id,
