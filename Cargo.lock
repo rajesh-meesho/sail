@@ -7479,6 +7479,7 @@ dependencies = [
  "sail-iceberg",
  "sail-logical-plan",
  "sail-object-store",
+ "sail-physical-optimizer",
  "sail-physical-plan",
  "sail-python-udf",
  "sail-system-store",

@@ -34,6 +34,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     ReplaceChildrenOptions,
 };
+use sail_physical_optimizer::sail_statistics_registry;
 use sail_physical_plan::join_filter::{
     JoinFilterExec, JoinFilterSummaryExec, JoinFilterValueLimits,
 };
@@ -46,12 +47,12 @@ use crate::job_graph::JoinFilterOptions;
 /// build keys reads the stage that shuffles the build input for the join.
 ///
 /// Each join is judged on the plan before any join filter is added, since the operators that
-/// this adds have no statistics.
+/// this adds have no statistics, and by the statistics that Sail plans joins with.
 pub(super) fn plan_join_filters(
     plan: Arc<dyn ExecutionPlan>,
     options: &JoinFilterOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let statistics = StatisticsContext::new();
+    let statistics = StatisticsContext::new_with_registry(sail_statistics_registry());
     let mut id = 0;
     plan.transform_down(|plan| {
         let Some(rewritten) = add_join_filter(&plan, options, &statistics, id)? else {
@@ -850,6 +851,86 @@ mod tests {
                 "{join_type}"
             );
         }
+    }
+
+    /// Statistics of `rows` rows of `k` and `v`, whose keys span 1 to `max_key`.
+    fn statistics_exec(rows: usize, max_key: i64) -> Arc<dyn ExecutionPlan> {
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::physical_plan::test::exec::StatisticsExec;
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let column = |max: i64| ColumnStatistics {
+            min_value: Precision::Inexact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Inexact(ScalarValue::Int64(Some(max))),
+            byte_size: Precision::Inexact(rows * 8),
+            ..ColumnStatistics::new_unknown()
+        };
+        let statistics = Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Inexact(rows * 16),
+            column_statistics: vec![column(max_key), column(9)],
+        };
+        Arc::new(StatisticsExec::new(statistics, schema))
+    }
+
+    #[test]
+    fn a_semi_join_over_a_selective_inner_join_is_a_small_build() {
+        // 100 dimension rows join 10,000,000 fact rows whose keys span 1,000,000 values, so
+        // the inner join keeps about 1,000 rows, of which a semi join keeps 100. The semi join
+        // sums the byte sizes of its columns, which the join statistics of Sail scale to the
+        // rows of the inner join.
+        let on = |left: &Arc<dyn ExecutionPlan>, right: &Arc<dyn ExecutionPlan>| {
+            vec![(key_of(left, "k"), key_of(right, "k"))]
+        };
+        let collected = |build: Arc<dyn ExecutionPlan>,
+                         probe: Arc<dyn ExecutionPlan>,
+                         join_type: JoinType,
+                         projection: Option<Vec<usize>>| {
+            let on = on(&build, &probe);
+            Arc::new(
+                HashJoinExec::try_new(
+                    build,
+                    probe,
+                    on,
+                    None,
+                    &join_type,
+                    projection,
+                    PartitionMode::CollectLeft,
+                    NullEquality::NullEqualsNothing,
+                    false,
+                )
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let inner = collected(
+            statistics_exec(100, 1_000_000),
+            statistics_exec(10_000_000, 1_000_000),
+            JoinType::Inner,
+            Some(vec![0, 3]),
+        );
+        let semi = collected(
+            inner,
+            statistics_exec(100, 1_000_000),
+            JoinType::LeftSemi,
+            None,
+        );
+        let plan = hash_join(
+            hashed(semi),
+            hashed(statistics_exec(100_000_000, 1_000_000)),
+            "k",
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        );
+        let options = JoinFilterOptions {
+            max_build_rows: 100_000,
+            ..join_filter_options()
+        };
+        let plan = plan_join_filters(plan, &options).unwrap();
+        assert!(plan.exists(|node| Ok(node.is::<JoinFilterExec>())).unwrap());
     }
 
     #[test]
