@@ -10,6 +10,7 @@ pub mod grouping_set_expand;
 pub mod guarded_boolean;
 pub mod hash_join_fallback;
 pub mod identity_generate;
+pub mod join_filter;
 pub mod key_distribution;
 pub mod lake_procedure;
 pub mod map_partitions;

@@ -392,6 +392,7 @@ mod tests {
                     initial_stream_window_size: None,
                     initial_connection_window_size: None,
                 },
+                join_filter: None,
             },
         )?;
         let descriptor = JobDescriptor::try_new(graph, JobState::Draining, ctx.task_ctx())?;

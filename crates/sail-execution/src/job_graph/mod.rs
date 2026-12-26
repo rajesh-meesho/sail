@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod join_filter;
 mod planner;
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use sail_physical_plan::barrier::BarrierExec;
+use sail_physical_plan::join_filter::JoinFilterExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::plan::StageInputExec;
@@ -26,6 +28,25 @@ use crate::shuffle::ShuffleBackendKind;
 #[derive(Debug, Clone)]
 pub struct JobGraphOptions {
     pub shuffle_backend: ShuffleBackendKind,
+    /// The filters that partitioned hash joins apply to their probe input, if any.
+    pub join_filter: Option<JoinFilterOptions>,
+}
+
+/// The limits of the filters that partitioned hash joins apply to their probe input, from a
+/// summary of their build keys (see [`sail_physical_plan::join_filter`]).
+#[derive(Debug, Clone, Copy)]
+pub struct JoinFilterOptions {
+    /// The most rows that the build input may have by its statistics, and the distinct keys
+    /// that the Bloom filter of the build keys is sized for, up to a fixed limit.
+    pub max_build_rows: usize,
+    /// The most bytes that the build input may have by its statistics.
+    pub max_build_bytes: usize,
+    /// The most distinct values of a build key that the filter lists. A key with more values
+    /// is filtered by its bounds and the Bloom filter.
+    pub max_values: usize,
+    /// The longest time that a probe task waits for the summary before it reads a file scan
+    /// that the filter reaches. Other probe tasks read their input at once.
+    pub max_scan_wait: std::time::Duration,
 }
 
 /// A job graph represents a distributed execution plan for a job.
@@ -447,7 +468,9 @@ impl JobGraph {
 /// A hash join reads its build side to the end, and drops it, before its probe
 /// side. The joins that collect one side read that side first, and it is broadcast.
 /// A union reads one input in each task, an interleave takes the data of all its
-/// inputs as it comes, and a barrier runs its inputs to the end one by one.
+/// inputs as it comes, and a barrier runs its inputs to the end one by one. A join
+/// filter waits for its summary for a limited time, then takes the data of its input
+/// as it comes while it reads the summary, and drops its input when no row can match.
 /// Among others, a sort-merge join is not listed: it decides by the data which
 /// input it reads next.
 fn reads_inputs_in_fixed_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -459,7 +482,8 @@ fn reads_inputs_in_fixed_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<UnionExec>()
         || plan.is::<InterleaveExec>()
         || plan.is::<ScalarSubqueryExec>()
-        || plan.is::<BarrierExec>();
+        || plan.is::<BarrierExec>()
+        || plan.is::<JoinFilterExec>();
     (children.len() < 2 || known) && children.into_iter().all(reads_inputs_in_fixed_order)
 }
 

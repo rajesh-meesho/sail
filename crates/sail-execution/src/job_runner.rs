@@ -24,17 +24,24 @@ use sail_telemetry::{TracingExecOptions, trace_execution_plan};
 use tokio::sync::oneshot;
 
 use crate::driver::{DriverActor, DriverComponents, DriverHandle, DriverMessage, DriverOptions};
-use crate::job_graph::{JobGraph, JobGraphOptions};
+use crate::job_graph::{JobGraph, JobGraphOptions, JoinFilterOptions};
 use crate::shuffle::ShuffleBackendKind;
 
 fn explain_job_graph(
     plan: Arc<dyn ExecutionPlan>,
     shuffle_backend: ShuffleBackendKind,
+    join_filter: Option<JoinFilterOptions>,
 ) -> Result<String> {
     let (plan, _cleanups) = extract_access_cleanups(plan)?;
-    JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })
-        .map(|graph| graph.to_string())
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    JobGraph::try_new(
+        plan,
+        JobGraphOptions {
+            shuffle_backend,
+            join_filter,
+        },
+    )
+    .map(|graph| graph.to_string())
+    .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 pub struct LocalJobRunner {
@@ -70,6 +77,7 @@ impl JobRunner for LocalJobRunner {
                 initial_stream_window_size: None,
                 initial_connection_window_size: None,
             },
+            None,
         )
     }
 
@@ -168,6 +176,7 @@ pub(crate) fn constrain_job_context(context: Arc<TaskContext>) -> Arc<TaskContex
 pub struct ClusterJobRunner {
     driver: DriverHandle,
     shuffle_backend: ShuffleBackendKind,
+    join_filter: Option<JoinFilterOptions>,
 }
 
 impl ClusterJobRunner {
@@ -177,6 +186,7 @@ impl ClusterJobRunner {
         components: DriverComponents,
     ) -> Self {
         let shuffle_backend = options.shuffle_backend.clone();
+        let join_filter = options.join_filter;
         let vended_object_stores = Arc::new(OnceLock::new());
         let driver = DriverHandle::new(
             system.spawn::<DriverActor>((options, components, Arc::clone(&vended_object_stores))),
@@ -185,6 +195,7 @@ impl ClusterJobRunner {
         Self {
             driver,
             shuffle_backend,
+            join_filter,
         }
     }
 
@@ -196,7 +207,7 @@ impl ClusterJobRunner {
 #[tonic::async_trait]
 impl JobRunner for ClusterJobRunner {
     fn explain(&self, plan: Arc<dyn ExecutionPlan>) -> Result<String> {
-        explain_job_graph(plan, self.shuffle_backend.clone())
+        explain_job_graph(plan, self.shuffle_backend.clone(), self.join_filter)
     }
 
     /// Executes a plan on the cluster. This is where the cool stuff happens.

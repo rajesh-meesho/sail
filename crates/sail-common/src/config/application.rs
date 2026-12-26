@@ -233,6 +233,17 @@ pub struct ClusterConfig {
     pub task_max_attempts: usize,
     pub rpc_retry_strategy: RetryStrategy,
     pub shuffle_backend: ShuffleBackend,
+    pub join_filter: JoinFilterConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinFilterConfig {
+    pub enabled: bool,
+    pub max_build_rows: usize,
+    pub max_build_bytes: usize,
+    pub max_values: usize,
+    pub max_scan_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

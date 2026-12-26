@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Filters on the probe input of the partitioned hash joins of a job, from a summary of the
+//! build keys (see [`sail_physical_plan::join_filter`]).
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, NullEquality, Result, internal_err};
+use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, IsNotNullExpr};
+use datafusion::physical_expr::projection::update_expr;
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
+};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase,
+};
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    ReplaceChildrenOptions,
+};
+use sail_physical_plan::join_filter::{
+    JoinFilterExec, JoinFilterSummaryExec, JoinFilterValueLimits,
+};
+
+use super::planner::contains_file_scan;
+use crate::job_graph::JoinFilterOptions;
+
+/// Adds a [`JoinFilterExec`] to the probe input of each partitioned hash join whose build
+/// input is small and drops rows, below the exchanges of the probe input. The summary of the
+/// build keys reads the stage that shuffles the build input for the join.
+///
+/// Each join is judged on the plan before any join filter is added, since the operators that
+/// this adds have no statistics.
+pub(super) fn plan_join_filters(
+    plan: Arc<dyn ExecutionPlan>,
+    options: &JoinFilterOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let statistics = StatisticsContext::new();
+    let mut id = 0;
+    plan.transform_down(|plan| {
+        let Some(rewritten) = add_join_filter(&plan, options, &statistics, id)? else {
+            return Ok(Transformed::no(plan));
+        };
+        id += 1;
+        Ok(Transformed::yes(rewritten))
+    })
+    .data()
+}
+
+fn add_join_filter(
+    plan: &Arc<dyn ExecutionPlan>,
+    options: &JoinFilterOptions,
+    statistics: &StatisticsContext,
+    id: usize,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return Ok(None);
+    };
+    // The join must not output probe rows without a match, and null keys must not match.
+    let drops_unmatched_probe_rows = matches!(
+        join.join_type(),
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::LeftMark
+            | JoinType::RightSemi
+    );
+    if *join.partition_mode() != PartitionMode::Partitioned
+        || !drops_unmatched_probe_rows
+        || join.null_equality() != NullEquality::NullEqualsNothing
+        || join.null_aware
+    {
+        return Ok(None);
+    }
+    let (build_schema, probe_schema) = (join.left().schema(), join.right().schema());
+    for (left, right) in join.on() {
+        let data_type = left.data_type(&build_schema)?;
+        if !is_join_filter_key_type(&data_type) || right.data_type(&probe_schema)? != data_type {
+            return Ok(None);
+        }
+    }
+    let (build_keys, probe_keys): (Vec<_>, Vec<_>) = join
+        .on()
+        .iter()
+        .map(|(left, right)| (Arc::clone(left), Arc::clone(right)))
+        .unzip();
+    // The summary reads the rows that the build input shuffles, whose keys include the keys
+    // of the build rows.
+    let Some((shuffle, build_keys)) = find_build_shuffle(join.left(), build_keys)? else {
+        return Ok(None);
+    };
+    let Some(shuffle_input) = shuffle
+        .downcast_ref::<RepartitionExec>()
+        .map(|repartition| repartition.input())
+    else {
+        return internal_err!("the build input of a join filter must be shuffled");
+    };
+    let build_schema = shuffle.schema();
+    let build_statistics = statistics.compute(shuffle.as_ref(), &StatisticsArgs::new())?;
+    let Some(&rows) = build_statistics.num_rows.get_value() else {
+        return Ok(None);
+    };
+    let bytes = match build_statistics.total_byte_size.get_value() {
+        Some(&bytes) => bytes,
+        None => estimated_bytes(rows, &build_schema),
+    };
+    if rows > options.max_build_rows
+        || bytes > options.max_build_bytes
+        || !drops_rows(shuffle_input)?
+    {
+        return Ok(None);
+    }
+    // The probe input must be much larger than the build input, or scan files when its size
+    // is unknown, since each of its tasks waits for the whole build input.
+    let probe_rows = statistics
+        .compute(join.right().as_ref(), &StatisticsArgs::new())?
+        .num_rows;
+    let large_probe = match probe_rows.get_value() {
+        Some(&probe_rows) => probe_rows >= rows.saturating_mul(10),
+        None => contains_file_scan(join.right())?,
+    };
+    if !large_probe {
+        return Ok(None);
+    }
+    let stage = Arc::new(OnceLock::new());
+    let reference = Arc::new(JoinFilterBuildRefExec::new(
+        id,
+        &shuffle,
+        Arc::clone(&stage),
+    ));
+    // Every probe task receives the summary, so its lists stay short, and its Bloom filter is
+    // sized for the largest build input that gets a join filter.
+    let summary = Arc::new(JoinFilterSummaryExec::try_new(
+        reference,
+        build_keys,
+        JoinFilterValueLimits {
+            max_values: options.max_values,
+            max_bytes: MAX_VALUE_BYTES,
+            bloom_values: options.max_build_rows.min(MAX_BLOOM_VALUES),
+        },
+    )?) as Arc<dyn ExecutionPlan>;
+    let Some(probe) = place_join_filter(
+        join.right(),
+        probe_keys,
+        false,
+        &summary,
+        options.max_scan_wait,
+    )?
+    else {
+        return Ok(None);
+    };
+    // The marker holds the repartitioning, so that the stage it records shuffles the rows that
+    // the summary reads.
+    let marker = Arc::new(JoinFilterBuildExec {
+        id,
+        input: Arc::clone(&shuffle),
+        stage,
+    });
+    let build = replace_node(join.left(), &shuffle, marker)?;
+    Ok(Some(replace_children(plan, vec![build, probe])?))
+}
+
+/// The plan with `node`, which lies on its path of single inputs, replaced.
+fn replace_node(
+    plan: &Arc<dyn ExecutionPlan>,
+    node: &Arc<dyn ExecutionPlan>,
+    replacement: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if std::ptr::addr_eq(Arc::as_ptr(plan), Arc::as_ptr(node)) {
+        return Ok(replacement);
+    }
+    let [child] = plan.children()[..] else {
+        return internal_err!("the build input of a join filter must have one input");
+    };
+    let child = replace_node(child, node, replacement)?;
+    replace_children(plan, vec![child])
+}
+
+/// A repartitioning of build rows, and the build keys over its output.
+type BuildShuffle = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn PhysicalExpr>>);
+
+/// The hash repartitioning that the build input of a join reads, with the build keys over its
+/// output, or none.
+fn find_build_shuffle(
+    plan: &Arc<dyn ExecutionPlan>,
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+) -> Result<Option<BuildShuffle>> {
+    let Some(repartition) = plan.downcast_ref::<RepartitionExec>() else {
+        return Ok(None);
+    };
+    let hashed = matches!(repartition.partitioning(), Partitioning::Hash(..));
+    Ok(hashed.then(|| (Arc::clone(plan), keys)))
+}
+
+/// The keys over the input of a filter, for keys that are columns of its output.
+fn keys_below_filter(
+    filter: &FilterExec,
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
+    let Some(projection) = filter.projection() else {
+        return Ok(keys);
+    };
+    let schema = filter.input().schema();
+    keys.iter()
+        .map(|key| {
+            let Some(column) = key.downcast_ref::<Column>() else {
+                return internal_err!("a join filter key must be a column: {key}");
+            };
+            let Some(&index) = projection.get(column.index()) else {
+                return internal_err!("a join filter key is not in the projection");
+            };
+            Ok(Arc::new(Column::new(schema.field(index).name(), index)) as Arc<dyn PhysicalExpr>)
+        })
+        .collect()
+}
+
+/// The key types whose bounds and values the summary keeps, and which compare as Spark
+/// compares them. Floating-point keys are not supported, since joins treat NaN and signed
+/// zeros apart from their order.
+fn is_join_filter_key_type(data_type: &DataType) -> bool {
+    data_type.is_integer()
+        || data_type.is_decimal()
+        || data_type.is_string()
+        || data_type.is_binary()
+        || matches!(
+            data_type,
+            DataType::Date32
+                | DataType::Date64
+                | DataType::Timestamp(_, _)
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+        )
+}
+
+/// The most bytes of the distinct values of a build key that a summary lists.
+const MAX_VALUE_BYTES: usize = 1 << 20;
+
+/// The most distinct keys that a Bloom filter is sized for, which keeps the filter that every
+/// probe task receives within a few MiB.
+const MAX_BLOOM_VALUES: usize = 4_000_000;
+
+/// The width assumed for a value of a type without a fixed width.
+const VARIABLE_WIDTH: usize = 32;
+
+/// The size of the rows, for statistics without one.
+fn estimated_bytes(rows: usize, schema: &Schema) -> usize {
+    let width = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            field
+                .data_type()
+                .primitive_width()
+                .unwrap_or(VARIABLE_WIDTH)
+        })
+        .sum::<usize>();
+    rows.saturating_mul(width)
+}
+
+/// Whether the plan drops rows of its inputs by a predicate, a join or a limit, so that its
+/// keys may cover a small part of their domain. A group-by keeps every key, and so does a
+/// predicate that only drops null keys.
+fn drops_rows(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    plan.exists(|node| {
+        let predicate = match node.downcast_ref::<FilterExec>() {
+            Some(filter) => Some(Arc::clone(filter.predicate())),
+            None => scan_predicate(node),
+        };
+        Ok(
+            predicate.is_some_and(|predicate| selects_values(&predicate))
+                || node.is::<HashJoinExec>()
+                || node.fetch().is_some(),
+        )
+    })
+}
+
+/// The predicate that a file scan evaluates when the filter is pushed into it.
+fn scan_predicate(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn PhysicalExpr>> {
+    plan.downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+        .and_then(|config| config.file_source().filter())
+}
+
+/// Whether the predicate has a conjunct that the query states and that does more than drop
+/// the nulls of a column.
+fn selects_values(predicate: &Arc<dyn PhysicalExpr>) -> bool {
+    split_conjunction(predicate).iter().any(|conjunct| {
+        let drops_nulls = conjunct
+            .downcast_ref::<IsNotNullExpr>()
+            .is_some_and(|expr| expr.arg().downcast_ref::<Column>().is_some());
+        !drops_nulls
+            && conjunct
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .is_none()
+    })
+}
+
+fn columns(keys: &[Arc<dyn PhysicalExpr>]) -> bool {
+    keys.iter()
+        .all(|key| key.downcast_ref::<Column>().is_some())
+}
+
+/// The probe input with a [`JoinFilterExec`] at the lowest point that the keys reach through
+/// exchanges, projections and filters, or none when no exchange lies above that point.
+///
+/// The walk stops at a limit, since rows dropped below it would let other rows through, and
+/// at a volatile expression, whose values depend on the rows before. It passes a filter only
+/// when every key is a column, so that the join filter evaluates no expression on rows that
+/// the filter drops.
+///
+/// A task waits for the summary up to `max_scan_wait` when the join filter reaches a file
+/// scan, so that the scan can skip files and row groups. Otherwise it reads its input at once,
+/// alongside the build input, and filters the rows that come after the summary.
+fn place_join_filter(
+    plan: &Arc<dyn ExecutionPlan>,
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    exchange: bool,
+    summary: &Arc<dyn ExecutionPlan>,
+    max_scan_wait: Duration,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let below = |child: &Arc<dyn ExecutionPlan>, keys, exchange| {
+        place_join_filter(child, keys, exchange, summary, max_scan_wait)?
+            .map(|child| replace_children(plan, vec![child]))
+            .transpose()
+    };
+    if plan.fetch().is_none() {
+        if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
+            return below(repartition.input(), keys, true);
+        }
+        if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+            return below(cooperative.input(), keys, exchange);
+        }
+        if let Some(filter) = plan.downcast_ref::<FilterExec>()
+            && columns(&keys)
+            && !is_volatile(filter.predicate())
+        {
+            let keys = keys_below_filter(filter, keys)?;
+            return below(filter.input(), keys, exchange);
+        }
+        if let Some(projection) = plan.downcast_ref::<ProjectionExec>()
+            && !projection.expr().iter().any(|expr| is_volatile(&expr.expr))
+        {
+            let mapped = keys
+                .iter()
+                .map(|key| update_expr(key, projection.expr(), true))
+                .collect::<Result<Option<Vec<_>>>>()?;
+            if let Some(mapped) = mapped
+                && columns(&mapped)
+            {
+                return below(projection.input(), mapped, exchange);
+            }
+        }
+    }
+    if !exchange {
+        return Ok(None);
+    }
+    let join_filter = JoinFilterExec::try_new(Arc::clone(plan), Arc::clone(summary), keys)?;
+    let Some(input) = push_filter_into_scan(plan, join_filter.filter(), join_filter.keys())? else {
+        return Ok(Some(Arc::new(join_filter.with_max_wait(Duration::ZERO))));
+    };
+    Ok(Some(Arc::new(
+        JoinFilterExec::try_new_with_filter(
+            input,
+            Arc::clone(summary),
+            join_filter.keys().to_vec(),
+            Arc::clone(join_filter.filter()),
+        )?
+        .with_max_wait(max_scan_wait),
+    )))
+}
+
+fn replace_children(
+    plan: &Arc<dyn ExecutionPlan>,
+    children: Vec<Arc<dyn ExecutionPlan>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Arc::clone(plan).replace_children(
+        children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
+/// The file scan with the dynamic filter of a join filter, which it uses to skip files and
+/// row groups, or none for other plans. The scan gets the filter only when it has no limit
+/// and reads each key from its files as is, so that the filter evaluates no expression on
+/// rows that the scan predicate drops.
+fn push_filter_into_scan(
+    plan: &Arc<dyn ExecutionPlan>,
+    filter: &Arc<dyn PhysicalExpr>,
+    keys: &[Arc<dyn PhysicalExpr>],
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(config) = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+    else {
+        return Ok(None);
+    };
+    let projection = config.file_source().projection();
+    let read_as_is = keys.iter().all(|key| {
+        key.downcast_ref::<Column>().is_some_and(|column| {
+            projection.is_none_or(|projection| {
+                projection
+                    .iter()
+                    .nth(column.index())
+                    .is_some_and(|expr| expr.expr.downcast_ref::<Column>().is_some())
+            })
+        })
+    });
+    if plan.fetch().is_some() || !read_as_is {
+        return Ok(None);
+    }
+    let result = plan.handle_child_pushdown_result(
+        FilterPushdownPhase::Post,
+        ChildPushdownResult {
+            parent_filters: vec![ChildFilterPushdownResult {
+                filter: Arc::clone(filter),
+                child_results: vec![],
+            }],
+            self_filters: vec![],
+        },
+        &ConfigOptions::default(),
+    )?;
+    Ok(result.updated_node)
+}
+
+/// The repartitioning that the build input of a partitioned join with a join filter reads.
+/// The job graph planner plans its input in its place, and records the stage of that
+/// repartitioning for [`JoinFilterBuildRefExec`]. It never runs.
+#[derive(Debug)]
+pub(super) struct JoinFilterBuildExec {
+    pub(super) id: usize,
+    pub(super) input: Arc<dyn ExecutionPlan>,
+    /// The stage that shuffles the input, once planned.
+    pub(super) stage: Arc<OnceLock<usize>>,
+}
+
+impl DisplayAs for JoinFilterBuildExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "JoinFilterBuildExec: id={}", self.id)
+    }
+}
+
+impl ExecutionPlan for JoinFilterBuildExec {
+    fn name(&self) -> &'static str {
+        "JoinFilterBuildExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    #[expect(deprecated)]
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.with_new_children(children)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!("{} requires exactly one child", self.name());
+        };
+        Ok(Arc::new(Self {
+            id: self.id,
+            input: Arc::clone(input),
+            stage: Arc::clone(&self.stage),
+        }))
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        internal_err!("{} runs only as a stage of a job", self.name())
+    }
+}
+
+/// All the rows of the stage that its [`JoinFilterBuildExec`] records. The job graph planner
+/// replaces it with an input of that stage, so it never runs.
+#[derive(Debug)]
+pub(super) struct JoinFilterBuildRefExec {
+    pub(super) id: usize,
+    /// The stage that [`JoinFilterBuildExec`] records.
+    pub(super) stage: Arc<OnceLock<usize>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl JoinFilterBuildRefExec {
+    fn new(id: usize, build: &Arc<dyn ExecutionPlan>, stage: Arc<OnceLock<usize>>) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(build.schema()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            id,
+            stage,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for JoinFilterBuildRefExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "JoinFilterBuildRefExec: id={}", self.id)
+    }
+}
+
+impl ExecutionPlan for JoinFilterBuildRefExec {
+    fn name(&self) -> &'static str {
+        "JoinFilterBuildRefExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    #[expect(deprecated)]
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.with_new_children(children)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return internal_err!("{} has no children", self.name());
+        }
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        internal_err!("{} runs only as an input of a job stage", self.name())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::arrow::datatypes::{Field, SchemaRef};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::{binary, col, lit};
+    use datafusion::physical_plan::filter::FilterExecBuilder;
+    use datafusion::physical_plan::projection::ProjectionExpr;
+
+    use super::*;
+    use crate::job_graph::{InputMode, JobGraph, JobGraphOptions, Stage};
+    use crate::shuffle::{ShuffleBackendKind, ShuffleCompression};
+
+    fn options() -> JobGraphOptions {
+        JobGraphOptions {
+            shuffle_backend: ShuffleBackendKind::Flight {
+                compression: ShuffleCompression::None,
+                connection_count: std::num::NonZeroUsize::MIN,
+                initial_stream_window_size: None,
+                initial_connection_window_size: None,
+            },
+            join_filter: Some(join_filter_options()),
+        }
+    }
+
+    fn join_filter_options() -> JoinFilterOptions {
+        JoinFilterOptions {
+            max_build_rows: 1000,
+            max_build_bytes: 1 << 20,
+            max_values: 150,
+            max_scan_wait: Duration::from_secs(1),
+        }
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]))
+    }
+
+    fn rows(n: i64) -> Arc<dyn ExecutionPlan> {
+        let batch = |range: std::ops::Range<i64>| {
+            RecordBatch::try_new(
+                schema(),
+                vec![Arc::new(Int64Array::from_iter_values(range))],
+            )
+            .unwrap()
+        };
+        MemorySourceConfig::try_new_exec(
+            &[vec![batch(0..n / 2)], vec![batch(n / 2..n)]],
+            schema(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Rows with a column `a` and the key `k`.
+    fn two_columns(n: i64) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(Int64Array::from_iter_values(0..n)),
+            ],
+        )
+        .unwrap();
+        MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    fn key_of(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Arc<dyn PhysicalExpr> {
+        col(name, &plan.schema()).unwrap()
+    }
+
+    fn hashed_on(plan: Arc<dyn ExecutionPlan>, key: &str) -> Arc<dyn ExecutionPlan> {
+        let key = key_of(&plan, key);
+        Arc::new(RepartitionExec::try_new(plan, Partitioning::Hash(vec![key], 4)).unwrap())
+    }
+
+    fn hashed(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        hashed_on(plan, "k")
+    }
+
+    fn less_than(plan: &Arc<dyn ExecutionPlan>, name: &str, value: i64) -> Arc<dyn PhysicalExpr> {
+        binary(key_of(plan, name), Operator::Lt, lit(value), &plan.schema()).unwrap()
+    }
+
+    fn filtered_build() -> Arc<dyn ExecutionPlan> {
+        let build = rows(100);
+        Arc::new(FilterExec::try_new(less_than(&build, "k", 10), build).unwrap())
+    }
+
+    fn hash_join(
+        build: Arc<dyn ExecutionPlan>,
+        probe: Arc<dyn ExecutionPlan>,
+        probe_key: &str,
+        join_type: JoinType,
+        null_equality: NullEquality,
+    ) -> Arc<dyn ExecutionPlan> {
+        let on = vec![(key_of(&build, "k"), key_of(&probe, probe_key))];
+        Arc::new(
+            HashJoinExec::try_new(
+                build,
+                probe,
+                on,
+                None,
+                &join_type,
+                None,
+                PartitionMode::Partitioned,
+                null_equality,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn join(
+        join_type: JoinType,
+        null_equality: NullEquality,
+        filtered: bool,
+    ) -> Arc<dyn ExecutionPlan> {
+        let build = if filtered {
+            filtered_build()
+        } else {
+            rows(100)
+        };
+        hash_join(
+            hashed(build),
+            hashed(rows(2000)),
+            "k",
+            join_type,
+            null_equality,
+        )
+    }
+
+    /// The probe input of a filtered build joined on `key`.
+    fn probe_join(probe: Arc<dyn ExecutionPlan>, key: &str) -> Arc<dyn ExecutionPlan> {
+        hash_join(
+            hashed(filtered_build()),
+            probe,
+            key,
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )
+    }
+
+    fn join_filters(plan: Arc<dyn ExecutionPlan>) -> Vec<(Arc<dyn ExecutionPlan>, String)> {
+        let plan = plan_join_filters(plan, &join_filter_options()).unwrap();
+        let mut found = vec![];
+        plan.apply(|node| {
+            if let Some(join_filter) = node.downcast_ref::<JoinFilterExec>() {
+                let keys = join_filter.keys().iter().map(|k| k.to_string());
+                found.push((
+                    Arc::clone(join_filter.input()),
+                    keys.collect::<Vec<_>>().join(", "),
+                ));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found
+    }
+
+    fn only_join_filter(plan: Arc<dyn ExecutionPlan>) -> (Arc<dyn ExecutionPlan>, String) {
+        let mut found = join_filters(plan);
+        assert_eq!(found.len(), 1);
+        found.pop().unwrap()
+    }
+
+    fn stages_with<T: ExecutionPlan>(graph: &JobGraph) -> Vec<usize> {
+        graph
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| stage.plan.exists(|node| Ok(node.is::<T>())).unwrap())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn only(values: Vec<usize>) -> usize {
+        assert_eq!(values.len(), 1, "{values:?}");
+        values.first().copied().unwrap()
+    }
+
+    fn input_of(stage: &Stage, mode: fn(&InputMode) -> bool) -> Vec<usize> {
+        stage
+            .inputs
+            .iter()
+            .filter(|input| mode(&input.mode))
+            .map(|input| input.stage)
+            .collect()
+    }
+
+    #[test]
+    fn joins_that_drop_unmatched_probe_rows_filter_their_probe_input() {
+        for (join_type, filtered) in [
+            (JoinType::Inner, true),
+            (JoinType::Left, true),
+            (JoinType::LeftSemi, true),
+            (JoinType::LeftAnti, true),
+            (JoinType::LeftMark, true),
+            (JoinType::RightSemi, true),
+            (JoinType::Right, false),
+            (JoinType::Full, false),
+            (JoinType::RightAnti, false),
+            (JoinType::RightMark, false),
+        ] {
+            let plan = join(join_type, NullEquality::NullEqualsNothing, true);
+            let graph = JobGraph::try_new(plan, options()).unwrap();
+            assert_eq!(
+                stages_with::<JoinFilterExec>(&graph).len(),
+                usize::from(filtered),
+                "{join_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn joins_without_a_small_filtered_build_do_not_filter_their_probe_input() {
+        let plans = [
+            join(JoinType::Inner, NullEquality::NullEqualsNull, true),
+            join(JoinType::Inner, NullEquality::NullEqualsNothing, false),
+        ];
+        for plan in plans {
+            let graph = JobGraph::try_new(plan, options()).unwrap();
+            assert!(stages_with::<JoinFilterExec>(&graph).is_empty());
+        }
+        let mut options = options();
+        options.join_filter = None;
+        let graph = JobGraph::try_new(
+            join(JoinType::Inner, NullEquality::NullEqualsNothing, true),
+            options,
+        )
+        .unwrap();
+        assert!(stages_with::<JoinFilterExec>(&graph).is_empty());
+    }
+
+    #[test]
+    fn the_summary_reads_the_build_shuffle_and_the_probe_reads_the_summary() {
+        let plan = join(JoinType::Inner, NullEquality::NullEqualsNothing, true);
+        let graph = JobGraph::try_new(plan, options()).unwrap();
+        let summary = only(stages_with::<JoinFilterSummaryExec>(&graph));
+        let probe = only(stages_with::<JoinFilterExec>(&graph));
+        let join = only(stages_with::<HashJoinExec>(&graph));
+        let build = only(input_of(&graph.stages[summary], |mode| {
+            matches!(mode, InputMode::Merge)
+        }));
+        assert_eq!(graph.stages[summary].inputs.len(), 1);
+        assert!(
+            input_of(&graph.stages[probe], |mode| matches!(
+                mode,
+                InputMode::Broadcast
+            ))
+            .contains(&summary)
+        );
+        let shuffled = input_of(&graph.stages[join], |mode| {
+            matches!(mode, InputMode::Shuffle)
+        });
+        assert!(
+            shuffled.contains(&build) && shuffled.contains(&probe),
+            "{shuffled:?}"
+        );
+        // The probe scan is in the probe stage, below the join filter.
+        assert!(
+            graph.stages[probe]
+                .plan
+                .exists(|node| Ok(node.is::<DataSourceExec>()))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn the_filter_maps_its_keys_through_projections() {
+        // A filter that projects its input.
+        let input = two_columns(2000);
+        let filter = FilterExecBuilder::new(less_than(&input, "a", 5000), input)
+            .apply_projection(Some(vec![1]))
+            .unwrap()
+            .build()
+            .unwrap();
+        let (input, keys) = only_join_filter(probe_join(hashed(Arc::new(filter)), "k"));
+        assert!(input.is::<DataSourceExec>());
+        assert_eq!(keys, "k@1");
+        // A projection that renames the key.
+        let input = two_columns(2000);
+        let key = key_of(&input, "k");
+        let projection = ProjectionExec::try_new(vec![ProjectionExpr::new(key, "x")], input);
+        let (input, keys) = only_join_filter(probe_join(
+            hashed_on(Arc::new(projection.unwrap()), "x"),
+            "x",
+        ));
+        assert!(input.is::<DataSourceExec>());
+        assert_eq!(keys, "k@1");
+    }
+
+    #[test]
+    fn the_filter_stops_above_a_computed_key_a_limit_and_a_volatile_expression() {
+        let input = two_columns(2000);
+        let schema = input.schema();
+        let computed = binary(key_of(&input, "k"), Operator::Plus, lit(1i64), &schema).unwrap();
+        let projection = ProjectionExec::try_new(vec![ProjectionExpr::new(computed, "x")], input);
+        let (input, keys) = only_join_filter(probe_join(
+            hashed_on(Arc::new(projection.unwrap()), "x"),
+            "x",
+        ));
+        assert!(input.is::<ProjectionExec>());
+        assert_eq!(keys, "x@0");
+
+        let input = rows(2000);
+        let limited = FilterExec::try_new(less_than(&input, "k", 5000), input)
+            .unwrap()
+            .with_fetch(Some(500))
+            .unwrap();
+        let (input, _) = only_join_filter(probe_join(hashed(limited), "k"));
+        assert!(input.is::<FilterExec>() && input.fetch() == Some(500));
+
+        let input = rows(2000);
+        let random = Arc::new(
+            ScalarFunctionExpr::try_new(
+                datafusion::functions::math::random(),
+                vec![],
+                &input.schema(),
+                Arc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        );
+        let projection = ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(key_of(&input, "k"), "k"),
+                ProjectionExpr::new(random, "r"),
+            ],
+            input,
+        );
+        let (input, _) = only_join_filter(probe_join(hashed(Arc::new(projection.unwrap())), "k"));
+        assert!(input.is::<ProjectionExec>());
+    }
+
+    #[test]
+    fn the_filter_needs_an_exchange_and_a_small_build_that_drops_rows() {
+        assert!(join_filters(probe_join(rows(2000), "k")).is_empty());
+        // A build that only drops null keys keeps every key.
+        let build = rows(100);
+        let not_null = Arc::new(IsNotNullExpr::new(key_of(&build, "k")));
+        let build = Arc::new(FilterExec::try_new(not_null, build).unwrap());
+        let plan = hash_join(
+            hashed(build),
+            hashed(rows(2000)),
+            "k",
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        );
+        assert!(join_filters(plan).is_empty());
+        let mut options = join_filter_options();
+        options.max_build_rows = 10;
+        let plan = join(JoinType::Inner, NullEquality::NullEqualsNothing, true);
+        let plan = plan_join_filters(plan, &options).unwrap();
+        assert!(!plan.exists(|node| Ok(node.is::<JoinFilterExec>())).unwrap());
+    }
+
+    #[test]
+    fn a_join_whose_build_holds_a_filtered_join_filters_its_probe_input_too() {
+        let inner = hash_join(
+            hashed(filtered_build()),
+            hashed(rows(2000)),
+            "k",
+            JoinType::LeftSemi,
+            NullEquality::NullEqualsNothing,
+        );
+        let plan = hash_join(
+            hashed(inner),
+            hashed(rows(2000)),
+            "k",
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        );
+        assert_eq!(join_filters(plan).len(), 2);
+    }
+}

@@ -348,6 +348,7 @@ mod tests {
                     max_file_size: 1,
                     compression: ShuffleCompression::None,
                 },
+                join_filter: None,
             },
         )
         .unwrap();
@@ -428,6 +429,7 @@ mod tests {
                         initial_stream_window_size: None,
                         initial_connection_window_size: None,
                     },
+                    join_filter: None,
                 },
             )
             .unwrap();

@@ -365,6 +365,9 @@ use sail_physical_plan::first_row_per_key::{FirstRowMode, FirstRowPerKeyExec};
 use sail_physical_plan::grouping_set_expand::GroupingSetExpandExec;
 use sail_physical_plan::guarded_boolean::{GuardedBooleanExpr, GuardedConjunctExpr};
 use sail_physical_plan::hash_join_fallback::{HashJoinFallbackExec, HashJoinFallbackInputExec};
+use sail_physical_plan::join_filter::{
+    JoinFilterExec, JoinFilterSummaryExec, JoinFilterValueLimits,
+};
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::map_partitions::MapPartitionsExec;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
@@ -2100,6 +2103,78 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 Ok(Arc::new(HashJoinFallbackInputExec::new(
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
                 )))
+            }
+            NodeKind::JoinFilter(r#gen::JoinFilterExecNode {
+                input,
+                summary,
+                keys,
+                filter,
+                max_wait_ms,
+            }) => {
+                // The filter shares its state with the copy that the scan of the input may
+                // hold, by its expression id.
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let summary =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &summary)?;
+                let schema = input.schema();
+                let keys = keys
+                    .iter()
+                    .map(|key| {
+                        try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            key,
+                            &schema,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let filter = try_decode_physical_expr_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &filter,
+                    &schema,
+                )?;
+                Ok(Arc::new(
+                    JoinFilterExec::try_new_with_filter(input, summary, keys, filter)?
+                        .with_max_wait(std::time::Duration::from_millis(max_wait_ms)),
+                ))
+            }
+            NodeKind::JoinFilterSummary(r#gen::JoinFilterSummaryExecNode {
+                input,
+                keys,
+                max_values,
+                max_bytes,
+                bloom_values,
+            }) => {
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let schema = input.schema();
+                let keys = keys
+                    .iter()
+                    .map(|key| {
+                        try_decode_physical_expr_with_converter(
+                            ctx,
+                            self,
+                            proto_converter,
+                            key,
+                            &schema,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let limits = JoinFilterValueLimits {
+                    max_values: usize::try_from(max_values)
+                        .map_err(|e| plan_datafusion_err!("{e}"))?,
+                    max_bytes: usize::try_from(max_bytes)
+                        .map_err(|e| plan_datafusion_err!("{e}"))?,
+                    bloom_values: usize::try_from(bloom_values)
+                        .map_err(|e| plan_datafusion_err!("{e}"))?,
+                };
+                Ok(Arc::new(JoinFilterSummaryExec::try_new(
+                    input, keys, limits,
+                )?))
             }
             NodeKind::SkippableReduce(r#gen::SkippableReduceExecNode { input }) => {
                 Ok(Arc::new(SkippableReduceExec::new(
@@ -4087,6 +4162,53 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 fallback_input.input().clone(),
             )?;
             NodeKind::HashJoinFallbackInput(r#gen::HashJoinFallbackInputExecNode { input })
+        } else if let Some(join_filter) = node.downcast_ref::<JoinFilterExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                join_filter.input().clone(),
+            )?;
+            let summary = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                join_filter.summary().clone(),
+            )?;
+            let keys = join_filter
+                .keys()
+                .iter()
+                .map(|key| try_encode_physical_expr_with_converter(self, proto_converter, key))
+                .collect::<Result<Vec<_>>>()?;
+            let filter = try_encode_physical_expr_with_converter(
+                self,
+                proto_converter,
+                join_filter.filter(),
+            )?;
+            let max_wait_ms = u64::try_from(join_filter.max_wait().as_millis()).unwrap_or(u64::MAX);
+            NodeKind::JoinFilter(r#gen::JoinFilterExecNode {
+                input,
+                summary,
+                keys,
+                filter,
+                max_wait_ms,
+            })
+        } else if let Some(summary) = node.downcast_ref::<JoinFilterSummaryExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                summary.input().clone(),
+            )?;
+            let keys = summary
+                .keys()
+                .iter()
+                .map(|key| try_encode_physical_expr_with_converter(self, proto_converter, key))
+                .collect::<Result<Vec<_>>>()?;
+            NodeKind::JoinFilterSummary(r#gen::JoinFilterSummaryExecNode {
+                input,
+                keys,
+                max_values: summary.limits().max_values as u64,
+                max_bytes: summary.limits().max_bytes as u64,
+                bloom_values: summary.limits().bloom_values as u64,
+            })
         } else if let Some(reduce) = node.downcast_ref::<SkippableReduceExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,
@@ -11138,6 +11260,107 @@ mod tests {
             format!("{:?}", scan_filter.current()?),
             format!("{:?}", lit(false))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_remote_plan_round_trip_shares_the_join_filter_with_the_probe_scan() -> Result<()> {
+        use datafusion::config::ConfigOptions;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, binary, lit};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter_pushdown::{
+            ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase,
+        };
+        use sail_physical_plan::join_filter::{
+            JoinFilterExec, JoinFilterSummaryExec, JoinFilterValueLimits,
+        };
+
+        let table = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let scan = FileScanConfigBuilder::new(
+            datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(Arc::clone(&table))),
+        )
+        .with_projection_indices(Some(vec![1]))?
+        .build();
+        let scan = DataSourceExec::from_data_source(scan) as Arc<dyn ExecutionPlan>;
+        let key = Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>;
+        let summary = Arc::new(JoinFilterSummaryExec::try_new(
+            Arc::new(EmptyExec::new(scan.schema())),
+            vec![Arc::clone(&key)],
+            JoinFilterValueLimits {
+                max_values: 10,
+                max_bytes: 1024,
+                bloom_values: 1000,
+            },
+        )?) as Arc<dyn ExecutionPlan>;
+        let join_filter = JoinFilterExec::try_new(
+            Arc::clone(&scan),
+            Arc::clone(&summary),
+            vec![Arc::clone(&key)],
+        )?;
+        let scan = scan
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: Arc::clone(join_filter.filter()),
+                        child_results: vec![],
+                    }],
+                    self_filters: vec![],
+                },
+                &ConfigOptions::default(),
+            )?
+            .updated_node
+            .ok_or_else(|| plan_datafusion_err!("the scan did not take the join filter"))?;
+        let plan = Arc::new(
+            JoinFilterExec::try_new_with_filter(
+                scan,
+                summary,
+                vec![key],
+                Arc::clone(join_filter.filter()),
+            )?
+            .with_max_wait(std::time::Duration::from_millis(250)),
+        ) as Arc<dyn ExecutionPlan>;
+
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<JoinFilterExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a join filter"))?;
+        assert_eq!(decoded.max_wait(), std::time::Duration::from_millis(250));
+        let scan = decoded
+            .input()
+            .downcast_ref::<DataSourceExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded input is not a data source"))?;
+        let (_, parquet_source) = scan
+            .downcast_to_file_source::<ParquetSource>()
+            .ok_or_else(|| plan_datafusion_err!("decoded data source is not Parquet"))?;
+        let scan_filter = parquet_source
+            .filter()
+            .ok_or_else(|| plan_datafusion_err!("decoded Parquet source has no predicate"))?;
+        let scan_filter = scan_filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .ok_or_else(|| plan_datafusion_err!("scan predicate is not a dynamic filter"))?;
+        let filter = decoded
+            .filter()
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .ok_or_else(|| plan_datafusion_err!("join filter is not a dynamic filter"))?;
+        assert_eq!(filter.expression_id(), scan_filter.expression_id());
+
+        let schema = decoded.input().schema();
+        filter.update(binary(
+            Arc::clone(&decoded.keys()[0]),
+            Operator::GtEq,
+            lit(5i64),
+            &schema,
+        )?)?;
+        assert_eq!(scan_filter.current()?.to_string(), "k@1 >= 5");
         Ok(())
     }
 

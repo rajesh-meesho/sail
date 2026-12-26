@@ -9,6 +9,7 @@ use sail_telemetry::events::SystemEventReporter;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::DriverId;
+use crate::job_graph::JoinFilterOptions;
 use crate::shuffle::ShuffleBackendKind;
 use crate::worker_manager::WorkerManager;
 
@@ -36,6 +37,7 @@ pub struct DriverOptions {
     pub task_stream_creation_timeout: Duration,
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
+    pub join_filter: Option<JoinFilterOptions>,
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
 }
@@ -90,6 +92,18 @@ impl DriverOptions {
             ),
             task_max_attempts: config.cluster.task_max_attempts,
             shuffle_backend: (&config.cluster.shuffle_backend).into(),
+            join_filter: config
+                .cluster
+                .join_filter
+                .enabled
+                .then_some(JoinFilterOptions {
+                    max_build_rows: config.cluster.join_filter.max_build_rows,
+                    max_build_bytes: config.cluster.join_filter.max_build_bytes,
+                    max_values: config.cluster.join_filter.max_values,
+                    max_scan_wait: Duration::from_millis(
+                        config.cluster.join_filter.max_scan_wait_ms,
+                    ),
+                }),
             runtime,
         })
     }
