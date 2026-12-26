@@ -29,7 +29,7 @@ use crate::plan::{ShuffleReadExec, ShuffleWriteExec, StageInputExec, requires_ea
 use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan};
 use crate::stream::accessor::TaskStreamFactory;
 use crate::task::definition::{TaskDefinition, TaskInput, TaskOutput};
-use crate::task_runner::TaskRunnerActor;
+use crate::task_runner::{TaskRunnerActor, dynamic_filter};
 
 pub(super) struct TaskPreparation {
     pub session_id: String,
@@ -63,6 +63,8 @@ impl TaskPreparation {
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
         let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
+        let (plan, execution_context) =
+            dynamic_filter::push_join_dynamic_filters(plan, key.partition, Arc::clone(&context))?;
         let plan = self.rewrite_shuffle(
             key,
             &definition.inputs,
@@ -98,7 +100,7 @@ impl TaskPreparation {
                 "task canceled during preparation".into(),
             ));
         }
-        let stream = plan.execute(key.partition, context)?;
+        let stream = plan.execute(key.partition, execution_context)?;
         Ok(release_unexecuted_on_drop(stream, reads))
     }
 

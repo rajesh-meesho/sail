@@ -31,6 +31,10 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation,
+};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
 };
@@ -591,6 +595,30 @@ impl ExecutionPlan for JoinFilterExec {
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true, false]
+    }
+
+    /// Filters from above reach the input, whose rows this node only drops.
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &datafusion::common::config::ConfigOptions,
+    ) -> Result<FilterDescription> {
+        Ok(FilterDescription::new()
+            .with_child(ChildFilterDescription::from_child(
+                &parent_filters,
+                &self.input,
+            )?)
+            .with_child(ChildFilterDescription::all_unsupported(&parent_filters)))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &datafusion::common::config::ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        Ok(FilterPushdownPropagation::if_any(child_pushdown_result))
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {

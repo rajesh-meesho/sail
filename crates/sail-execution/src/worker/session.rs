@@ -34,6 +34,7 @@ use tokio::time::Instant;
 use crate::driver::DriverClient;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_runner::apply_cluster_constraints;
+use crate::task_runner::BroadcastJoinFilters;
 use crate::worker::r#gen::JobSession;
 
 const DATAFUSION_PREFIX: &str = "datafusion.";
@@ -120,6 +121,7 @@ impl JobSession {
             parquet,
             spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
             unset_options,
+            broadcast_join_filters: false,
         })
     }
 
@@ -559,9 +561,12 @@ impl WorkerStorageState {
 ///   that the driver reads when it plans the job are not affected.
 ///
 /// Every other option follows the driver session, including options that DataFusion adds later.
+///
+/// With `broadcast_join_filters` the context carries [`BroadcastJoinFilters`].
 pub(crate) fn create_job_context_with_storage(
     worker: &TaskContext,
     mut options: ConfigOptions,
+    broadcast_join_filters: bool,
     storage: Option<&WorkerStorageSession>,
 ) -> TaskContext {
     let local = worker.session_config().options();
@@ -571,6 +576,9 @@ pub(crate) fn create_job_context_with_storage(
     apply_cluster_constraints(&mut options);
     let mut config = worker.session_config().clone();
     *config.options_mut() = options;
+    if broadcast_join_filters {
+        config.set_extension(Arc::new(BroadcastJoinFilters));
+    }
     let runtime_env = match storage.and_then(|storage| {
         storage
             .override_env
@@ -598,7 +606,7 @@ pub(crate) fn create_job_context_with_storage(
 
 #[cfg(test)]
 pub(crate) fn create_job_context(worker: &TaskContext, options: ConfigOptions) -> TaskContext {
-    create_job_context_with_storage(worker, options, None)
+    create_job_context_with_storage(worker, options, false, None)
 }
 
 #[cfg(test)]

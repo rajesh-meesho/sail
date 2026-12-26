@@ -317,6 +317,17 @@
     groups. It applies to the Flight shuffle backend.
   experimental: true
 
+- key: cluster.join_filter.broadcast_enabled
+  type: boolean
+  default: "true"
+  description: |
+    Whether a hash join whose tasks each read its whole build input, such as a broadcast
+    join, gives its probe scan in the same task a filter of the build keys. Each task fills
+    the filter from its own build input, without waiting for other tasks, and the scan uses
+    it to skip files, row groups and pages. Tasks add these filters to the plan they run, so
+    the plan that EXPLAIN shows does not include them.
+  experimental: true
+
 - key: cluster.join_filter.max_build_rows
   type: number
   default: "1000000"

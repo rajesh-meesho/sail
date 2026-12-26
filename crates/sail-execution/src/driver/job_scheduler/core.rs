@@ -92,7 +92,12 @@ impl JobScheduler {
             self.shutdown.clone(),
             access_cleanups.clone(),
         );
-        let mut descriptor = JobDescriptor::try_new(graph, JobState::Running { output }, context)?;
+        let mut descriptor = JobDescriptor::try_new(
+            graph,
+            JobState::Running { output },
+            context,
+            self.options.broadcast_join_filter,
+        )?;
         descriptor.abort_cleanups = abort_cleanups;
         descriptor.access_cleanups = access_cleanups;
         cleanup_guard.defuse();
@@ -2033,8 +2038,12 @@ pub(super) mod tests {
                 join_filter: None,
             },
         )?;
-        let mut job =
-            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+        let mut job = JobDescriptor::try_new(
+            graph,
+            JobState::Draining,
+            Arc::new(TaskContext::default()),
+            false,
+        )?;
         let attempt = |state, cause| TaskAttemptDescriptor {
             state,
             messages: vec![],
@@ -2117,8 +2126,12 @@ pub(super) mod tests {
                 join_filter: None,
             },
         )?;
-        let job =
-            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+        let job = JobDescriptor::try_new(
+            graph,
+            JobState::Draining,
+            Arc::new(TaskContext::default()),
+            false,
+        )?;
         let stages = job.graph.stages();
         assert_eq!(stages.len(), 2);
         for (s, stage) in stages.iter().enumerate() {
@@ -2182,8 +2195,12 @@ pub(super) mod tests {
                 join_filter: None,
             },
         )?;
-        let mut job =
-            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))?;
+        let mut job = JobDescriptor::try_new(
+            graph,
+            JobState::Draining,
+            Arc::new(TaskContext::default()),
+            false,
+        )?;
         let attempt = || TaskAttemptDescriptor {
             state: TaskState::Created,
             messages: vec![],
@@ -2466,7 +2483,12 @@ pub(super) mod tests {
                     join_filter: None,
                 },
             )?;
-            JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))
+            JobDescriptor::try_new(
+                graph,
+                JobState::Draining,
+                Arc::new(TaskContext::default()),
+                false,
+            )
         };
         let attempt = |state, cause| TaskAttemptDescriptor {
             state,

@@ -199,6 +199,7 @@ impl TaskRunnerActor {
         let context = Arc::new(create_job_context_with_storage(
             worker,
             session.config_options()?,
+            session.broadcast_join_filters,
             storage,
         ));
         job_contexts.insert(job_id, context.clone());
