@@ -87,8 +87,8 @@ fn with_config(context: &TaskContext, config: SessionConfig) -> TaskContext {
 }
 
 /// The task plan with the dynamic filters of its hash joins pushed into its scans, or none when
-/// the plan has no collected hash join or a join would wait for a partition that the task does
-/// not run.
+/// the plan has no collected hash join, a join with a filter has a build key of a nested type,
+/// or a join would wait for a partition that the task does not run.
 fn filtered_plan(
     plan: &Arc<dyn ExecutionPlan>,
     partition: usize,
@@ -104,6 +104,13 @@ fn filtered_plan(
     options.optimizer.enable_topk_dynamic_filter_pushdown = false;
     options.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
     let plan = FilterPushdown::new_post_optimization().optimize(plan, &options)?;
+    if any_node(&plan, has_nested_filter_key)? {
+        log::debug!(
+            "partition {partition} runs without join dynamic filters: a hash join with a filter \
+            has a nested build key"
+        );
+        return Ok(None);
+    }
     if !reports_arrive(&plan, Runs::One(partition))? {
         log::debug!(
             "partition {partition} runs without join dynamic filters: a hash join with a filter \
@@ -267,6 +274,22 @@ fn has_join_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<HashJoinExec>() && !plan.dynamic_expressions_produced().is_empty()
 }
 
+/// Whether a hash join with a dynamic filter has a build key of a nested type. The join fills
+/// the filter with the minimum and maximum of each build key, which DataFusion cannot compute
+/// for a list of structs.
+fn has_nested_filter_key(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    has_join_filter(plan)
+        && plan.downcast_ref::<HashJoinExec>().is_some_and(|join| {
+            let schema = join.left().schema();
+            join.on()
+                .iter()
+                .any(|(key, _)| match key.data_type(&schema) {
+                    Ok(data_type) => data_type.is_nested(),
+                    Err(_) => true,
+                })
+        })
+}
+
 fn any_node(
     plan: &Arc<dyn ExecutionPlan>,
     predicate: fn(&Arc<dyn ExecutionPlan>) -> bool,
@@ -420,8 +443,9 @@ mod tests {
     use std::error::Error;
     use std::time::Duration;
 
-    use datafusion::arrow::array::{Int64Array, RecordBatch};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::arrow::array::{Int64Array, ListArray, RecordBatch, StructArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
     use datafusion::common::NullEquality;
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
@@ -431,7 +455,9 @@ mod tests {
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::coop::CooperativeExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::ObjectStoreExt;
@@ -468,13 +494,24 @@ mod tests {
         name: &str,
         files: Vec<Vec<i64>>,
     ) -> TestResult<Arc<dyn ExecutionPlan>> {
+        let files = files.into_iter().map(batch).collect::<TestResult<_>>()?;
+        scan_batches(ctx, name, schema(), files).await
+    }
+
+    /// A Parquet scan of the store `name` with a file of one batch for each partition.
+    async fn scan_batches(
+        ctx: &SessionContext,
+        name: &str,
+        schema: SchemaRef,
+        files: Vec<RecordBatch>,
+    ) -> TestResult<Arc<dyn ExecutionPlan>> {
         let url = format!("memory://{name}/");
         let store = Arc::new(InMemory::new());
         ctx.register_object_store(&Url::parse(&url)?, store.clone());
         let mut groups = vec![];
-        for (index, ids) in files.into_iter().enumerate() {
-            let mut writer = ArrowWriter::try_new(Vec::new(), schema(), None)?;
-            writer.write(&batch(ids)?)?;
+        for (index, file) in files.into_iter().enumerate() {
+            let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None)?;
+            writer.write(&file)?;
             let bytes = writer.into_inner()?;
             let path = format!("p{index}.parquet");
             let size = bytes.len() as u64;
@@ -486,7 +523,7 @@ mod tests {
         Ok(DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(
                 ObjectStoreUrl::parse(&url)?,
-                Arc::new(ParquetSource::new(TableSchema::from(schema()))),
+                Arc::new(ParquetSource::new(TableSchema::from(schema))),
             )
             .with_file_groups(groups)
             .build(),
@@ -609,6 +646,55 @@ mod tests {
         );
         assert_eq!(run(&ctx, &plan, 3).await?, 1);
         assert!(run(&ctx, &plan, 2).await.is_err());
+        Ok(())
+    }
+
+    /// Rows of a column `id`, each a list of one struct whose field `x` is the given value, and
+    /// a column `n` with the value.
+    fn nested_batch(values: Vec<i64>) -> TestResult<RecordBatch> {
+        let fields = Fields::from(vec![Field::new("x", DataType::Int64, false)]);
+        let element = Arc::new(Field::new_list_field(
+            DataType::Struct(fields.clone()),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::List(Arc::clone(&element)), false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let numbers = Arc::new(Int64Array::from(values));
+        let offsets = OffsetBuffer::from_lengths(vec![1; numbers.len()]);
+        let structs = StructArray::try_new(fields, vec![numbers.clone()], None)?;
+        let lists = ListArray::try_new(element, offsets, Arc::new(structs), None)?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(lists), numbers],
+        )?)
+    }
+
+    #[tokio::test]
+    async fn a_task_leaves_a_join_on_a_list_of_structs() -> TestResult {
+        let ctx = SessionContext::new_with_config(SessionConfig::new());
+        let build = nested_batch(vec![3])?;
+        let schema = build.schema();
+        let files = vec![nested_batch(vec![1, 2])?, nested_batch(vec![3, 4])?];
+        let probe = scan_batches(&ctx, "t", Arc::clone(&schema), files).await?;
+        // The scan cannot use a filter on a nested column, so the sort above it puts the filter
+        // of the join below itself, and the join has to fill it from its build key.
+        let order = LexOrdering::new(vec![PhysicalSortExpr::new_default(col("n", &schema)?)])
+            .ok_or("a sort needs an ordering")?;
+        let probe = Arc::new(SortExec::new(order, probe).with_preserve_partitioning(true));
+        let build = MemorySourceConfig::try_new_exec(&[vec![build]], schema, None)?;
+        let plan = join(build, probe, JoinType::Inner)?;
+        let pushed = FilterPushdown::new_post_optimization()
+            .optimize(view_joins(&plan, Runs::One(1))?, &options(&ctx))?;
+        assert!(any_node(&pushed, has_join_filter)?, "{}", text(&pushed));
+        assert!(filtered_plan(&plan, 1, &options(&ctx))?.is_none());
+        let rows: usize = collect(plan, ctx.task_ctx())
+            .await?
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum();
+        assert_eq!(rows, 1);
         Ok(())
     }
 
