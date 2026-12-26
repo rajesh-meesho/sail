@@ -128,7 +128,8 @@ fn add_join_filter(
         return Ok(None);
     }
     // The probe input must be much larger than the build input, or scan files when its size
-    // is unknown, since each of its tasks waits for the whole build input.
+    // is unknown, so that the rows it drops pay for reading the build input a second time in
+    // the summary stage.
     let probe_rows = statistics
         .compute(join.right().as_ref(), &StatisticsArgs::new())?
         .num_rows;
