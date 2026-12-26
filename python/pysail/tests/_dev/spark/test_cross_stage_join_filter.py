@@ -334,3 +334,13 @@ def test_build_input_with_many_keys(spark):
         SELECT count(*) FROM (SELECT id % 1000000 AS fk FROM range(4000000)) f
         JOIN (SELECT id AS k FROM range(1000000) WHERE id % 3 = 0) d ON f.fk = d.k"""
     check(spark, query, (1333336,), filters=1)
+
+
+def test_build_input_over_the_row_limit(spark):
+    # The predicate keeps every row, but its selectivity is unknown, so the build input is
+    # estimated below the row limit of the join filter, and its summary stops reading at the
+    # limit, while the build stage still writes, and filters nothing.
+    query = """
+        SELECT count(*) FROM (SELECT id % 1200000 AS fk FROM range(4000000)) f
+        JOIN (SELECT id AS k FROM range(1200000) WHERE abs(id) >= 0) d ON f.fk = d.k"""
+    check(spark, query, (4000000,), filters=1)

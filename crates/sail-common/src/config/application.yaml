@@ -334,7 +334,8 @@
   description: |
     The most rows that the build input of a join may have, by its statistics, for the join
     to filter its probe input. The Bloom filter of the build keys is sized for this many
-    distinct keys, up to a fixed limit.
+    distinct keys, up to a fixed limit. When the build input turns out to have more rows,
+    the join stops reading it for the filter at this many rows and filters no probe row.
   experimental: true
 
 - key: cluster.join_filter.max_build_bytes

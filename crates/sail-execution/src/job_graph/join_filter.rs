@@ -174,15 +174,20 @@ fn add_join_filter(
     ));
     // Every probe task receives the summary, so its lists stay short, and its Bloom filter is
     // sized for the largest build input that gets a join filter.
-    let summary = Arc::new(JoinFilterSummaryExec::try_new(
-        reference,
-        build_keys.clone(),
-        JoinFilterValueLimits {
-            max_values: options.max_values,
-            max_bytes: MAX_VALUE_BYTES,
-            bloom_values: options.max_build_rows.min(MAX_BLOOM_VALUES),
-        },
-    )?) as Arc<dyn ExecutionPlan>;
+    // The summary stops reading when the build input exceeds the row limit that its estimate
+    // is within.
+    let summary = Arc::new(
+        JoinFilterSummaryExec::try_new(
+            reference,
+            build_keys.clone(),
+            JoinFilterValueLimits {
+                max_values: options.max_values,
+                max_bytes: MAX_VALUE_BYTES,
+                bloom_values: options.max_build_rows.min(MAX_BLOOM_VALUES),
+            },
+        )?
+        .with_max_input_rows(options.max_build_rows),
+    ) as Arc<dyn ExecutionPlan>;
     let Some(probe) = place_join_filter(
         join.right(),
         probe_keys,
