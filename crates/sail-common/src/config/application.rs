@@ -251,7 +251,7 @@ pub struct JoinFilterConfig {
     pub enabled: bool,
     pub broadcast_enabled: bool,
     pub max_build_rows: usize,
-    pub max_build_bytes: usize,
+    pub max_build_key_bytes: usize,
     pub max_values: usize,
     pub max_scan_wait_ms: u64,
 }

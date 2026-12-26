@@ -52,6 +52,8 @@ use parquet::bloom_filter::Sbbf;
 use sail_common_datafusion::min_max::common::{MaxAccumulator, MinAccumulator};
 use tokio::sync::OnceCell;
 
+use crate::memory_size::batch_memory_size;
+
 /// The column of [`JoinFilterSummaryExec`] with the number of build rows.
 const ROWS_COLUMN: &str = "rows";
 
@@ -86,7 +88,7 @@ fn key_names(keys: &[Arc<dyn PhysicalExpr>]) -> String {
 /// The schema of a summary: the number of rows, then the minimum, the maximum and the
 /// distinct values of each key, then the Bloom filter of the keys. A bound is null when no row
 /// has a non-null key. The values are null when they pass a limit. Every column is null when
-/// the input has more rows than the summary reads.
+/// the input has more rows or bytes than the summary reads.
 fn summary_schema(key_types: &[DataType]) -> SchemaRef {
     let mut fields = vec![Field::new(ROWS_COLUMN, DataType::UInt64, true)];
     for (i, data_type) in key_types.iter().enumerate() {
@@ -109,6 +111,7 @@ pub struct JoinFilterSummaryExec {
     keys: Vec<Arc<dyn PhysicalExpr>>,
     limits: JoinFilterValueLimits,
     max_input_rows: usize,
+    max_input_bytes: usize,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -139,17 +142,19 @@ impl JoinFilterSummaryExec {
             keys,
             limits,
             max_input_rows: usize::MAX,
+            max_input_bytes: usize::MAX,
             schema,
             properties,
         })
     }
 
-    /// Sets the most rows that the summary reads of its input. At the batch that exceeds it,
-    /// the summary stops and summarizes nothing, so that the join filter keeps every row: the
-    /// statistics that admitted the join filter may be far below the real build input.
-    /// Without it, the summary reads all of its input.
-    pub fn with_max_input_rows(mut self, max_input_rows: usize) -> Self {
+    /// Sets the most rows and bytes that the summary reads of its input. At the batch that
+    /// exceeds either, the summary stops and summarizes nothing, so that the join filter keeps
+    /// every row: the statistics that admitted the join filter may be far below the real build
+    /// input. Without it, the summary reads all of its input.
+    pub fn with_max_input(mut self, max_input_rows: usize, max_input_bytes: usize) -> Self {
         self.max_input_rows = max_input_rows;
+        self.max_input_bytes = max_input_bytes;
         self
     }
 
@@ -168,18 +173,23 @@ impl JoinFilterSummaryExec {
     pub fn max_input_rows(&self) -> usize {
         self.max_input_rows
     }
+
+    pub fn max_input_bytes(&self) -> usize {
+        self.max_input_bytes
+    }
 }
 
 impl DisplayAs for JoinFilterSummaryExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "JoinFilterSummaryExec: keys=[{}], max_values={}, max_bytes={}, bloom_values={}, max_input_rows={}",
+            "JoinFilterSummaryExec: keys=[{}], max_values={}, max_bytes={}, bloom_values={}, max_input_rows={}, max_input_bytes={}",
             key_names(&self.keys),
             self.limits.max_values,
             self.limits.max_bytes,
             self.limits.bloom_values,
-            self.max_input_rows
+            self.max_input_rows,
+            self.max_input_bytes
         )
     }
 }
@@ -230,7 +240,7 @@ impl ExecutionPlan for JoinFilterSummaryExec {
         };
         Ok(Arc::new(
             Self::try_new(Arc::clone(input), self.keys.clone(), self.limits)?
-                .with_max_input_rows(self.max_input_rows),
+                .with_max_input(self.max_input_rows, self.max_input_bytes),
         ))
     }
 
@@ -245,7 +255,7 @@ impl ExecutionPlan for JoinFilterSummaryExec {
         let input = Arc::clone(&self.input);
         let keys = self.keys.clone();
         let limits = self.limits;
-        let max_input_rows = self.max_input_rows;
+        let (max_input_rows, max_input_bytes) = (self.max_input_rows, self.max_input_bytes);
         let schema = self.schema();
         let output = futures::stream::once(async move {
             let input_schema = input.schema();
@@ -258,14 +268,15 @@ impl ExecutionPlan for JoinFilterSummaryExec {
             } else {
                 None
             };
-            let mut rows = 0usize;
+            let (mut rows, mut bytes) = (0usize, 0usize);
             let mut stream = execute_stream(input, context)?;
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
                 rows += batch.num_rows();
-                if rows > max_input_rows {
+                bytes = bytes.saturating_add(batch_memory_size(&batch));
+                if rows > max_input_rows || bytes > max_input_bytes {
                     log::debug!(
-                        "join filter summary on {}: stops after {rows} build rows",
+                        "join filter summary on {}: stops after {rows} build rows and {bytes} bytes",
                         key_names(&keys)
                     );
                     return stopped_summary_batch(&schema);
@@ -279,7 +290,7 @@ impl ExecutionPlan for JoinFilterSummaryExec {
                 }
             }
             log::debug!(
-                "join filter summary on {}: {rows} build rows",
+                "join filter summary on {}: {rows} build rows and {bytes} bytes",
                 key_names(&keys)
             );
             let bloom_filter = bloom_filter.map(KeysBloomFilter::finish).transpose()?;
@@ -435,7 +446,8 @@ impl KeysBloomFilter {
     }
 }
 
-/// The summary of an input with more rows than the summary reads, with every column null.
+/// The summary of an input with more rows or bytes than the summary reads, with every column
+/// null.
 fn stopped_summary_batch(schema: &SchemaRef) -> Result<RecordBatch> {
     let columns = schema
         .fields()
@@ -1171,30 +1183,34 @@ mod tests {
     fn stopping_summary(
         partitions: Vec<Vec<RecordBatch>>,
         max_input_rows: usize,
+        max_input_bytes: usize,
     ) -> Arc<dyn ExecutionPlan> {
         let input = TestMemoryExec::try_new_exec(&partitions, int_schema(), None).unwrap();
         Arc::new(
             JoinFilterSummaryExec::try_new(input, vec![key()], LIMITS)
                 .unwrap()
-                .with_max_input_rows(max_input_rows),
+                .with_max_input(max_input_rows, max_input_bytes),
         )
     }
 
     #[tokio::test]
-    async fn the_summary_stops_at_the_batch_that_exceeds_its_rows() {
+    async fn the_summary_stops_at_the_batch_that_exceeds_its_rows_or_bytes() {
         let partitions = vec![vec![
             ints(vec![Some(1), Some(2)]),
             ints(vec![Some(3), Some(4)]),
         ]];
-        let row = summary_row(stopping_summary(partitions.clone(), 3)).await;
-        assert!(row.columns().iter().all(|column| column.is_null(0)));
-        let row = summary_row(stopping_summary(partitions, 4)).await;
+        let bytes: usize = partitions[0].iter().map(batch_memory_size).sum();
+        for (max_rows, max_bytes) in [(3, usize::MAX), (usize::MAX, bytes - 1)] {
+            let row = summary_row(stopping_summary(partitions.clone(), max_rows, max_bytes)).await;
+            assert!(row.columns().iter().all(|column| column.is_null(0)));
+        }
+        let row = summary_row(stopping_summary(partitions, 4, bytes)).await;
         assert_eq!(row.column(0).as_primitive::<UInt64Type>().value(0), 4);
     }
 
     #[tokio::test]
     async fn the_filter_keeps_every_row_after_a_summary_that_stopped() {
-        let build = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1);
+        let build = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1, usize::MAX);
         let probe = vec![
             vec![ints(vec![Some(0), Some(1), Some(2)])],
             vec![ints(vec![Some(3), Some(4), None])],
@@ -1419,7 +1435,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_filter_passes_every_row_after_a_late_summary_that_stopped() {
-        let stopped = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1);
+        let stopped = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1, usize::MAX);
         let row = summary_row(Arc::clone(&stopped)).await;
         let (summary_sender, late) = channel(stopped.schema());
         let (input_sender, input) = channel(int_schema());

@@ -345,12 +345,17 @@
     the join stops reading it for the filter at this many rows and filters no probe row.
   experimental: true
 
-- key: cluster.join_filter.max_build_bytes
+- key: cluster.join_filter.max_build_key_bytes
   type: number
   default: "67108864"
   description: |
-    The most bytes that the build input of a join may have, by its statistics, for the join
-    to filter its probe input.
+    The most bytes that the columns of the build keys of a join may have, by their
+    statistics, for the join to filter its probe input. The join reads only these columns
+    of the build input for the filter, and when they turn out to have more bytes, it stops
+    reading at this many and filters no probe row. The default leaves room for the default
+    row limit at 16 bytes of keys a row: one or two 8-byte keys can reach the row limit, and
+    a key without a fixed width, which is assumed to take 32 bytes a value, half of it. A
+    higher row limit needs a higher byte limit.
   experimental: true
 
 - key: cluster.join_filter.max_values

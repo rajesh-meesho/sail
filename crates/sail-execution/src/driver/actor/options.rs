@@ -101,7 +101,7 @@ impl DriverOptions {
                 .enabled
                 .then_some(JoinFilterOptions {
                     max_build_rows: config.cluster.join_filter.max_build_rows,
-                    max_build_bytes: config.cluster.join_filter.max_build_bytes,
+                    max_build_key_bytes: config.cluster.join_filter.max_build_key_bytes,
                     max_values: config.cluster.join_filter.max_values,
                     max_scan_wait: Duration::from_millis(
                         config.cluster.join_filter.max_scan_wait_ms,
