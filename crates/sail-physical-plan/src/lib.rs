@@ -14,6 +14,7 @@ pub mod join_filter;
 pub mod key_distribution;
 pub mod lake_procedure;
 pub mod map_partitions;
+mod memory_size;
 pub mod merge_cardinality_check;
 pub mod monotonic_id;
 pub mod range;
