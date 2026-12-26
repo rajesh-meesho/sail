@@ -1046,6 +1046,23 @@ pub fn should_bypass_unvalidated_remote_cache(
     !is_local_or_memory_store(url) && !has_object_validator(object_meta)
 }
 
+/// Whether the metadata holds each page index that its footer advertises: the column indexes
+/// and the offset indexes are each loaded, or no column chunk of the file has one.
+fn has_advertised_page_index(metadata: &ParquetMetaData) -> bool {
+    let page_index = metadata.page_index();
+    let chunks = || {
+        metadata
+            .row_groups()
+            .iter()
+            .flat_map(|row_group| row_group.columns())
+    };
+    let column_indexes = page_index.is_some_and(|index| index.has_column_indexes())
+        || chunks().all(|chunk| chunk.column_index_offset().is_none());
+    let offset_indexes = page_index.is_some_and(|index| index.has_offset_indexes())
+        || chunks().all(|chunk| chunk.offset_index_offset().is_none());
+    column_indexes && offset_indexes
+}
+
 async fn fetch_scoped_parquet_metadata_inner(
     scope: &FileMetadataScope,
     metadata_cache: &FileMetadataCache,
@@ -1086,10 +1103,8 @@ async fn fetch_scoped_parquet_metadata_inner(
             .downcast_ref::<CachedParquetMetaData>()
     {
         let cached_metadata = Arc::clone(cached_parquet.parquet_metadata());
-        let has_page_index = cached_metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.is_complete());
-        if has_page_index || effective_policy == PageIndexPolicy::Skip {
+        if has_advertised_page_index(&cached_metadata) || effective_policy == PageIndexPolicy::Skip
+        {
             return Ok(cached_metadata);
         }
 
@@ -1187,6 +1202,7 @@ pub struct ScopedParquetFileReaderFactory {
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
     range_cache: Option<Arc<MokaFileRangeCache>>,
+    page_index: bool,
 }
 
 impl ScopedParquetFileReaderFactory {
@@ -1205,7 +1221,17 @@ impl ScopedParquetFileReaderFactory {
             scope,
             metadata_cache,
             range_cache,
+            page_index: false,
         }
+    }
+
+    /// Makes the readers fetch the page index with the footer, so that a cacheable file reads
+    /// and decodes its page index once, for a scan that uses page indexes. DataFusion opens
+    /// each file without the page index and loads it when the scan has a predicate, which
+    /// it does on every open unless the cached metadata already holds it.
+    pub fn with_page_index(mut self, page_index: bool) -> Self {
+        self.page_index = page_index;
+        self
     }
 
     /// Marks the scanned files as protocol-immutable (e.g. Delta Lake or Iceberg data files),
@@ -1239,6 +1265,7 @@ impl ParquetFileReaderFactory for ScopedParquetFileReaderFactory {
             scope: self.scope.clone(),
             metadata_cache: Arc::clone(&self.metadata_cache),
             range_cache: self.range_cache.clone(),
+            page_index: self.page_index,
         }))
     }
 }
@@ -1251,6 +1278,9 @@ struct ScopedParquetFileReader {
     scope: FileMetadataScope,
     metadata_cache: Arc<FileMetadataCache>,
     range_cache: Option<Arc<MokaFileRangeCache>>,
+    /// Whether the metadata includes the page index (see
+    /// [`ScopedParquetFileReaderFactory::with_page_index`]).
+    page_index: bool,
 }
 
 fn should_bypass_range_cache(
@@ -1412,7 +1442,12 @@ impl AsyncFileReader for ScopedParquetFileReader {
             // `ArrowReaderOptions::file_decryption_properties()` in `parquet` 60 is gated
             // behind the `encryption` feature, which is not enabled in this workspace.
             let file_decryption_properties = None;
-            let page_index_policy = options.map(|o| o.column_index_policy());
+            // No policy fetches the page index of a file that can be cached and skips it
+            // otherwise.
+            let page_index_policy = match self.page_index {
+                true => None,
+                false => options.map(|o| o.column_index_policy()),
+            };
 
             fetch_scoped_parquet_metadata_inner(
                 &self.scope,
@@ -1503,6 +1538,7 @@ mod tests {
     };
     use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
     use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
     use object_store::memory::InMemory;
     use object_store::{ObjectStoreExt, PutPayload};
     use sail_common_datafusion::catalog::{
@@ -3163,5 +3199,68 @@ mod tests {
             assert_eq!(shared.len(), 1);
         });
         Ok(())
+    }
+
+    #[test]
+    fn readers_with_the_page_index_cache_it_with_the_footer() -> Result<()> {
+        // One file with a page index, as the default writer properties give, and one without.
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef],
+        )?;
+        let without_index = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut files = vec![];
+        for (properties, indexed) in [(None, true), (Some(without_index), false)] {
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), properties)?;
+            writer.write(&batch)?;
+            writer.close()?;
+            files.push((Bytes::from(buf), indexed));
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = ObjectStoreUrl::parse("s3://bucket/")?;
+        let scope = TestScope::new("s");
+        let metrics = ExecutionPlanMetricsSet::new();
+        // DataFusion opens each file without the page index.
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip);
+        futures::executor::block_on(async {
+            for (index, (bytes, indexed)) in files.into_iter().enumerate() {
+                let path = Path::from(format!("warehouse/t/part-{index}.parquet"));
+                store.put(&path, PutPayload::from(bytes)).await?;
+                let meta = store.head(&path).await?;
+                for page_index in [false, true] {
+                    let cache = CacheManager::try_new(&CacheManagerConfig::default())?
+                        .get_file_metadata_cache();
+                    let factory = ScopedParquetFileReaderFactory::new(
+                        Arc::clone(&store),
+                        &url,
+                        &scope,
+                        cache,
+                    )
+                    .with_page_index(page_index);
+                    let mut metadata = vec![];
+                    for _ in 0..2 {
+                        let mut reader = factory.create_reader(
+                            0,
+                            PartitionedFile::from(meta.clone()),
+                            None,
+                            &metrics,
+                        )?;
+                        metadata.push(reader.get_metadata(Some(&options)).await?);
+                    }
+                    let loaded = metadata[0]
+                        .page_index()
+                        .is_some_and(|index| index.has_column_indexes());
+                    assert_eq!(loaded, page_index && indexed);
+                    // The second open reads the cached metadata.
+                    assert!(Arc::ptr_eq(&metadata[0], &metadata[1]));
+                }
+            }
+            Ok(())
+        })
     }
 }
