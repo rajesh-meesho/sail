@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinSide, JoinType, NullEquality, Result, internal_err};
+use datafusion::common::{
+    ColumnStatistics, JoinSide, JoinType, NullEquality, Result, internal_err,
+};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -134,7 +136,7 @@ fn add_join_filter(
     };
     let bytes = match build_statistics.total_byte_size.get_value() {
         Some(&bytes) => bytes,
-        None => estimated_bytes(rows, &build_schema),
+        None => estimated_bytes(rows, &build_schema, &build_statistics.column_statistics),
     };
     if rows > options.max_build_rows {
         return no_join_filter(join, format_args!("the build input has {rows} rows"));
@@ -356,19 +358,27 @@ const MAX_BLOOM_VALUES: usize = 4_000_000;
 /// The width assumed for a value of a type without a fixed width.
 const VARIABLE_WIDTH: usize = 32;
 
-/// The size of the rows, for statistics without one.
-fn estimated_bytes(rows: usize, schema: &Schema) -> usize {
-    let width = schema
+/// The size of the rows, for statistics without one: the sum over the columns of the size
+/// that the statistics give, but at least the fixed width of the column, or an assumed width
+/// for a type without one, for each row. The size of a string column in a file can be far
+/// below the size of its values, as it is encoded with a dictionary.
+fn estimated_bytes(rows: usize, schema: &Schema, columns: &[ColumnStatistics]) -> usize {
+    schema
         .fields()
         .iter()
-        .map(|field| {
-            field
+        .enumerate()
+        .map(|(i, field)| {
+            let width = field
                 .data_type()
                 .primitive_width()
-                .unwrap_or(VARIABLE_WIDTH)
+                .unwrap_or(VARIABLE_WIDTH);
+            let bytes = columns
+                .get(i)
+                .and_then(|column| column.byte_size.get_value().copied())
+                .unwrap_or(0);
+            bytes.max(rows.saturating_mul(width))
         })
-        .sum::<usize>();
-    rows.saturating_mul(width)
+        .fold(0, usize::saturating_add)
 }
 
 /// Whether the plan drops rows of its inputs by a predicate, a join or a limit, so that its
@@ -968,7 +978,7 @@ mod tests {
     /// Statistics of `rows` rows of `k` and `v`, whose keys span 1 to `max_key`.
     fn statistics_exec(rows: usize, max_key: i64) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::stats::Precision;
-        use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::common::{ScalarValue, Statistics};
         use datafusion::physical_plan::test::exec::StatisticsExec;
 
         let schema = Schema::new(vec![
@@ -987,6 +997,32 @@ mod tests {
             column_statistics: vec![column(max_key), column(9)],
         };
         Arc::new(StatisticsExec::new(statistics, schema))
+    }
+
+    #[test]
+    fn the_byte_estimate_takes_the_column_sizes_that_the_statistics_give() {
+        use datafusion::common::stats::Precision;
+
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let sized = |byte_size| ColumnStatistics {
+            byte_size,
+            ..ColumnStatistics::new_unknown()
+        };
+        assert_eq!(
+            estimated_bytes(1000, &schema, &[]),
+            1000 * (8 + VARIABLE_WIDTH)
+        );
+        let columns = [sized(Precision::Absent), sized(Precision::Inexact(200_000))];
+        assert_eq!(estimated_bytes(1000, &schema, &columns), 8000 + 200_000);
+        // A string column whose size in a file is below the assumed width of its values.
+        let columns = [sized(Precision::Absent), sized(Precision::Inexact(500))];
+        assert_eq!(
+            estimated_bytes(1000, &schema, &columns),
+            8000 + 1000 * VARIABLE_WIDTH
+        );
     }
 
     #[test]
