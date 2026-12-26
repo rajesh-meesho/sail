@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, NullEquality, Result, internal_err};
+use datafusion::common::{JoinSide, JoinType, NullEquality, Result, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -26,6 +26,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase,
 };
+use datafusion::physical_plan::joins::utils::build_join_schema;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -414,7 +415,8 @@ fn columns(keys: &[Arc<dyn PhysicalExpr>]) -> bool {
 }
 
 /// The probe input with a [`JoinFilterExec`] at the lowest point that the keys reach through
-/// exchanges, projections and filters, or none when no exchange lies above that point.
+/// exchanges, projections, filters and the probe input of collected hash joins, or none when
+/// no exchange lies above that point.
 ///
 /// The walk stops at a limit, since rows dropped below it would let other rows through, and
 /// at a volatile expression, whose values depend on the rows before. It passes a filter only
@@ -449,6 +451,19 @@ fn place_join_filter(
         {
             let keys = keys_below_filter(filter, keys)?;
             return below(filter.input(), keys, exchange);
+        }
+        if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+            && let Some(probe_keys) = probe_keys_of_collected_join(join, &keys)
+        {
+            let Some(probe) =
+                place_join_filter(join.right(), probe_keys, exchange, summary, max_scan_wait)?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(replace_children(
+                plan,
+                vec![Arc::clone(join.left()), probe],
+            )?));
         }
         if let Some(projection) = plan.downcast_ref::<ProjectionExec>()
             && !projection.expr().iter().any(|expr| is_volatile(&expr.expr))
@@ -490,6 +505,51 @@ fn replace_children(
         children,
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )
+}
+
+/// The keys as columns of the probe input of a collected hash join, when each key is a column
+/// of the join output that the probe input gives, and each output row comes from one probe
+/// row. A row that the join filter drops from the probe input then takes with it only output
+/// rows that it would drop above the join.
+fn probe_keys_of_collected_join(
+    join: &HashJoinExec,
+    keys: &[Arc<dyn PhysicalExpr>],
+) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
+    let emits_probe_rows = matches!(
+        join.join_type(),
+        JoinType::Inner
+            | JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+            | JoinType::RightMark
+    );
+    if *join.partition_mode() != PartitionMode::CollectLeft
+        || !emits_probe_rows
+        || join
+            .filter()
+            .is_some_and(|filter| is_volatile(filter.expression()))
+    {
+        return None;
+    }
+    let probe_schema = join.right().schema();
+    let (_, column_indices) =
+        build_join_schema(&join.left().schema(), &probe_schema, join.join_type());
+    keys.iter()
+        .map(|key| {
+            let index = key.downcast_ref::<Column>()?.index();
+            let index = match &join.projection {
+                Some(projection) => *projection.get(index)?,
+                None => index,
+            };
+            let column = column_indices.get(index)?;
+            (column.side == JoinSide::Right).then(|| {
+                Arc::new(Column::new(
+                    probe_schema.field(column.index).name(),
+                    column.index,
+                )) as Arc<dyn PhysicalExpr>
+            })
+        })
+        .collect()
 }
 
 /// The file scan with the dynamic filter of a join filter, which it uses to skip files and
@@ -1061,6 +1121,81 @@ mod tests {
         ));
         assert!(input.is::<DataSourceExec>());
         assert_eq!(keys, "k@1");
+    }
+
+    /// A Parquet scan of the columns `a` and `k`.
+    fn file_scan() -> Arc<dyn ExecutionPlan> {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("k", DataType::Int64, true),
+        ]));
+        let groups = (0..2)
+            .map(|i| FileGroup::new(vec![PartitionedFile::new(format!("probe-{i}.parquet"), 1)]))
+            .collect();
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(schema)),
+        )
+        .with_file_groups(groups)
+        .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    /// A collected join of a small input `k` with a scan of `a, k` on `a`, whose output starts
+    /// with `a, k` of the scan, or with `k` of the build input then `a` for `build_key`.
+    fn collected_join(join_type: JoinType, build_key: bool) -> Arc<dyn ExecutionPlan> {
+        let (build, probe) = (rows(10), file_scan());
+        let on = vec![(key_of(&build, "k"), key_of(&probe, "a"))];
+        let projection = match join_type {
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => None,
+            _ if build_key => Some(vec![0, 1]),
+            _ => Some(vec![1, 2]),
+        };
+        Arc::new(
+            HashJoinExec::try_new(
+                build,
+                probe,
+                on,
+                None,
+                &join_type,
+                projection,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_filter_reaches_the_probe_input_of_collected_joins_that_emit_probe_rows() {
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Right,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::RightMark,
+        ] {
+            let plan = probe_join(hashed(collected_join(join_type, false)), "k");
+            let (input, keys) = only_join_filter(plan);
+            assert!(input.is::<DataSourceExec>(), "{join_type}");
+            assert_eq!(keys, "k@1", "{join_type}");
+        }
+        for (join_type, build_key) in [
+            (JoinType::Left, false),
+            (JoinType::Full, false),
+            (JoinType::Inner, true),
+        ] {
+            let plan = probe_join(hashed(collected_join(join_type, build_key)), "k");
+            let (input, _) = only_join_filter(plan);
+            assert!(input.is::<HashJoinExec>(), "{join_type}");
+        }
     }
 
     #[test]
