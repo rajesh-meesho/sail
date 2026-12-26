@@ -175,6 +175,9 @@ pub struct TaskStreamKeySet {
     /// Whether the reader releases the streams, which it will not read.
     /// The tasks that write the streams learn so, and the reader gets no data.
     pub release: bool,
+    /// The columns that the reader takes from the streams, by their positions.
+    /// All columns when absent.
+    pub projection: Option<Vec<usize>>,
 }
 
 impl TaskStreamKeySet {
@@ -199,6 +202,7 @@ impl From<TaskStreamKey> for TaskStreamKeySet {
             tasks: vec![(key.partition, key.attempt)],
             channels: vec![key.channel],
             release: false,
+            projection: None,
         }
     }
 }

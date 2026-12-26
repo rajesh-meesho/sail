@@ -5,18 +5,19 @@ use std::sync::Arc;
 use arrow_flight::FlightData;
 use arrow_flight::decode::FlightRecordBatchStream;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::internal_datafusion_err;
 use futures::{Stream, TryStreamExt};
 use prost::Message;
 use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::array::record_batch::cast_record_batch_positionally;
-use sail_common_datafusion::error::RemoteError;
+use sail_common_datafusion::error::{NonRetryableError, RemoteError};
 use tokio::sync::OnceCell;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::{DriverId, TaskStreamKeySet};
 use crate::rpc::{ClientBuilder, ClientOptions};
 use crate::stream::error::TaskStreamError;
-use crate::stream::r#gen::{DriverTaskStreamTicket, TaskStreamTicket};
+use crate::stream::r#gen::{DriverTaskStreamTicket, TaskStreamProjection, TaskStreamTicket};
 use crate::stream::reader::TaskStreamSource;
 use crate::stream::service::transport::FlightClient;
 
@@ -62,6 +63,9 @@ impl TaskStreamFlightClient {
             attempt: keys.tasks.iter().map(|x| x.1 as u64).collect(),
             channel: keys.channels.iter().map(|&x| x as u64).collect(),
             release: keys.release,
+            projection: keys.projection.map(|columns| TaskStreamProjection {
+                columns: columns.into_iter().map(|x| x as u64).collect(),
+            }),
         };
         let ticket = match self.inner.owner {
             TaskStreamOwner::Driver { driver_id } => {
@@ -122,9 +126,19 @@ pub(super) fn decode_task_stream(
     // The Flight data encoder may have issue with the `LargeList` data type, causing
     // schema mismatch. As a workaround, here we cast the record batch to the expected schema.
     // https://github.com/apache/arrow-rs/issues/10291
+    // The cast pairs columns by position, so a batch with other columns than the schema
+    // is an error rather than a batch of its first columns. A retry would get the same batch.
     let stream = stream.and_then(move |batch| {
         let result = if batch.schema().as_ref() == schema.as_ref() {
             Ok(batch)
+        } else if batch.num_columns() != schema.fields().len() {
+            Err(TaskStreamError::External(Arc::new(
+                NonRetryableError::wrap(internal_datafusion_err!(
+                    "a task stream has a batch with {} columns for a schema with {}",
+                    batch.num_columns(),
+                    schema.fields().len()
+                )),
+            )))
         } else {
             cast_record_batch_positionally(batch, schema.clone())
                 .map_err(|e| TaskStreamError::External(Arc::new(e)))

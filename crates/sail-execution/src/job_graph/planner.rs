@@ -1979,7 +1979,10 @@ fn stage_input_exec(
     mode: InputMode,
     properties: Arc<PlanProperties>,
 ) -> Arc<dyn ExecutionPlan> {
-    Arc::new(StageInputExec::new(StageInput { stage, mode }, properties))
+    Arc::new(StageInputExec::new(
+        StageInput::new(stage, mode),
+        properties,
+    ))
 }
 
 fn stage_properties_with_unknown_partitioning(
@@ -3830,6 +3833,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
 
@@ -3843,6 +3847,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
     }
@@ -4233,6 +4238,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
         assert!(matches!(graph.stages()[1].mode, OutputMode::Blocking));
@@ -4241,6 +4247,7 @@ mod tests {
             [StageInput {
                 stage: 1,
                 mode: InputMode::Forward,
+                ..
             }]
         ));
     }
@@ -4262,6 +4269,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
     }
@@ -4332,6 +4340,7 @@ mod tests {
                 [StageInput {
                     stage: 0,
                     mode: InputMode::Rescale { partitions },
+                    ..
                 }] if *partitions == output_partitions
             ));
         }
@@ -4362,7 +4371,8 @@ mod tests {
                 graph.stages[1].inputs.as_slice(),
                 [StageInput {
                     stage: 0,
-                    mode: InputMode::Rescale { partitions: 1 }
+                    mode: InputMode::Rescale { partitions: 1 },
+                    ..
                 }]
             ));
         }
@@ -4628,6 +4638,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
     }
@@ -5005,6 +5016,7 @@ mod tests {
             [StageInput {
                 stage: 0,
                 mode: InputMode::Shuffle,
+                ..
             }]
         ));
         assert!(matches!(
@@ -5012,6 +5024,7 @@ mod tests {
             [StageInput {
                 stage: 1,
                 mode: InputMode::Merge,
+                ..
             }]
         ));
         // The tasks under the merge cannot wait for it, since the merge may need the
@@ -5027,7 +5040,7 @@ mod tests {
         let stage = |inputs: Vec<(usize, InputMode)>| Stage {
             inputs: inputs
                 .into_iter()
-                .map(|(stage, mode)| StageInput { stage, mode })
+                .map(|(stage, mode)| StageInput::new(stage, mode))
                 .collect(),
             plan: empty_plan(),
             group: String::new(),

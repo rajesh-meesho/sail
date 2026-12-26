@@ -562,6 +562,24 @@ impl fmt::Display for TaskPlacement {
 pub struct StageInput {
     pub stage: usize,
     pub mode: InputMode,
+    /// The columns of the input stage that the reader takes, by their positions in the rows
+    /// that the stage writes. All columns when absent.
+    pub projection: Option<Vec<usize>>,
+}
+
+impl StageInput {
+    pub fn new(stage: usize, mode: InputMode) -> Self {
+        Self {
+            stage,
+            mode,
+            projection: None,
+        }
+    }
+
+    pub fn with_projection(mut self, projection: Option<Vec<usize>>) -> Self {
+        self.projection = projection;
+        self
+    }
 }
 
 impl From<&StageInput> for sail_system_store::types::StageInput {
@@ -575,7 +593,11 @@ impl From<&StageInput> for sail_system_store::types::StageInput {
 
 impl fmt::Display for StageInput {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "StageInput(stage={}, mode={})", self.stage, self.mode)
+        write!(f, "StageInput(stage={}, mode={}", self.stage, self.mode)?;
+        if let Some(projection) = &self.projection {
+            write!(f, ", projection={projection:?}")?;
+        }
+        write!(f, ")")
     }
 }
 

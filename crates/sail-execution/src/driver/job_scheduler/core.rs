@@ -1168,6 +1168,7 @@ impl<'a> TaskInputBuilder<'a> {
             stage: self.input.stage,
             locator: Arc::new(locator),
             replicated: matches!(self.input.mode, InputMode::Merge | InputMode::Broadcast),
+            projection: self.input.projection.clone(),
         })
     }
 
@@ -2230,10 +2231,7 @@ pub(super) mod tests {
         }
         // Exercise the routing builder with a forward edge of the same partition shape.
         // Partitions 2 and 3 have attempts, but their regions have no assignments yet.
-        let edge = StageInput {
-            stage: 0,
-            mode: InputMode::Forward,
-        };
+        let edge = StageInput::new(0, InputMode::Forward);
         let consumer = key(1, 0, 0);
         let original = TaskInputBuilder::try_new(&job, &consumer, &edge, &assignments)?.build()?;
         let TaskInputLocator::Worker { keys } = original.locator.as_ref() else {

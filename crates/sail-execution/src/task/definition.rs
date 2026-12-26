@@ -27,6 +27,9 @@ pub struct TaskInput {
     /// Whether each consumer task reads its own replica of the input streams,
     /// as for merge and broadcast inputs, rather than one consumer partition per stream.
     pub replicated: bool,
+    /// The columns of the input streams that the consumer task reads, by their positions.
+    /// All columns when absent.
+    pub projection: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,11 +152,15 @@ impl From<TaskInput> for r#gen::TaskInput {
             stage,
             locator,
             replicated,
+            projection,
         } = value;
         r#gen::TaskInput {
             stage: stage as u64,
             locator: Some(locator.as_ref().clone().into()),
             replicated,
+            projection: projection.map(|columns| r#gen::TaskInputProjection {
+                columns: columns.into_iter().map(|x| x as u64).collect(),
+            }),
         }
     }
 }
@@ -174,6 +181,9 @@ impl TryFrom<r#gen::TaskInput> for TaskInput {
             stage: value.stage as usize,
             locator: Arc::new(locator),
             replicated: value.replicated,
+            projection: value
+                .projection
+                .map(|projection| projection.columns.into_iter().map(|x| x as usize).collect()),
         })
     }
 }
@@ -659,6 +669,30 @@ mod tests {
             TaskOutputLocator::try_from(locator)?,
             TaskOutputLocator::Pipelined { bounded: false, .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn task_input_keeps_its_projection() -> Result<(), ExecutionError> {
+        for projection in [None, Some(vec![]), Some(vec![3, 1])] {
+            let input = TaskInput {
+                stage: 2,
+                locator: Arc::new(TaskInputLocator::Worker {
+                    keys: vec![vec![(
+                        WorkerId::from(1),
+                        TaskInputKey {
+                            partition: 0,
+                            attempt: 0,
+                            channel: 0,
+                        },
+                    )]],
+                }),
+                replicated: true,
+                projection: projection.clone(),
+            };
+            let input = TaskInput::try_from(r#gen::TaskInput::from(input))?;
+            assert_eq!(input.projection, projection);
+        }
         Ok(())
     }
 }

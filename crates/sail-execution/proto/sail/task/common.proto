@@ -15,6 +15,12 @@ message TaskInput {
   TaskInputLocator locator = 2;
   // Whether each consumer task reads its own replica of the input streams.
   bool replicated = 3;
+  // The columns that the consumer task reads. All columns when absent.
+  TaskInputProjection projection = 4;
+}
+
+message TaskInputProjection {
+  repeated uint64 columns = 1;
 }
 
 message TaskInputLocator {
