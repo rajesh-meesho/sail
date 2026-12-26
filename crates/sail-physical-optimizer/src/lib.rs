@@ -153,11 +153,11 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(RemoveSatisfiedKeyDistribution));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
     // Runs once the rules that change the partitioning of the join inputs have run.
-    if options.partition_joins_over_partitioned_inputs {
-        rules.push(Arc::new(
-            partitioned_join::PartitionCollectLeftJoinOverPartitionedInputs,
-        ));
-    }
+    rules.push(Arc::new(
+        partitioned_join::PartitionCollectLeftJoinOverPartitionedInputs::new(
+            options.partition_joins_over_partitioned_inputs,
+        ),
+    ));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
     // Runs after the rules that match file scans by their type, since it wraps scans.

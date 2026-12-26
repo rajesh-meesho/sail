@@ -25,9 +25,18 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 /// low below joins with filtered tables; this choice needs no estimate, since no row moves
 /// that did not move before. It runs after the distribution requirements are enforced, when
 /// the repartitions that place the rows exist, and only when the hash partitioning of each
-/// input comes from hash repartitions, as [`partitioned_by_repartitions`] checks.
-#[derive(Debug, Default)]
-pub struct PartitionCollectLeftJoinOverPartitionedInputs;
+/// input comes from hash repartitions, as [`partitioned_by_repartitions`] checks. A rule that
+/// is not enabled leaves the plan as it is.
+#[derive(Debug)]
+pub struct PartitionCollectLeftJoinOverPartitionedInputs {
+    enabled: bool,
+}
+
+impl PartitionCollectLeftJoinOverPartitionedInputs {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+}
 
 impl PhysicalOptimizerRule for PartitionCollectLeftJoinOverPartitionedInputs {
     fn optimize(
@@ -35,6 +44,9 @@ impl PhysicalOptimizerRule for PartitionCollectLeftJoinOverPartitionedInputs {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !self.enabled {
+            return Ok(plan);
+        }
         let result = plan.transform_up(|node| {
             let Some(join) = node.downcast_ref::<HashJoinExec>() else {
                 return Ok(Transformed::no(node));
@@ -213,7 +225,7 @@ mod tests {
 
     #[test]
     fn joins_over_inputs_partitioned_on_the_keys_are_partitioned() -> Result<()> {
-        let rule = PartitionCollectLeftJoinOverPartitionedInputs;
+        let rule = PartitionCollectLeftJoinOverPartitionedInputs::new(true);
         let config = ConfigOptions::default();
         for join_type in [
             JoinType::Inner,
@@ -238,8 +250,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_that_is_not_enabled_keeps_the_joins() -> Result<()> {
+        let rule = PartitionCollectLeftJoinOverPartitionedInputs::new(false);
+        let plan = join(
+            hashed(&[("a", 0), ("b", 1)], 4)?,
+            hashed(&[("a", 0), ("b", 1)], 4)?,
+            JoinType::Inner,
+        )?;
+        let optimized = rule.optimize(plan, &ConfigOptions::default())?;
+        assert_eq!(mode(&optimized), Some(PartitionMode::CollectLeft));
+        Ok(())
+    }
+
+    #[test]
     fn joins_over_inputs_partitioned_otherwise_are_kept() -> Result<()> {
-        let rule = PartitionCollectLeftJoinOverPartitionedInputs;
+        let rule = PartitionCollectLeftJoinOverPartitionedInputs::new(true);
         let config = ConfigOptions::default();
         for (build, probe) in [
             // Keys in another order.
@@ -264,7 +289,7 @@ mod tests {
 
     #[test]
     fn joins_over_collect_left_joins_of_the_left_types_are_kept() -> Result<()> {
-        let rule = PartitionCollectLeftJoinOverPartitionedInputs;
+        let rule = PartitionCollectLeftJoinOverPartitionedInputs::new(true);
         let config = ConfigOptions::default();
         for join_type in [JoinType::Left, JoinType::LeftAnti, JoinType::Full] {
             // The join below keeps its mode, since its build side has no hash partitioning.
@@ -289,7 +314,7 @@ mod tests {
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
         use datafusion::physical_plan::sorts::sort::SortExec;
 
-        let rule = PartitionCollectLeftJoinOverPartitionedInputs;
+        let rule = PartitionCollectLeftJoinOverPartitionedInputs::new(true);
         let config = ConfigOptions::default();
         let projected = |input: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
             let exprs = ["a", "b"].into_iter().enumerate().map(|(index, name)| {
