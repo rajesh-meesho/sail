@@ -252,6 +252,13 @@ impl ExecutionPlan for JoinFilterSummaryExec {
                     bloom_filter.insert(&values, batch.num_rows())?;
                 }
             }
+            log::debug!(
+                "join filter summary on {}: {rows} build rows",
+                keys.iter()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             let bloom_filter = bloom_filter.map(KeysBloomFilter::finish).transpose()?;
             summary_batch(Arc::clone(&schema), rows, summaries, bloom_filter.flatten())
         });

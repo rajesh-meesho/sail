@@ -83,18 +83,31 @@ fn add_join_filter(
             | JoinType::LeftMark
             | JoinType::RightSemi
     );
-    if *join.partition_mode() != PartitionMode::Partitioned
-        || !drops_unmatched_probe_rows
-        || join.null_equality() != NullEquality::NullEqualsNothing
-        || join.null_aware
-    {
+    if *join.partition_mode() != PartitionMode::Partitioned {
         return Ok(None);
+    }
+    if !drops_unmatched_probe_rows {
+        return no_join_filter(join, format_args!("it outputs unmatched probe rows"));
+    }
+    if join.null_equality() != NullEquality::NullEqualsNothing {
+        return no_join_filter(join, format_args!("its null keys match"));
+    }
+    if join.null_aware {
+        return no_join_filter(join, format_args!("it is null-aware"));
     }
     let (build_schema, probe_schema) = (join.left().schema(), join.right().schema());
     for (left, right) in join.on() {
-        let data_type = left.data_type(&build_schema)?;
-        if !is_join_filter_key_type(&data_type) || right.data_type(&probe_schema)? != data_type {
-            return Ok(None);
+        let (build_type, probe_type) = (
+            left.data_type(&build_schema)?,
+            right.data_type(&probe_schema)?,
+        );
+        if !is_join_filter_key_type(&build_type) || probe_type != build_type {
+            return no_join_filter(
+                join,
+                format_args!(
+                    "the keys {left} and {right} have types {build_type} and {probe_type}"
+                ),
+            );
         }
     }
     let (build_keys, probe_keys): (Vec<_>, Vec<_>) = join
@@ -105,7 +118,7 @@ fn add_join_filter(
     // The summary reads the rows that the build input shuffles, whose keys include the keys
     // of the build rows.
     let Some((shuffle, build_keys)) = find_build_shuffle(join.left(), build_keys)? else {
-        return Ok(None);
+        return no_join_filter(join, format_args!("the build keys reach no shuffle"));
     };
     let Some(shuffle_input) = shuffle
         .downcast_ref::<RepartitionExec>()
@@ -116,17 +129,23 @@ fn add_join_filter(
     let build_schema = shuffle.schema();
     let build_statistics = statistics.compute(shuffle.as_ref(), &StatisticsArgs::new())?;
     let Some(&rows) = build_statistics.num_rows.get_value() else {
-        return Ok(None);
+        return no_join_filter(join, format_args!("the build input has no row estimate"));
     };
     let bytes = match build_statistics.total_byte_size.get_value() {
         Some(&bytes) => bytes,
         None => estimated_bytes(rows, &build_schema),
     };
-    if rows > options.max_build_rows
-        || bytes > options.max_build_bytes
-        || !drops_rows(shuffle_input)?
-    {
-        return Ok(None);
+    if rows > options.max_build_rows {
+        return no_join_filter(join, format_args!("the build input has {rows} rows"));
+    }
+    if bytes > options.max_build_bytes {
+        return no_join_filter(
+            join,
+            format_args!("the build input has {bytes} bytes in {rows} rows"),
+        );
+    }
+    if !drops_rows(shuffle_input)? {
+        return no_join_filter(join, format_args!("the build input drops no rows"));
     }
     // The probe input must be much larger than the build input, or scan files when its size
     // is unknown, so that the rows it drops pay for reading the build input a second time in
@@ -139,7 +158,10 @@ fn add_join_filter(
         None => contains_file_scan(join.right())?,
     };
     if !large_probe {
-        return Ok(None);
+        return no_join_filter(
+            join,
+            format_args!("the probe input has {probe_rows:?} rows for {rows} build rows"),
+        );
     }
     let stage = Arc::new(OnceLock::new());
     let reference = Arc::new(JoinFilterBuildRefExec::new(
@@ -151,7 +173,7 @@ fn add_join_filter(
     // sized for the largest build input that gets a join filter.
     let summary = Arc::new(JoinFilterSummaryExec::try_new(
         reference,
-        build_keys,
+        build_keys.clone(),
         JoinFilterValueLimits {
             max_values: options.max_values,
             max_bytes: MAX_VALUE_BYTES,
@@ -166,7 +188,7 @@ fn add_join_filter(
         options.max_scan_wait,
     )?
     else {
-        return Ok(None);
+        return no_join_filter(join, format_args!("the probe keys reach no exchange"));
     };
     // The marker holds the repartitioning, so that the stage it records shuffles the rows that
     // the summary reads.
@@ -176,7 +198,37 @@ fn add_join_filter(
         stage,
     });
     let build = replace_node(join.left(), &shuffle, marker)?;
+    log::debug!(
+        "the hash join on {} gets join filter {id} with summary keys {}: the build input has {rows} rows and {bytes} bytes, and the probe input has {probe_rows:?} rows",
+        join_keys(join),
+        build_keys
+            .iter()
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(Some(replace_children(plan, vec![build, probe])?))
+}
+
+/// Logs why a partitioned hash join gets no join filter, and returns none.
+fn no_join_filter(
+    join: &HashJoinExec,
+    reason: std::fmt::Arguments,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    log::debug!(
+        "the hash join on {} gets no join filter: {reason}",
+        join_keys(join)
+    );
+    Ok(None)
+}
+
+/// The equality keys of the join, as they appear in its plan.
+fn join_keys(join: &HashJoinExec) -> String {
+    join.on()
+        .iter()
+        .map(|(left, right)| format!("{left} = {right}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The plan with `node`, which lies on its path of single inputs, replaced.
