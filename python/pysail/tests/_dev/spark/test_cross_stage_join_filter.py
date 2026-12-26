@@ -2,6 +2,7 @@
 
 # ruff: noqa: S608
 
+import collections
 import os
 import re
 from contextlib import contextmanager
@@ -306,6 +307,25 @@ def test_build_input_with_a_filtered_join(spark):
         ON f.id = b.k"""
     with settings(spark, datafusion__optimizer__default_filter_selectivity=1):
         check(spark, query, (count, total), filters=2)
+        # The build input of the outer join is a final aggregate over its shuffle.
+        check(spark, query.replace("SELECT f2.id", "SELECT DISTINCT f2.id"), (count, total), filters=2)
+
+
+def test_build_input_grouped_by_two_columns(spark):
+    # The key is the second grouping column, and the projection moves it. The HAVING filter
+    # drops keys that the summary still reads.
+    maxima = {}
+    for row in facts():
+        if row[3] < 3:  # noqa: PLR2004
+            maxima[row[2], row[1]] = max(maxima.get((row[2], row[1]), 0), row[3])
+    keys = collections.Counter(k for (_, k), m in maxima.items() if m > 0 and k is not None)
+    matched = [row for row in facts() if row[1] in keys]
+    expected = (sum(keys[row[1]] for row in matched), sum(keys[row[1]] * row[3] for row in matched))
+    query = """
+        SELECT count(*), sum(f.amt) FROM jf_facts f
+        JOIN (SELECT max(amt) AS x, fk AS k FROM jf_facts WHERE amt < 3 GROUP BY fk2, fk HAVING max(amt) > 0) b
+        ON f.fk = b.k"""
+    check(spark, query, expected, filters=1)
 
 
 def test_build_input_with_many_keys(spark):

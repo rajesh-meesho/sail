@@ -19,6 +19,7 @@ use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
 use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
@@ -196,16 +197,58 @@ fn replace_node(
 type BuildShuffle = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn PhysicalExpr>>);
 
 /// The hash repartitioning that the build input of a join reads, with the build keys over its
-/// output, or none.
+/// output, or none. The path to it passes aggregates that group by the keys, and
+/// projections and filters that keep the keys as columns, so that every key of the build rows
+/// is a key of the repartitioned rows. A filter above the repartitioning drops rows that the
+/// summary still reads, so the summary may have more keys than the build rows.
 fn find_build_shuffle(
     plan: &Arc<dyn ExecutionPlan>,
     keys: Vec<Arc<dyn PhysicalExpr>>,
 ) -> Result<Option<BuildShuffle>> {
-    let Some(repartition) = plan.downcast_ref::<RepartitionExec>() else {
+    if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
+        let hashed = matches!(repartition.partitioning(), Partitioning::Hash(..));
+        return Ok(hashed.then(|| (Arc::clone(plan), keys)));
+    }
+    if !columns(&keys) {
         return Ok(None);
-    };
-    let hashed = matches!(repartition.partitioning(), Partitioning::Hash(..));
-    Ok(hashed.then(|| (Arc::clone(plan), keys)))
+    }
+    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+        return find_build_shuffle(cooperative.input(), keys);
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let keys = keys_below_filter(filter, keys)?;
+        return find_build_shuffle(filter.input(), keys);
+    }
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let mapped = keys
+            .iter()
+            .map(|key| update_expr(key, projection.expr(), true))
+            .collect::<Result<Option<Vec<_>>>>()?;
+        return match mapped {
+            Some(mapped) if columns(&mapped) => find_build_shuffle(projection.input(), mapped),
+            _ => Ok(None),
+        };
+    }
+    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>()
+        && aggregate.group_expr().is_single()
+    {
+        // The grouping keys lead the output of the aggregate, and each one is the grouping
+        // expression of its position, which must be a column of the input.
+        let groups = aggregate.group_expr().expr();
+        let mut mapped = vec![];
+        for key in &keys {
+            let group = key
+                .downcast_ref::<Column>()
+                .and_then(|column| groups.get(column.index()))
+                .filter(|(expr, _)| expr.downcast_ref::<Column>().is_some());
+            let Some((expr, _)) = group else {
+                return Ok(None);
+            };
+            mapped.push(Arc::clone(expr));
+        }
+        return find_build_shuffle(aggregate.input(), mapped);
+    }
+    Ok(None)
 }
 
 /// The keys over the input of a filter, for keys that are columns of its output.
@@ -948,6 +991,140 @@ mod tests {
         let plan = join(JoinType::Inner, NullEquality::NullEqualsNothing, true);
         let plan = plan_join_filters(plan, &options).unwrap();
         assert!(!plan.exists(|node| Ok(node.is::<JoinFilterExec>())).unwrap());
+    }
+
+    #[test]
+    fn the_summary_reads_the_shuffle_below_a_final_aggregate_of_the_build() {
+        use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
+
+        let input = filtered_build();
+        let group_by = PhysicalGroupBy::new_single(vec![(key_of(&input, "k"), "k".to_string())]);
+        let partial = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                vec![],
+                vec![],
+                Arc::clone(&input),
+                input.schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let shuffle = hashed(Arc::clone(&partial));
+        let build = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                group_by.as_final(),
+                vec![],
+                vec![],
+                shuffle,
+                partial.schema(),
+            )
+            .unwrap(),
+        );
+        let plan = hash_join(
+            build,
+            hashed(rows(2000)),
+            "k",
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        );
+        let graph = JobGraph::try_new(Arc::clone(&plan), options()).unwrap();
+        let summary = only(stages_with::<JoinFilterSummaryExec>(&graph));
+        let build = only(input_of(&graph.stages[summary], |mode| {
+            matches!(mode, InputMode::Merge)
+        }));
+        // The summary reads the stage of the partial aggregate.
+        assert!(
+            graph.stages[build]
+                .plan
+                .exists(|node| Ok(node
+                    .downcast_ref::<AggregateExec>()
+                    .is_some_and(|a| matches!(a.mode(), AggregateMode::Partial))))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn the_summary_maps_the_build_keys_to_the_shuffled_columns() {
+        use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
+
+        // Rows (a, k) grouped by (a, k) below the shuffle, then filtered with a projection to
+        // (k, a), then projected to (a, k) again: the key is k@1 of the shuffled rows.
+        let input = two_columns(100);
+        let input = Arc::new(FilterExec::try_new(less_than(&input, "k", 10), input).unwrap())
+            as Arc<dyn ExecutionPlan>;
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (key_of(&input, "a"), "a".to_string()),
+            (key_of(&input, "k"), "k".to_string()),
+        ]);
+        let partial = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                vec![],
+                vec![],
+                Arc::clone(&input),
+                input.schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let shuffle = hashed(Arc::clone(&partial));
+        let last = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::FinalPartitioned,
+                group_by.as_final(),
+                vec![],
+                vec![],
+                shuffle,
+                partial.schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+        let filter = FilterExecBuilder::new(less_than(&last, "a", 50), Arc::clone(&last))
+            .apply_projection(Some(vec![1, 0]))
+            .unwrap()
+            .build()
+            .unwrap();
+        let filter = Arc::new(filter) as Arc<dyn ExecutionPlan>;
+        let projection = ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(key_of(&filter, "a"), "a"),
+                ProjectionExpr::new(key_of(&filter, "k"), "k"),
+            ],
+            filter,
+        )
+        .unwrap();
+        let plan = hash_join(
+            Arc::new(projection),
+            hashed(rows(2000)),
+            "k",
+            JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        );
+        let plan = plan_join_filters(plan, &join_filter_options()).unwrap();
+        let mut summaries = vec![];
+        plan.apply(|node| {
+            if let Some(summary) = node.downcast_ref::<JoinFilterSummaryExec>() {
+                summaries.push(
+                    summary
+                        .keys()
+                        .iter()
+                        .map(|k| k.to_string())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(summaries, vec![vec!["k@1".to_string()]]);
+        // The marker holds the shuffle itself.
+        assert!(
+            plan.exists(|node| Ok(node
+                .downcast_ref::<JoinFilterBuildExec>()
+                .is_some_and(|marker| marker.input.is::<RepartitionExec>())))
+                .unwrap()
+        );
     }
 
     #[test]
