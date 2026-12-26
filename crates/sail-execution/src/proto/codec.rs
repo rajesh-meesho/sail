@@ -2178,6 +2178,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_values,
                 max_bytes,
                 bloom_values,
+                max_input_rows,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2202,9 +2203,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     bloom_values: usize::try_from(bloom_values)
                         .map_err(|e| plan_datafusion_err!("{e}"))?,
                 };
-                Ok(Arc::new(JoinFilterSummaryExec::try_new(
-                    input, keys, limits,
-                )?))
+                let max_input_rows =
+                    usize::try_from(max_input_rows).map_err(|e| plan_datafusion_err!("{e}"))?;
+                Ok(Arc::new(
+                    JoinFilterSummaryExec::try_new(input, keys, limits)?
+                        .with_max_input_rows(max_input_rows),
+                ))
             }
             NodeKind::SkippableReduce(r#gen::SkippableReduceExecNode { input }) => {
                 Ok(Arc::new(SkippableReduceExec::new(
@@ -4255,6 +4259,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_values: summary.limits().max_values as u64,
                 max_bytes: summary.limits().max_bytes as u64,
                 bloom_values: summary.limits().bloom_values as u64,
+                max_input_rows: summary.max_input_rows() as u64,
             })
         } else if let Some(reduce) = node.downcast_ref::<SkippableReduceExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -11526,15 +11531,18 @@ mod tests {
         .build();
         let scan = DataSourceExec::from_data_source(scan) as Arc<dyn ExecutionPlan>;
         let key = Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>;
-        let summary = Arc::new(JoinFilterSummaryExec::try_new(
-            Arc::new(EmptyExec::new(scan.schema())),
-            vec![Arc::clone(&key)],
-            JoinFilterValueLimits {
-                max_values: 10,
-                max_bytes: 1024,
-                bloom_values: 1000,
-            },
-        )?) as Arc<dyn ExecutionPlan>;
+        let summary = Arc::new(
+            JoinFilterSummaryExec::try_new(
+                Arc::new(EmptyExec::new(scan.schema())),
+                vec![Arc::clone(&key)],
+                JoinFilterValueLimits {
+                    max_values: 10,
+                    max_bytes: 1024,
+                    bloom_values: 1000,
+                },
+            )?
+            .with_max_input_rows(5000),
+        ) as Arc<dyn ExecutionPlan>;
         let join_filter = JoinFilterExec::try_new(
             Arc::clone(&scan),
             Arc::clone(&summary),
@@ -11572,6 +11580,11 @@ mod tests {
             .downcast_ref::<JoinFilterExec>()
             .ok_or_else(|| plan_datafusion_err!("decoded plan is not a join filter"))?;
         assert_eq!(decoded.max_wait(), std::time::Duration::from_millis(250));
+        let summary = decoded
+            .summary()
+            .downcast_ref::<JoinFilterSummaryExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded summary is not a join filter summary"))?;
+        assert_eq!(summary.max_input_rows(), 5000);
         let scan = decoded
             .input()
             .downcast_ref::<DataSourceExec>()

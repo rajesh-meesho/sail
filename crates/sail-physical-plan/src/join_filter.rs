@@ -76,11 +76,19 @@ pub struct JoinFilterValueLimits {
     pub bloom_values: usize,
 }
 
+fn key_names(keys: &[Arc<dyn PhysicalExpr>]) -> String {
+    keys.iter()
+        .map(|key| key.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The schema of a summary: the number of rows, then the minimum, the maximum and the
 /// distinct values of each key, then the Bloom filter of the keys. A bound is null when no row
-/// has a non-null key. The values are null when they pass a limit.
+/// has a non-null key. The values are null when they pass a limit. Every column is null when
+/// the input has more rows than the summary reads.
 fn summary_schema(key_types: &[DataType]) -> SchemaRef {
-    let mut fields = vec![Field::new(ROWS_COLUMN, DataType::UInt64, false)];
+    let mut fields = vec![Field::new(ROWS_COLUMN, DataType::UInt64, true)];
     for (i, data_type) in key_types.iter().enumerate() {
         fields.push(Field::new(format!("min_{i}"), data_type.clone(), true));
         fields.push(Field::new(format!("max_{i}"), data_type.clone(), true));
@@ -100,6 +108,7 @@ pub struct JoinFilterSummaryExec {
     input: Arc<dyn ExecutionPlan>,
     keys: Vec<Arc<dyn PhysicalExpr>>,
     limits: JoinFilterValueLimits,
+    max_input_rows: usize,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -129,9 +138,19 @@ impl JoinFilterSummaryExec {
             input,
             keys,
             limits,
+            max_input_rows: usize::MAX,
             schema,
             properties,
         })
+    }
+
+    /// Sets the most rows that the summary reads of its input. At the batch that exceeds it,
+    /// the summary stops and summarizes nothing, so that the join filter keeps every row: the
+    /// statistics that admitted the join filter may be far below the real build input.
+    /// Without it, the summary reads all of its input.
+    pub fn with_max_input_rows(mut self, max_input_rows: usize) -> Self {
+        self.max_input_rows = max_input_rows;
+        self
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -145,22 +164,22 @@ impl JoinFilterSummaryExec {
     pub fn limits(&self) -> JoinFilterValueLimits {
         self.limits
     }
+
+    pub fn max_input_rows(&self) -> usize {
+        self.max_input_rows
+    }
 }
 
 impl DisplayAs for JoinFilterSummaryExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let keys = self
-            .keys
-            .iter()
-            .map(|key| key.to_string())
-            .collect::<Vec<_>>();
         write!(
             f,
-            "JoinFilterSummaryExec: keys=[{}], max_values={}, max_bytes={}, bloom_values={}",
-            keys.join(", "),
+            "JoinFilterSummaryExec: keys=[{}], max_values={}, max_bytes={}, bloom_values={}, max_input_rows={}",
+            key_names(&self.keys),
             self.limits.max_values,
             self.limits.max_bytes,
-            self.limits.bloom_values
+            self.limits.bloom_values,
+            self.max_input_rows
         )
     }
 }
@@ -209,11 +228,10 @@ impl ExecutionPlan for JoinFilterSummaryExec {
         let [input] = children.as_slice() else {
             return internal_err!("{} requires exactly one child", self.name());
         };
-        Ok(Arc::new(Self::try_new(
-            Arc::clone(input),
-            self.keys.clone(),
-            self.limits,
-        )?))
+        Ok(Arc::new(
+            Self::try_new(Arc::clone(input), self.keys.clone(), self.limits)?
+                .with_max_input_rows(self.max_input_rows),
+        ))
     }
 
     fn execute(
@@ -227,6 +245,7 @@ impl ExecutionPlan for JoinFilterSummaryExec {
         let input = Arc::clone(&self.input);
         let keys = self.keys.clone();
         let limits = self.limits;
+        let max_input_rows = self.max_input_rows;
         let schema = self.schema();
         let output = futures::stream::once(async move {
             let input_schema = input.schema();
@@ -239,11 +258,18 @@ impl ExecutionPlan for JoinFilterSummaryExec {
             } else {
                 None
             };
-            let mut rows = 0u64;
+            let mut rows = 0usize;
             let mut stream = execute_stream(input, context)?;
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
-                rows += batch.num_rows() as u64;
+                rows += batch.num_rows();
+                if rows > max_input_rows {
+                    log::debug!(
+                        "join filter summary on {}: stops after {rows} build rows",
+                        key_names(&keys)
+                    );
+                    return stopped_summary_batch(&schema);
+                }
                 let values = evaluate_keys(&keys, &batch)?;
                 for (values, summary) in values.iter().zip(summaries.iter_mut()) {
                     summary.update(values)?;
@@ -254,13 +280,15 @@ impl ExecutionPlan for JoinFilterSummaryExec {
             }
             log::debug!(
                 "join filter summary on {}: {rows} build rows",
-                keys.iter()
-                    .map(|key| key.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                key_names(&keys)
             );
             let bloom_filter = bloom_filter.map(KeysBloomFilter::finish).transpose()?;
-            summary_batch(Arc::clone(&schema), rows, summaries, bloom_filter.flatten())
+            summary_batch(
+                Arc::clone(&schema),
+                rows as u64,
+                summaries,
+                bloom_filter.flatten(),
+            )
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -407,6 +435,16 @@ impl KeysBloomFilter {
     }
 }
 
+/// The summary of an input with more rows than the summary reads, with every column null.
+fn stopped_summary_batch(schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| datafusion::arrow::array::new_null_array(field.data_type(), 1))
+        .collect();
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+}
+
 fn summary_batch(
     schema: SchemaRef,
     rows: u64,
@@ -445,6 +483,8 @@ enum JoinFilterPredicate {
     /// No probe row can find a match: the build has no rows, or a key that is null in every
     /// row.
     Nothing,
+    /// Every probe row may find a match: the summary stopped reading its input.
+    Everything,
     /// The probe rows for which the predicate is true, and whose keys the Bloom filter may
     /// contain when there is one. The scan gets the predicate.
     Rows {
@@ -562,15 +602,10 @@ impl JoinFilterExec {
 
 impl DisplayAs for JoinFilterExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let keys = self
-            .keys
-            .iter()
-            .map(|key| key.to_string())
-            .collect::<Vec<_>>();
         write!(
             f,
             "JoinFilterExec: keys=[{}], max_wait={}ms",
-            keys.join(", "),
+            key_names(&self.keys),
             self.max_wait.as_millis()
         )
     }
@@ -686,6 +721,7 @@ impl ExecutionPlan for JoinFilterExec {
                         })?;
                     dynamic.update(match &predicate {
                         JoinFilterPredicate::Nothing => lit(false),
+                        JoinFilterPredicate::Everything => lit(true),
                         JoinFilterPredicate::Rows { predicate, .. } => Arc::clone(predicate),
                     })?;
                     dynamic.mark_complete();
@@ -732,6 +768,8 @@ enum ProbeState {
         BoxFuture<'static, Result<JoinFilterPredicate>>,
         SendableRecordBatchStream,
     ),
+    /// The input rows are emitted as they come, since every row may find a match.
+    Passing(SendableRecordBatchStream),
     /// The input rows are filtered.
     Filtering {
         predicate: Arc<dyn PhysicalExpr>,
@@ -756,7 +794,8 @@ struct Probe {
     /// The time spent waiting for the summary before reading the input.
     wait_time: Time,
     input_rows: Count,
-    /// The input rows emitted before the summary arrived.
+    /// The input rows emitted without a filter: before the summary arrived, or after a summary
+    /// that stopped reading its input.
     unfiltered_rows: Count,
 }
 
@@ -822,6 +861,16 @@ impl Probe {
                         result => return Some(result),
                     }
                 }
+                ProbeState::Passing(mut input) => {
+                    let batch = input.next().await?;
+                    self.state = ProbeState::Passing(input);
+                    if let Ok(batch) = &batch {
+                        self.input_rows.add(batch.num_rows());
+                        self.unfiltered_rows.add(batch.num_rows());
+                        self.baseline.record_output(batch.num_rows());
+                    }
+                    return Some(batch);
+                }
                 ProbeState::Done => return None,
             }
         }
@@ -832,6 +881,7 @@ impl Probe {
     fn start(&mut self, predicate: JoinFilterPredicate, input: SendableRecordBatchStream) {
         self.state = match predicate {
             JoinFilterPredicate::Nothing => ProbeState::Done,
+            JoinFilterPredicate::Everything => ProbeState::Passing(input),
             JoinFilterPredicate::Rows {
                 predicate,
                 bloom_filter,
@@ -894,6 +944,9 @@ fn join_filter_predicate(
     else {
         return internal_err!("the first summary column must be the number of rows");
     };
+    if rows.is_null(0) {
+        return Ok(JoinFilterPredicate::Everything);
+    }
     if rows.value(0) == 0 {
         return Ok(JoinFilterPredicate::Nothing);
     }
@@ -1115,6 +1168,45 @@ mod tests {
         );
     }
 
+    fn stopping_summary(
+        partitions: Vec<Vec<RecordBatch>>,
+        max_input_rows: usize,
+    ) -> Arc<dyn ExecutionPlan> {
+        let input = TestMemoryExec::try_new_exec(&partitions, int_schema(), None).unwrap();
+        Arc::new(
+            JoinFilterSummaryExec::try_new(input, vec![key()], LIMITS)
+                .unwrap()
+                .with_max_input_rows(max_input_rows),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_summary_stops_at_the_batch_that_exceeds_its_rows() {
+        let partitions = vec![vec![
+            ints(vec![Some(1), Some(2)]),
+            ints(vec![Some(3), Some(4)]),
+        ]];
+        let row = summary_row(stopping_summary(partitions.clone(), 3)).await;
+        assert!(row.columns().iter().all(|column| column.is_null(0)));
+        let row = summary_row(stopping_summary(partitions, 4)).await;
+        assert_eq!(row.column(0).as_primitive::<UInt64Type>().value(0), 4);
+    }
+
+    #[tokio::test]
+    async fn the_filter_keeps_every_row_after_a_summary_that_stopped() {
+        let build = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1);
+        let probe = vec![
+            vec![ints(vec![Some(0), Some(1), Some(2)])],
+            vec![ints(vec![Some(3), Some(4), None])],
+        ];
+        let input = TestMemoryExec::try_new_exec(&probe, int_schema(), None).unwrap();
+        let (keys, filter) = probe_keys(input, build).await;
+        assert_eq!(keys.len(), 6);
+        let dynamic = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert!(dynamic.is_complete());
+        assert_eq!(dynamic.current().unwrap().to_string(), "true");
+    }
+
     #[tokio::test]
     async fn the_filter_uses_the_bloom_filter_when_the_build_has_many_values() {
         let limits = JoinFilterValueLimits {
@@ -1323,6 +1415,38 @@ mod tests {
         drop(summary_sender);
         assert!(stream.next().await.is_none());
         assert!(input_sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn the_filter_passes_every_row_after_a_late_summary_that_stopped() {
+        let stopped = stopping_summary(vec![vec![ints(vec![Some(3), Some(1)])]], 1);
+        let row = summary_row(Arc::clone(&stopped)).await;
+        let (summary_sender, late) = channel(stopped.schema());
+        let (input_sender, input) = channel(int_schema());
+        let exec = JoinFilterExec::try_new(input, late, vec![key()])
+            .unwrap()
+            .with_max_wait(Duration::ZERO);
+        let mut stream = exec.execute(0, SessionContext::new().task_ctx()).unwrap();
+        input_sender
+            .send(Ok(ints(vec![Some(0), Some(1)])))
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(keys_of(&first), vec![Some(0), Some(1)]);
+        summary_sender.send(Ok(row)).await.unwrap();
+        drop(summary_sender);
+        input_sender
+            .send(Ok(ints(vec![Some(2), None])))
+            .await
+            .unwrap();
+        drop(input_sender);
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(keys_of(&second), vec![Some(2), None]);
+        assert!(stream.next().await.is_none());
+        let metrics = exec.metrics().unwrap();
+        let count = |name| metrics.sum_by_name(name).unwrap().as_usize();
+        assert_eq!(count("input_rows"), 4);
+        assert_eq!(count("unfiltered_rows"), 4);
     }
 
     #[tokio::test]
