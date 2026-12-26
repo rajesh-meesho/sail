@@ -24,6 +24,7 @@ sail-iceberg = { path = "../sail-iceberg" }
 sail-function = { path = "../sail-function" }
 sail-logical-plan = { path = "../sail-logical-plan" }
 sail-physical-plan = { path = "../sail-physical-plan" }
+sail-physical-optimizer = { path = "../sail-physical-optimizer" }
 sail-telemetry = { path = "../sail-telemetry" }
 sail-system-store = { path = "../sail-system-store" }
 sail-catalog-system = { path = "../sail-catalog-system" }
