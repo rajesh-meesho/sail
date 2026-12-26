@@ -142,8 +142,10 @@ impl JobRunner for LocalJobRunner {
 /// Each task of a stage decodes its own copy of the plan, so the partitions of a stage cannot
 /// share state within a process. DataFusion's coordinated nested loop join fallback and its
 /// hash join dynamic filter both assume that every partition of the plan reports to
-/// process-local state, so both are disabled. Task-local TopK and aggregate dynamic filters
-/// remain enabled.
+/// process-local state, so both are disabled when the driver plans the job. A task can turn
+/// the hash join dynamic filters back on for its collected joins (see
+/// `task_runner::dynamic_filter`). Task-local TopK and aggregate dynamic filters remain
+/// enabled.
 pub fn apply_cluster_constraints(options: &mut ConfigOptions) {
     options.execution.enable_nlj_coordinated_fallback = false;
     options.optimizer.enable_join_dynamic_filter_pushdown = false;

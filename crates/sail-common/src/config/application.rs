@@ -249,6 +249,7 @@ pub struct ClusterConfig {
 #[serde(deny_unknown_fields)]
 pub struct JoinFilterConfig {
     pub enabled: bool,
+    pub broadcast_enabled: bool,
     pub max_build_rows: usize,
     pub max_build_bytes: usize,
     pub max_values: usize,

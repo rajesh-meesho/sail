@@ -38,6 +38,9 @@ pub struct DriverOptions {
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
     pub join_filter: Option<JoinFilterOptions>,
+    /// Whether the tasks of a job push the dynamic filters of their collected hash joins into
+    /// their scans.
+    pub broadcast_join_filter: bool,
     pub rpc_retry_strategy: RetryStrategy,
     pub runtime: RuntimeHandle,
 }
@@ -104,6 +107,7 @@ impl DriverOptions {
                         config.cluster.join_filter.max_scan_wait_ms,
                     ),
                 }),
+            broadcast_join_filter: config.cluster.join_filter.broadcast_enabled,
             runtime,
         })
     }

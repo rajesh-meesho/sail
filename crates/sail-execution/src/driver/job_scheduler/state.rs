@@ -13,6 +13,7 @@ use crate::driver::output::{JobOutputManager, JobOutputOutcome};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::JobGraph;
 use crate::job_runner::constrain_job_context;
+use crate::task_runner::with_broadcast_join_filters;
 use crate::worker::r#gen::JobSession;
 
 /// Tracks an aborted-write cleanup handle together with the stages that stage
@@ -86,10 +87,13 @@ impl JobState {
 }
 
 impl JobDescriptor {
+    /// `broadcast_join_filters` says whether the tasks of the job push the dynamic filters of
+    /// their collected hash joins into their scans.
     pub fn try_new(
         graph: JobGraph,
         state: JobState,
         context: Arc<TaskContext>,
+        broadcast_join_filters: bool,
     ) -> ExecutionResult<Self> {
         let stages = graph
             .stages()
@@ -104,8 +108,13 @@ impl JobDescriptor {
         let topology = JobTopology::try_new(&graph)?;
         let regions = TaskRegionDescriptor::new_regions(&topology);
         let range_shuffles = vec![RangeShuffleState::Sampling; graph.range_shuffles().len()];
-        let context = constrain_job_context(context);
-        let session = Arc::new(JobSession::capture(context.session_config().options())?);
+        let mut context = constrain_job_context(context);
+        let mut session = JobSession::capture(context.session_config().options())?;
+        if broadcast_join_filters {
+            context = with_broadcast_join_filters(&context);
+            session.broadcast_join_filters = true;
+        }
+        let session = Arc::new(session);
         Ok(Self {
             context,
             session,
@@ -395,7 +404,7 @@ mod tests {
                 join_filter: None,
             },
         )?;
-        let descriptor = JobDescriptor::try_new(graph, JobState::Draining, ctx.task_ctx())?;
+        let descriptor = JobDescriptor::try_new(graph, JobState::Draining, ctx.task_ctx(), false)?;
         assert!(
             !descriptor
                 .context

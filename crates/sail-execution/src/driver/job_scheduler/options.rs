@@ -15,6 +15,7 @@ pub struct JobSchedulerOptions {
     pub task_max_attempts: usize,
     pub shuffle_backend: ShuffleBackendKind,
     pub join_filter: Option<JoinFilterOptions>,
+    pub broadcast_join_filter: bool,
 }
 
 impl From<&DriverOptions> for JobSchedulerOptions {
@@ -25,6 +26,7 @@ impl From<&DriverOptions> for JobSchedulerOptions {
             task_max_attempts: options.task_max_attempts,
             shuffle_backend: options.shuffle_backend.clone(),
             join_filter: options.join_filter,
+            broadcast_join_filter: options.broadcast_join_filter,
         }
     }
 }

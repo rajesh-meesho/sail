@@ -113,6 +113,8 @@ message JobSession {
   optional string spark_time_zone = 3;
   // Non-Parquet DataFusion options whose defaults are set and that were unset on the driver.
   repeated string unset_options = 4;
+  // Whether tasks push the dynamic filters of their collected hash joins into their scans.
+  bool broadcast_join_filters = 5;
 }
 
 message RunTaskBatchResponse {
