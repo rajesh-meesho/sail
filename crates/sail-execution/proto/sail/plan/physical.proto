@@ -109,6 +109,8 @@ message ExtendedPhysicalPlanNode {
     HashJoinFallbackInputExecNode hash_join_fallback_input = 92;
     GroupingSetExpandExecNode grouping_set_expand = 93;
     SkippableReduceExecNode skippable_reduce = 94;
+    JoinFilterExecNode join_filter = 95;
+    JoinFilterSummaryExecNode join_filter_summary = 96;
   }
 }
 
@@ -1386,6 +1388,22 @@ message HashJoinFallbackInputExecNode {
 
 message SkippableReduceExecNode {
   bytes input = 1;
+}
+
+message JoinFilterExecNode {
+  bytes input = 1;
+  bytes summary = 2;
+  repeated bytes keys = 3;
+  bytes filter = 4;
+  uint64 max_wait_ms = 5;
+}
+
+message JoinFilterSummaryExecNode {
+  bytes input = 1;
+  repeated bytes keys = 2;
+  uint64 max_values = 3;
+  uint64 max_bytes = 4;
+  uint64 bloom_values = 5;
 }
 
 message StreamFilterExecNode {

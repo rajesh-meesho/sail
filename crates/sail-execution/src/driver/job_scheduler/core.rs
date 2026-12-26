@@ -79,6 +79,7 @@ impl JobScheduler {
             plan,
             crate::job_graph::JobGraphOptions {
                 shuffle_backend: self.options.shuffle_backend.clone(),
+                join_filter: self.options.join_filter,
             },
         )?;
         debug!("job {job_id} job graph \n{graph}");
@@ -2029,6 +2030,7 @@ pub(super) mod tests {
                     initial_stream_window_size: None,
                     initial_connection_window_size: None,
                 },
+                join_filter: None,
             },
         )?;
         let mut job =
@@ -2112,6 +2114,7 @@ pub(super) mod tests {
                     initial_stream_window_size: None,
                     initial_connection_window_size: None,
                 },
+                join_filter: None,
             },
         )?;
         let job =
@@ -2176,6 +2179,7 @@ pub(super) mod tests {
                     initial_stream_window_size: None,
                     initial_connection_window_size: None,
                 },
+                join_filter: None,
             },
         )?;
         let mut job =
@@ -2459,6 +2463,7 @@ pub(super) mod tests {
                         initial_stream_window_size: None,
                         initial_connection_window_size: None,
                     },
+                    join_filter: None,
                 },
             )?;
             JobDescriptor::try_new(graph, JobState::Draining, Arc::new(TaskContext::default()))
@@ -2999,7 +3004,13 @@ pub(super) mod tests {
                 table_path.clone(),
                 Uuid::new_v4(),
             ));
-            let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+            let graph = JobGraph::try_new(
+                plan,
+                JobGraphOptions {
+                    shuffle_backend,
+                    join_filter: None,
+                },
+            )?;
             let mut found = Vec::new();
             for (s, stage) in graph.stages().iter().enumerate() {
                 stage.plan.apply(|node| {
@@ -3068,7 +3079,13 @@ pub(super) mod tests {
             initial_stream_window_size: None,
             initial_connection_window_size: None,
         };
-        let graph = JobGraph::try_new(plan, JobGraphOptions { shuffle_backend })?;
+        let graph = JobGraph::try_new(
+            plan,
+            JobGraphOptions {
+                shuffle_backend,
+                join_filter: None,
+            },
+        )?;
         let context = Arc::new(TaskContext::default());
         context
             .runtime_env()

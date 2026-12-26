@@ -313,6 +313,53 @@
   default: "3"
   description: The maximum number of attempts for a task.
 
+- key: cluster.join_filter.enabled
+  type: boolean
+  default: "true"
+  description: |
+    Whether a partitioned hash join with a small build input drops the rows of its probe
+    input that cannot find a match before the probe input is shuffled. A summary of the
+    build keys gives their bounds, their distinct values when they are few, and a Bloom
+    filter of them. The probe scan also uses the bounds and the values to skip files and row
+    groups. It applies to the Flight shuffle backend.
+  experimental: true
+
+- key: cluster.join_filter.max_build_rows
+  type: number
+  default: "1000000"
+  description: |
+    The most rows that the build input of a join may have, by its statistics, for the join
+    to filter its probe input. The Bloom filter of the build keys is sized for this many
+    distinct keys, up to a fixed limit.
+  experimental: true
+
+- key: cluster.join_filter.max_build_bytes
+  type: number
+  default: "67108864"
+  description: |
+    The most bytes that the build input of a join may have, by its statistics, for the join
+    to filter its probe input.
+  experimental: true
+
+- key: cluster.join_filter.max_values
+  type: number
+  default: "150"
+  description: |
+    The most distinct values of a build key that a join filter lists. A key with more values
+    is filtered by its bounds and the Bloom filter.
+  experimental: true
+
+- key: cluster.join_filter.max_scan_wait_ms
+  type: number
+  default: "1000"
+  description: |
+    The longest time, in milliseconds, that a task waits for the summary of the build keys
+    before it reads a file scan that the join filter reaches, so that the scan can skip files
+    and row groups from the start. A task whose join filter does not reach a scan reads its
+    input at once. Either task filters its rows from the first batch after the summary
+    arrives.
+  experimental: true
+
 - key: cluster.rpc_retry_strategy.type
   type: string
   default: "fixed"

@@ -45,6 +45,7 @@ use sail_iceberg::physical_plan::{IcebergCommitExec, IcebergProcedureExec};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::coalesce::CoalesceExec;
+use sail_physical_plan::join_filter::JoinFilterExec;
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::lake_procedure::LakeProcedureExec;
 use sail_physical_plan::range::RangeExec;
@@ -57,6 +58,7 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
 use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
 
+use super::join_filter::{JoinFilterBuildExec, JoinFilterBuildRefExec, plan_join_filters};
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_graph::{
     InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
@@ -75,6 +77,14 @@ impl JobGraph {
         let plan = ensure_partitioned_hash_join_if_build_side_emits_unmatched_rows(plan)?;
         let plan = ensure_single_probe_partition_for_nested_loop_join(plan)?;
         let plan = ensure_worker_input_for_driver_commit(plan)?;
+        // The summary of a join filter reads the build shuffle a second time, as a Flight
+        // stream that the join and the summary each read.
+        let plan = match (&options.join_filter, &options.shuffle_backend) {
+            (Some(join_filter), ShuffleBackendKind::Flight { .. }) => {
+                plan_join_filters(plan, join_filter)?
+            }
+            _ => plan,
+        };
         let mut graph = Self {
             stages: vec![],
             schema: plan.schema(),
@@ -732,7 +742,23 @@ fn is_reproducible_build(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     Ok(true)
 }
 
-fn contains_file_scan(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+/// The stage of the first stage input of a planned subtree, which is the shuffle of a
+/// planned exchange.
+fn find_shuffle_stage(plan: &Arc<dyn ExecutionPlan>) -> ExecutionResult<usize> {
+    let mut stage = None;
+    plan.apply(|node| {
+        if let Some(input) = node.downcast_ref::<StageInputExec<StageInput>>() {
+            stage = Some(input.input().stage);
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    stage.ok_or_else(|| {
+        ExecutionError::InternalError("a planned exchange must read a stage".to_string())
+    })
+}
+
+pub(super) fn contains_file_scan(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     plan.exists(|node| {
         Ok(node.downcast_ref::<DataSourceExec>().is_some_and(|source| {
             source
@@ -764,6 +790,54 @@ fn plan_job_graph_stages(
     // in full, so it is not materialized again as a shared build relation below.
     if let Some(reference) = plan.downcast_ref::<StageInputExec<SharedCteStage>>() {
         return create_shared_cte_input(reference, usage, graph, scalar_context);
+    }
+
+    if let Some(build) = plan.downcast_ref::<JoinFilterBuildExec>() {
+        let planned = plan_job_graph_stages(
+            Arc::clone(&build.input),
+            usage,
+            graph,
+            driver_stage_handling,
+            scalar_context,
+        )?;
+        let stage = find_shuffle_stage(&planned.plan)?;
+        if *build.stage.get_or_init(|| stage) != stage {
+            return Err(ExecutionError::InternalError(format!(
+                "the build input of join filter {} is planned as two stages",
+                build.id
+            )));
+        }
+        return Ok(planned);
+    }
+
+    // The join plans its build input, and so the stage that the reference reads, before
+    // its probe input, which holds the reference.
+    if let Some(reference) = plan.downcast_ref::<JoinFilterBuildRefExec>() {
+        let stage = *reference.stage.get().ok_or_else(|| {
+            ExecutionError::InternalError(format!(
+                "the build input of join filter {} is not planned",
+                reference.id
+            ))
+        })?;
+        let stage_plan = &graph.stages[stage].plan;
+        let types = |schema: datafusion::arrow::datatypes::SchemaRef| {
+            schema
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>()
+        };
+        if types(stage_plan.schema()) != types(reference.schema()) {
+            return Err(ExecutionError::InternalError(format!(
+                "join filter {} reads a stage with other columns than its build input",
+                reference.id
+            )));
+        }
+        let partitions = stage_plan.output_partitioning().partition_count();
+        let properties = stage_properties_with_unknown_partitioning(graph, stage, partitions)?;
+        return Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
+            stage_input_exec(stage, InputMode::Merge, properties),
+        ));
     }
 
     if matches!(usage, PartitionUsage::Shared)
@@ -881,6 +955,28 @@ fn plan_job_graph_stages(
                 DriverStageHandling::CreateStage,
                 scalar_context,
             )?,
+        ]
+    } else if plan.is::<JoinFilterExec>() {
+        // Every task reads the summary of the build keys, which is computed once.
+        let (input, summary) = plan.children().two()?;
+        let properties = Arc::clone(summary.properties());
+        let summary = plan_job_graph_stages(
+            Arc::clone(summary),
+            PartitionUsage::Once,
+            graph,
+            DriverStageHandling::CreateStage,
+            scalar_context,
+        )?;
+        let summary = create_shared_input(summary, graph, properties, scalar_context)?;
+        vec![
+            plan_job_graph_stages(
+                Arc::clone(input),
+                usage,
+                graph,
+                DriverStageHandling::CreateStage,
+                scalar_context,
+            )?,
+            PlannedSubtree::without_pending_scalar_subquery_expr(summary),
         ]
     } else if plan.is::<RangeChannelExec>() || plan.is::<RangeResampleExec>() {
         // Every task reads all of the second child, which is computed once: the split
@@ -2246,6 +2342,7 @@ mod tests {
                 initial_stream_window_size: None,
                 initial_connection_window_size: None,
             },
+            join_filter: None,
         }
     }
 
@@ -2256,6 +2353,7 @@ mod tests {
                 max_file_size: 1,
                 compression: ShuffleCompression::None,
             },
+            join_filter: None,
         }
     }
 
@@ -2269,6 +2367,7 @@ mod tests {
                 partition_split_threshold: 1_i64 << 30,
                 partition_split_mode: PartitionSplitMode::Soft,
             },
+            join_filter: None,
         }
     }
 
