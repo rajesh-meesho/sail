@@ -103,6 +103,18 @@ fn parquet_bounds_incompatible(source: &DataType, target: &DataType) -> bool {
             && (is_parquet_integer_target(target) || target.is_binary() || target.is_string()))
 }
 
+/// Whether `source` and `target` are different layouts of strings, or of binary values, such
+/// as a file that declares `Utf8View` in its embedded Arrow schema under a `Utf8` table.
+/// DataFusion reads footer statistics in the type the file declares and drops every statistic
+/// of a column whose bounds do not have the table type. Bounds of a dictionary have the type
+/// of its values.
+fn parquet_string_layouts_differ(source: &DataType, target: &DataType) -> bool {
+    let source = dictionary_value_type(source);
+    source != target
+        && ((source.is_string() && target.is_string())
+            || (source.is_binary() && target.is_binary()))
+}
+
 /// Spark day-time intervals use Arrow duration[us] over unannotated Parquet INT64.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum DurationHints {
@@ -642,6 +654,20 @@ impl ReadFormat for ParquetReadFormat {
                         {
                             Arc::clone(source)
                         }
+                        Ok(Some((_, source)))
+                            if parquet_string_layouts_differ(
+                                source.data_type(),
+                                field.data_type(),
+                            ) =>
+                        {
+                            Arc::new(
+                                field
+                                    .as_ref()
+                                    .clone()
+                                    .with_name(source.name())
+                                    .with_data_type(source.data_type().clone()),
+                            )
+                        }
                         Ok(Some((_, source))) if source.name() != field.name() => {
                             Arc::new(field.as_ref().clone().with_name(source.name()))
                         }
@@ -704,6 +730,15 @@ impl ReadFormat for ParquetReadFormat {
                         .unwrap_or(Precision::Absent);
                 }
                 *column = converted;
+            } else if parquet_string_layouts_differ(source.data_type(), field.data_type()) {
+                column.min_value = column
+                    .min_value
+                    .cast_to(field.data_type())
+                    .unwrap_or(Precision::Absent);
+                column.max_value = column
+                    .max_value
+                    .cast_to(field.data_type())
+                    .unwrap_or(Precision::Absent);
             }
             if field.data_type().is_floating() {
                 let non_null_count = match (num_rows, &column.null_count) {
@@ -720,12 +755,22 @@ impl ReadFormat for ParquetReadFormat {
             }
         }
         // Exact-name footer statistics cannot describe an ambiguous case-insensitive match.
-        let ordering =
-            if ambiguous_indices.is_empty() && file_schema.fields() == stats_schema.fields() {
-                ordering_from_parquet_metadata(&metadata, &file_schema)?
-            } else {
-                None
-            };
+        // A string read in another layout keeps its order.
+        let same_columns =
+            file_schema
+                .fields()
+                .iter()
+                .zip(stats_schema.fields())
+                .all(|(field, source)| {
+                    field.name() == source.name()
+                        && (field.data_type() == source.data_type()
+                            || parquet_string_layouts_differ(source.data_type(), field.data_type()))
+                });
+        let ordering = if ambiguous_indices.is_empty() && same_columns {
+            ordering_from_parquet_metadata(&metadata, &file_schema)?
+        } else {
+            None
+        };
         for index in ambiguous_indices {
             statistics.column_statistics[index] = ColumnStatistics::new_unknown();
         }

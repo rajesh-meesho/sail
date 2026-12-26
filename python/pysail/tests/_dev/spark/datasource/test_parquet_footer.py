@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import re
 from datetime import timedelta
 from decimal import Decimal
 
@@ -152,3 +153,70 @@ def test_parquet_string_from_variable_length_decimal(spark, variable_length_deci
     assert df.collect() == [("A",), ("\x00A",), ("\x00B",), ("B",), (None,)]
     assert df.selectExpr("min(s)", "max(s)", "count(s)").collect() == [("\x00A", "B", 4)]
     assert df.where("s < 'A'").collect() == [("\x00A",), ("\x00B",)]
+
+
+def _scan_statistics(spark, view):
+    text = spark.sql(f"EXPLAIN COST SELECT * FROM {view}").first()[0]  # noqa: S608
+    _, marker, plan = text.partition("== Physical Plan ==")
+    assert marker, text
+    return next(line for line in plan.splitlines() if "DataSourceExec" in line)
+
+
+@pytest.mark.parametrize(
+    ("text", "binary"),
+    [
+        (pa.string_view(), pa.binary_view()),
+        (pa.large_string(), pa.large_binary()),
+        (pa.dictionary(pa.int32(), pa.large_string()), pa.dictionary(pa.int32(), pa.large_binary())),
+    ],
+)
+def test_parquet_footer_statistics_of_other_string_layouts(spark, tmp_path, text, binary):
+    # Arrow writers record these layouts in the footer, and the table reads them as STRING and BINARY.
+    first = {"s": pa.array(["b", None, "a"]).cast(text), "b": pa.array([b"y", b"x", None]).cast(binary)}
+    second = {"s": pa.array(["c"], pa.string()), "b": pa.array([b"z"], pa.binary())}
+    pq.write_table(pa.table(first), tmp_path / "a.parquet")
+    pq.write_table(pa.table(second), tmp_path / "b.parquet")
+    df = spark.read.parquet(str(tmp_path))
+    df.createOrReplaceTempView("string_layouts")
+    try:
+        scan = _scan_statistics(spark, "string_layouts")
+        assert re.search(r'\(Col\[0\]: Min=\w+\(Utf8\("a"\)\) Max=\w+\(Utf8\("c"\)\) Null=\w+\(1\) ScanBytes=', scan), (
+            scan
+        )
+        assert re.search(
+            r'\(Col\[1\]: Min=\w+\(Binary\("120"\)\) Max=\w+\(Binary\("122"\)\) Null=\w+\(1\) ScanBytes=', scan
+        ), scan
+        assert df.selectExpr("min(s)", "max(s)", "count(s)", "min(b)", "max(b)", "count(b)").collect() == [
+            ("a", "c", 3, bytearray(b"x"), bytearray(b"z"), 3)
+        ]
+        assert df.where("s >= 'b'").count() == 2  # noqa: PLR2004
+        assert df.where("b < X'79'").count() == 1
+    finally:
+        spark.catalog.dropTempView("string_layouts")
+
+
+def test_parquet_footer_statistics_of_a_renamed_string_layout(spark, tmp_path):
+    pq.write_table(pa.table({"S": pa.array(["b", "a"], pa.string_view())}), tmp_path / "a.parquet")
+    spark.read.schema("s STRING").parquet(str(tmp_path)).createOrReplaceTempView("renamed_layout")
+    try:
+        scan = _scan_statistics(spark, "renamed_layout")
+        assert re.search(r'\(Col\[0\]: Min=\w+\(Utf8\("a"\)\) Max=\w+\(Utf8\("b"\)\) Null=\w+\(0\)', scan), scan
+    finally:
+        spark.catalog.dropTempView("renamed_layout")
+
+
+def test_parquet_footer_statistics_of_fixed_size_binary(spark, tmp_path):
+    pq.write_table(pa.table({"b": pa.array([b"abce", None, b"abcd"], pa.binary(4))}), tmp_path / "a.parquet")
+    df = spark.read.parquet(str(tmp_path))
+    df.createOrReplaceTempView("fixed_binary")
+    try:
+        scan = _scan_statistics(spark, "fixed_binary")
+        assert re.search(
+            r'\(Col\[0\]: Min=\w+\(Binary\("97,98,99,100"\)\) Max=\w+\(Binary\("97,98,99,101"\)\)', scan
+        ), (
+            df.schema,
+            scan,
+        )
+        assert df.where("b > X'61626364'").collect() == [(bytearray(b"abce"),)]
+    finally:
+        spark.catalog.dropTempView("fixed_binary")
