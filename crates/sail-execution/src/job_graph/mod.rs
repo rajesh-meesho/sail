@@ -39,8 +39,9 @@ pub struct JoinFilterOptions {
     /// The most rows that the build input may have by its statistics, and the distinct keys
     /// that the Bloom filter of the build keys is sized for, up to a fixed limit.
     pub max_build_rows: usize,
-    /// The most bytes that the build input may have by its statistics.
-    pub max_build_bytes: usize,
+    /// The most bytes that the columns of the build keys may have, by their statistics and
+    /// as the summary reads them.
+    pub max_build_key_bytes: usize,
     /// The most distinct values of a build key that the filter lists. A key with more values
     /// is filtered by its bounds and the Bloom filter.
     pub max_values: usize,

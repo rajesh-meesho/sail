@@ -5,7 +5,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinType, Result, Statistics, internal_err, plan_datafusion_err};
+use datafusion::common::{
+    DataFusionError, JoinType, Result, Statistics, internal_err, plan_datafusion_err,
+};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -820,6 +822,17 @@ fn plan_job_graph_stages(
             ))
         })?;
         let stage_plan = &graph.stages[stage].plan;
+        // The projection takes positions in the rows that the stage writes, which are the rows
+        // of its plan for the hash distribution of a build shuffle.
+        let stage_schema = match &reference.projection {
+            Some(projection) => Arc::new(
+                stage_plan
+                    .schema()
+                    .project(projection)
+                    .map_err(DataFusionError::from)?,
+            ),
+            None => stage_plan.schema(),
+        };
         let types = |schema: datafusion::arrow::datatypes::SchemaRef| {
             schema
                 .fields()
@@ -827,16 +840,23 @@ fn plan_job_graph_stages(
                 .map(|field| field.data_type().clone())
                 .collect::<Vec<_>>()
         };
-        if types(stage_plan.schema()) != types(reference.schema()) {
+        if types(stage_schema) != types(reference.schema()) {
             return Err(ExecutionError::InternalError(format!(
                 "join filter {} reads a stage with other columns than its build input",
                 reference.id
             )));
         }
         let partitions = stage_plan.output_partitioning().partition_count();
-        let properties = stage_properties_with_unknown_partitioning(graph, stage, partitions)?;
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(reference.schema()),
+            Partitioning::UnknownPartitioning(partitions),
+            stage_plan.pipeline_behavior(),
+            stage_plan.boundedness(),
+        ));
+        let input =
+            StageInput::new(stage, InputMode::Merge).with_projection(reference.projection.clone());
         return Ok(PlannedSubtree::without_pending_scalar_subquery_expr(
-            stage_input_exec(stage, InputMode::Merge, properties),
+            Arc::new(StageInputExec::new(input, properties)),
         ));
     }
 

@@ -124,6 +124,13 @@ def join_filters(spark, query):
     return [int(wait) for wait in re.findall(r"JoinFilterExec: .*max_wait=(\d+)ms", plan)]
 
 
+def projections(spark, query):
+    """The columns that each summary of a join filter reads of its build input, when not all."""
+    plan = spark.sql(f"EXPLAIN CODEGEN {query}").first()[0]
+    plan = plan[plan.index("== Distributed Plan ==") :]
+    return [[int(x) for x in p.split(",")] for p in re.findall(r"mode=Merge, projection=\[([\d, ]+)\]", plan)]
+
+
 def check(spark, query, expected, filters, waits=None):
     """Checks the rows of the query, and the number of its join filters in a cluster, the only
     mode whose job graph has them, with their waits for the summary when given."""
@@ -334,6 +341,66 @@ def test_build_input_with_many_keys(spark):
         SELECT count(*) FROM (SELECT id % 1000000 AS fk FROM range(4000000)) f
         JOIN (SELECT id AS k FROM range(1000000) WHERE id % 3 = 0) d ON f.fk = d.k"""
     check(spark, query, (1333336,), filters=1)
+
+
+def test_build_input_with_a_column_before_the_key(spark):
+    # The summary reads the key alone. The column before it has the same type and no value
+    # that a fact has, so a summary of that column would drop every fact. This guards the
+    # read on the same worker, where no column count is checked.
+    matched = matched_facts(few)
+    expected = (len(matched), sum(row[3] for row in matched), sum(-1 - row[1] for row in matched))
+    query = f"""
+        SELECT count(*), sum(f.amt), sum(b.p) FROM jf_facts f
+        JOIN (SELECT -1 - d.k AS p, d.k FROM jf_dimension d WHERE {FEW}) b ON f.fk = b.k"""
+    check(spark, query, expected, filters=1)
+    if os.environ.get("SAIL_MODE") == "local-cluster":
+        assert projections(spark, query) == [[1]]
+
+
+def test_build_input_with_string_and_nested_columns(spark):
+    matched = matched_facts(few)
+    expected = (
+        len(matched),
+        sum(row[3] for row in matched),
+        sum(len(f"payload-{row[1]}") for row in matched),
+        2 * len(matched),
+        sum(row[1] % 5 for row in matched),
+    )
+    query = f"""
+        SELECT count(*), sum(f.amt), sum(length(b.s)), sum(size(b.a)), sum(b.st.x) FROM jf_facts f
+        JOIN (
+            SELECT concat('payload-', d.k) AS s, array(d.k, d.k2) AS a, named_struct('x', d.k2) AS st, d.k
+            FROM jf_dimension d WHERE {FEW}
+        ) b ON f.fk = b.k"""
+    check(spark, query, expected, filters=1)
+    if os.environ.get("SAIL_MODE") == "local-cluster":
+        assert projections(spark, query) == [[3]]
+
+
+def test_build_key_computed_above_the_shuffle(spark):
+    # The build rows are grouped by (p, k) below the shuffle and the key is computed from k
+    # above it, so the summary computes the key from k alone.
+    matched = matched_facts(few)
+    expected = (len(matched), sum(row[3] for row in matched), sum(-1 - row[1] for row in matched))
+    query = f"""
+        SELECT count(*), sum(f.amt), sum(b.p) FROM jf_facts f
+        JOIN (SELECT p, k + 1 AS k1 FROM (SELECT DISTINCT -1 - d.k AS p, d.k FROM jf_dimension d WHERE {FEW})) b
+        ON f.fk + 1 = b.k1"""
+    check(spark, query, expected, filters=1)
+    if os.environ.get("SAIL_MODE") == "local-cluster":
+        assert projections(spark, query) == [[1]]
+
+
+def test_build_input_with_a_string_key_after_a_wide_payload(spark):
+    matched = matched_facts(few)
+    expected = (len(matched), sum(row[3] for row in matched), sum(200 + len(str(row[1])) for row in matched))
+    query = f"""
+        SELECT count(*), sum(f.amt), sum(length(b.w)) FROM jf_facts f
+        JOIN (SELECT concat(repeat('w', 200), d.k) AS w, concat('s', d.k) AS s FROM jf_dimension d WHERE {FEW}) b
+        ON f.s = b.s"""
+    check(spark, query, expected, filters=1)
+    if os.environ.get("SAIL_MODE") == "local-cluster":
+        assert projections(spark, query) == [[1]]
 
 
 def test_build_input_over_the_row_limit(spark):

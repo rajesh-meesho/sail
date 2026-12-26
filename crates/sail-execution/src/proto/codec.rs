@@ -2150,6 +2150,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_bytes,
                 bloom_values,
                 max_input_rows,
+                max_input_bytes,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2176,9 +2177,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 let max_input_rows =
                     usize::try_from(max_input_rows).map_err(|e| plan_datafusion_err!("{e}"))?;
+                let max_input_bytes =
+                    usize::try_from(max_input_bytes).map_err(|e| plan_datafusion_err!("{e}"))?;
                 Ok(Arc::new(
                     JoinFilterSummaryExec::try_new(input, keys, limits)?
-                        .with_max_input_rows(max_input_rows),
+                        .with_max_input(max_input_rows, max_input_bytes),
                 ))
             }
             NodeKind::SkippableReduce(r#gen::SkippableReduceExecNode { input }) => {
@@ -4214,6 +4217,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 max_bytes: summary.limits().max_bytes as u64,
                 bloom_values: summary.limits().bloom_values as u64,
                 max_input_rows: summary.max_input_rows() as u64,
+                max_input_bytes: summary.max_input_bytes() as u64,
             })
         } else if let Some(reduce) = node.downcast_ref::<SkippableReduceExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -11304,7 +11308,7 @@ mod tests {
                     bloom_values: 1000,
                 },
             )?
-            .with_max_input_rows(5000),
+            .with_max_input(5000, 1 << 20),
         ) as Arc<dyn ExecutionPlan>;
         let join_filter = JoinFilterExec::try_new(
             Arc::clone(&scan),
@@ -11348,6 +11352,7 @@ mod tests {
             .downcast_ref::<JoinFilterSummaryExec>()
             .ok_or_else(|| plan_datafusion_err!("decoded summary is not a join filter summary"))?;
         assert_eq!(summary.max_input_rows(), 5000);
+        assert_eq!(summary.max_input_bytes(), 1 << 20);
         let scan = decoded
             .input()
             .downcast_ref::<DataSourceExec>()

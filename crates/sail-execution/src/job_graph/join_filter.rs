@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     ColumnStatistics, JoinSide, JoinType, NullEquality, Result, internal_err,
@@ -17,6 +17,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, IsNotNullExpr};
 use datafusion::physical_expr::projection::update_expr;
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
@@ -130,21 +131,29 @@ fn add_join_filter(
         return internal_err!("the build input of a join filter must be shuffled");
     };
     let build_schema = shuffle.schema();
+    // The summary reads only the columns of the build keys.
+    let (projection, build_keys) = project_keys(&build_schema, build_keys)?;
+    let read_columns = match &projection {
+        Some(projection) => projection.clone(),
+        None => (0..build_schema.fields().len()).collect(),
+    };
     let build_statistics = statistics.compute(shuffle.as_ref(), &StatisticsArgs::new())?;
     let Some(&rows) = build_statistics.num_rows.get_value() else {
         return no_join_filter(join, format_args!("the build input has no row estimate"));
     };
-    let bytes = match build_statistics.total_byte_size.get_value() {
-        Some(&bytes) => bytes,
-        None => estimated_bytes(rows, &build_schema, &build_statistics.column_statistics),
-    };
+    let bytes = estimated_bytes(
+        rows,
+        &build_schema,
+        &build_statistics.column_statistics,
+        &read_columns,
+    );
     if rows > options.max_build_rows {
         return no_join_filter(join, format_args!("the build input has {rows} rows"));
     }
-    if bytes > options.max_build_bytes {
+    if bytes > options.max_build_key_bytes {
         return no_join_filter(
             join,
-            format_args!("the build input has {bytes} bytes in {rows} rows"),
+            format_args!("the build keys have {bytes} bytes in {rows} rows"),
         );
     }
     if !drops_rows(shuffle_input)? {
@@ -167,15 +176,16 @@ fn add_join_filter(
         );
     }
     let stage = Arc::new(OnceLock::new());
-    let reference = Arc::new(JoinFilterBuildRefExec::new(
+    let reference = Arc::new(JoinFilterBuildRefExec::try_new(
         id,
-        &shuffle,
+        &build_schema,
+        projection,
         Arc::clone(&stage),
-    ));
+    )?);
     // Every probe task receives the summary, so its lists stay short, and its Bloom filter is
     // sized for the largest build input that gets a join filter.
-    // The summary stops reading when the build input exceeds the row limit that its estimate
-    // is within.
+    // The summary stops reading when the build input exceeds the limits that its estimates
+    // are within.
     let summary = Arc::new(
         JoinFilterSummaryExec::try_new(
             reference,
@@ -186,7 +196,7 @@ fn add_join_filter(
                 bloom_values: options.max_build_rows.min(MAX_BLOOM_VALUES),
             },
         )?
-        .with_max_input_rows(options.max_build_rows),
+        .with_max_input(options.max_build_rows, options.max_build_key_bytes),
     ) as Arc<dyn ExecutionPlan>;
     let Some(probe) = place_join_filter(
         join.right(),
@@ -207,7 +217,7 @@ fn add_join_filter(
     });
     let build = replace_node(join.left(), &shuffle, marker)?;
     log::debug!(
-        "the hash join on {} gets join filter {id} with summary keys {}: the build input has {rows} rows and {bytes} bytes, and the probe input has {probe_rows:?} rows",
+        "the hash join on {} gets join filter {id} with summary keys {}: the build input has {rows} rows with {bytes} bytes of keys, and the probe input has {probe_rows:?} rows",
         join_keys(join),
         build_keys
             .iter()
@@ -363,27 +373,68 @@ const MAX_BLOOM_VALUES: usize = 4_000_000;
 /// The width assumed for a value of a type without a fixed width.
 const VARIABLE_WIDTH: usize = 32;
 
-/// The size of the rows, for statistics without one: the sum over the columns of the size
-/// that the statistics give, but at least the fixed width of the column, or an assumed width
-/// for a type without one, for each row. The size of a string column in a file can be far
-/// below the size of its values, as it is encoded with a dictionary.
-fn estimated_bytes(rows: usize, schema: &Schema, columns: &[ColumnStatistics]) -> usize {
-    schema
-        .fields()
+/// The size of the given columns of the rows: the fixed width of a column for each row, or, for
+/// a type without one, the size that the statistics give, but at least an assumed width for
+/// each row. The size of a string column in a file can be far below the size of its values,
+/// as it is encoded with a dictionary. The size of a fixed-width column in the statistics is not
+/// used, since above a join it can describe the rows of an input.
+fn estimated_bytes(
+    rows: usize,
+    schema: &Schema,
+    statistics: &[ColumnStatistics],
+    columns: &[usize],
+) -> usize {
+    columns
         .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            let width = field
-                .data_type()
-                .primitive_width()
-                .unwrap_or(VARIABLE_WIDTH);
-            let bytes = columns
+        .map(|&i| match schema.field(i).data_type().primitive_width() {
+            Some(width) => rows.saturating_mul(width),
+            None => statistics
                 .get(i)
                 .and_then(|column| column.byte_size.get_value().copied())
-                .unwrap_or(0);
-            bytes.max(rows.saturating_mul(width))
+                .unwrap_or(0)
+                .max(rows.saturating_mul(VARIABLE_WIDTH)),
         })
         .fold(0, usize::saturating_add)
+}
+
+/// The columns that build keys read, by their positions, and the keys over those columns.
+type ProjectedKeys = (Option<Vec<usize>>, Vec<Arc<dyn PhysicalExpr>>);
+
+/// The columns of the build input that the build keys read, by their positions, with the
+/// keys over those columns alone. There is no projection when the keys read every column, or
+/// none, as for a literal key.
+fn project_keys(schema: &Schema, keys: Vec<Arc<dyn PhysicalExpr>>) -> Result<ProjectedKeys> {
+    let mut columns = keys
+        .iter()
+        .flat_map(|key| {
+            collect_columns(key)
+                .into_iter()
+                .map(|column| column.index())
+        })
+        .collect::<Vec<_>>();
+    columns.sort_unstable();
+    columns.dedup();
+    if columns.is_empty() || columns.len() == schema.fields().len() {
+        return Ok((None, keys));
+    }
+    let keys = keys
+        .into_iter()
+        .map(|key| {
+            key.transform(|expr| {
+                let Some(column) = expr.downcast_ref::<Column>() else {
+                    return Ok(Transformed::no(expr));
+                };
+                let Ok(index) = columns.binary_search(&column.index()) else {
+                    return internal_err!("a build key reads a column outside its projection");
+                };
+                Ok(Transformed::yes(
+                    Arc::new(Column::new(column.name(), index)) as Arc<dyn PhysicalExpr>,
+                ))
+            })
+            .data()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((Some(columns), keys))
 }
 
 /// Whether the plan drops rows of its inputs by a predicate, a join or a limit, so that its
@@ -686,28 +737,44 @@ pub(super) struct JoinFilterBuildRefExec {
     pub(super) id: usize,
     /// The stage that [`JoinFilterBuildExec`] records.
     pub(super) stage: Arc<OnceLock<usize>>,
+    /// The columns of the stage that it reads, by their positions. All columns when absent.
+    pub(super) projection: Option<Vec<usize>>,
     properties: Arc<PlanProperties>,
 }
 
 impl JoinFilterBuildRefExec {
-    fn new(id: usize, build: &Arc<dyn ExecutionPlan>, stage: Arc<OnceLock<usize>>) -> Self {
+    fn try_new(
+        id: usize,
+        build_schema: &SchemaRef,
+        projection: Option<Vec<usize>>,
+        stage: Arc<OnceLock<usize>>,
+    ) -> Result<Self> {
+        let schema = match &projection {
+            Some(projection) => Arc::new(build_schema.project(projection)?),
+            None => Arc::clone(build_schema),
+        };
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(build.schema()),
+            EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Self {
+        Ok(Self {
             id,
             stage,
+            projection,
             properties,
-        }
+        })
     }
 }
 
 impl DisplayAs for JoinFilterBuildRefExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "JoinFilterBuildRefExec: id={}", self.id)
+        write!(f, "JoinFilterBuildRefExec: id={}", self.id)?;
+        if let Some(projection) = &self.projection {
+            write!(f, ", projection={projection:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -763,7 +830,7 @@ impl ExecutionPlan for JoinFilterBuildRefExec {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch};
-    use datafusion::arrow::datatypes::{Field, SchemaRef};
+    use datafusion::arrow::datatypes::Field;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::ScalarFunctionExpr;
@@ -790,7 +857,7 @@ mod tests {
     fn join_filter_options() -> JoinFilterOptions {
         JoinFilterOptions {
             max_build_rows: 1000,
-            max_build_bytes: 1 << 20,
+            max_build_key_bytes: 1 << 20,
             max_values: 150,
             max_scan_wait: Duration::from_secs(1),
         }
@@ -1016,16 +1083,26 @@ mod tests {
             byte_size,
             ..ColumnStatistics::new_unknown()
         };
+        let both = [0, 1];
         assert_eq!(
-            estimated_bytes(1000, &schema, &[]),
+            estimated_bytes(1000, &schema, &[], &both),
             1000 * (8 + VARIABLE_WIDTH)
         );
-        let columns = [sized(Precision::Absent), sized(Precision::Inexact(200_000))];
-        assert_eq!(estimated_bytes(1000, &schema, &columns), 8000 + 200_000);
+        // The size of a fixed-width column in the statistics is not taken.
+        let columns = [
+            sized(Precision::Inexact(900_000)),
+            sized(Precision::Inexact(200_000)),
+        ];
+        assert_eq!(
+            estimated_bytes(1000, &schema, &columns, &both),
+            8000 + 200_000
+        );
+        assert_eq!(estimated_bytes(1000, &schema, &columns, &[1]), 200_000);
+        assert_eq!(estimated_bytes(1000, &schema, &columns, &[0]), 8000);
         // A string column whose size in a file is below the assumed width of its values.
         let columns = [sized(Precision::Absent), sized(Precision::Inexact(500))];
         assert_eq!(
-            estimated_bytes(1000, &schema, &columns),
+            estimated_bytes(1000, &schema, &columns, &both),
             8000 + 1000 * VARIABLE_WIDTH
         );
     }
@@ -1356,11 +1433,55 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_reads_only_the_columns_of_its_keys() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("p", DataType::Utf8, true),
+            Field::new("k", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let column = |name, index| Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>;
+        let names = |keys: &[Arc<dyn PhysicalExpr>]| {
+            keys.iter().map(|key| key.to_string()).collect::<Vec<_>>()
+        };
+        // A key that is not the first column.
+        let (projection, keys) = project_keys(&schema, vec![column("k", 2)]).unwrap();
+        assert_eq!(projection, Some(vec![2]));
+        assert_eq!(names(&keys), ["k@0"]);
+        // A key over two columns, and a key used twice.
+        let sum = binary(column("b", 3), Operator::Plus, column("a", 0), &schema).unwrap();
+        let (projection, keys) =
+            project_keys(&schema, vec![sum, column("k", 2), column("k", 2)]).unwrap();
+        assert_eq!(projection, Some(vec![0, 2, 3]));
+        assert_eq!(names(&keys), ["b@2 + a@0", "k@1", "k@1"]);
+        // A literal key reads no column, and the summary then reads every column.
+        let (projection, keys) = project_keys(&schema, vec![lit(1i64)]).unwrap();
+        assert_eq!(projection, None);
+        assert_eq!(names(&keys), ["1"]);
+    }
+
+    /// The projection and the columns of each build reference in the plan.
+    fn build_references(plan: &Arc<dyn ExecutionPlan>) -> Vec<(Option<Vec<usize>>, Vec<String>)> {
+        let mut references = vec![];
+        plan.apply(|node| {
+            if let Some(reference) = node.downcast_ref::<JoinFilterBuildRefExec>() {
+                let schema = reference.schema();
+                let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+                references.push((reference.projection.clone(), columns));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        references
+    }
+
+    #[test]
     fn the_summary_maps_the_build_keys_to_the_shuffled_columns() {
         use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
 
         // Rows (a, k) grouped by (a, k) below the shuffle, then filtered with a projection to
-        // (k, a), then projected to (a, k) again: the key is k@1 of the shuffled rows.
+        // (k, a), then projected to (a, k) again: the key is k@1 of the shuffled rows, which
+        // the summary reads alone.
         let input = two_columns(100);
         let input = Arc::new(FilterExec::try_new(less_than(&input, "k", 10), input).unwrap())
             as Arc<dyn ExecutionPlan>;
@@ -1427,7 +1548,11 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
-        assert_eq!(summaries, vec![vec!["k@1".to_string()]]);
+        assert_eq!(summaries, vec![vec!["k@0".to_string()]]);
+        assert_eq!(
+            build_references(&plan),
+            vec![(Some(vec![1]), vec!["k".to_string()])]
+        );
         // The marker holds the shuffle itself.
         assert!(
             plan.exists(|node| Ok(node

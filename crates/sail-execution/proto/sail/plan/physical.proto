@@ -1398,6 +1398,7 @@ message JoinFilterSummaryExecNode {
   uint64 max_bytes = 4;
   uint64 bloom_values = 5;
   uint64 max_input_rows = 6;
+  uint64 max_input_bytes = 7;
 }
 
 message StreamFilterExecNode {
