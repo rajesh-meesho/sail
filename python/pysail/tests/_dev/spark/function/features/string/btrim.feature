@@ -189,8 +189,6 @@ Feature: btrim function
         | true  |
         | false |
 
-    # TODO: Make the shared decimal formatter honor Spark's non-ANSI BigDecimal.toString rules.
-    @sail-bug
     Scenario: btrim uses scientific notation for small decimals in legacy mode
       Given config spark.sql.ansi.enabled = false
       When query
