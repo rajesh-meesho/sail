@@ -846,6 +846,9 @@ fn handle_schema_evolution(
             }
         }
         Some(SchemaMode::Overwrite) => {
+            // The schema of a query replaces the table schema nullable at every level, as in
+            // Spark.
+            let input_schema = Arc::new(nullable_query_schema(input_schema));
             let candidate_kernel = strip_implicit_write_column_feature_metadata(
                 &StructType::try_from(input_schema.as_ref())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?,
