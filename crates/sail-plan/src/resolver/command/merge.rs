@@ -2256,7 +2256,7 @@ fn store_assignment_compatible(
     }
 }
 
-fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
+pub(super) fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
     match data_type {
         DataType::List(field)
         | DataType::ListView(field)
@@ -2267,7 +2267,7 @@ fn list_element_field(data_type: &DataType) -> Option<&FieldRef> {
     }
 }
 
-fn map_fields(data_type: &DataType) -> Option<(&Field, &Field)> {
+pub(super) fn map_fields(data_type: &DataType) -> Option<(&Field, &Field)> {
     let DataType::Map(entries, _) = data_type else {
         return None;
     };

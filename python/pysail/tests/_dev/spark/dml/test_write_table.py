@@ -59,6 +59,16 @@ def test_insert_into_by_name(spark):
     assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize("value", ["named_struct('a', 2, 'b', 3)", "array(named_struct('a', 2, 'b', 3))"])
+def test_insert_into_parquet_table_rejects_struct_fields_the_table_lacks(spark, tmp_path, value):
+    location = escape_sql_string_literal(str(tmp_path / "t2"))
+    column = "STRUCT<a: INT>" if value.startswith("named") else "ARRAY<STRUCT<a: INT>>"
+    spark.sql(f"CREATE TABLE t2 (id INT, s {column}) USING parquet LOCATION '{location}'")
+    with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
+        spark.sql(f"INSERT INTO t2 SELECT 1, {value}").collect()  # noqa: S608
+    assert spark.table("t2").count() == 0
+
+
 def test_insert_into_with_invalid_options(spark):
     df = spark.createDataFrame([(101, "Alice", 20)])
 
