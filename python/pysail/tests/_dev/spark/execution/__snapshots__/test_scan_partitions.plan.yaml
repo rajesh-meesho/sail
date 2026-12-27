@@ -150,6 +150,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -164,6 +167,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -181,7 +187,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -230,6 +236,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -246,13 +255,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -279,6 +300,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -291,6 +321,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -298,6 +331,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -315,7 +351,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -357,6 +393,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -366,13 +405,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -391,6 +442,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -533,6 +593,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -571,6 +634,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -607,10 +682,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -721,6 +808,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -735,6 +825,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -752,7 +845,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -801,6 +894,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -817,13 +913,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -850,6 +958,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -862,6 +979,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -869,6 +989,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -886,7 +1009,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -928,6 +1051,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -937,13 +1063,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -962,6 +1100,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -1105,6 +1252,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -1145,6 +1295,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -1172,10 +1334,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1293,6 +1467,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -1307,6 +1484,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -1324,7 +1504,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -1373,6 +1553,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1389,13 +1572,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -1422,6 +1617,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -1434,6 +1638,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -1441,6 +1648,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -1458,7 +1668,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -1500,6 +1710,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1509,13 +1722,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -1534,6 +1759,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -1677,6 +1911,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -1717,6 +1954,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -1744,10 +1993,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -1865,6 +2126,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -1879,6 +2143,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -1896,7 +2163,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -1945,6 +2212,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -1961,13 +2231,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -1994,6 +2276,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -2006,6 +2297,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -2013,6 +2307,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -2030,7 +2327,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -2072,6 +2369,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2081,13 +2381,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -2106,6 +2418,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -2248,6 +2569,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -2286,6 +2610,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -2322,10 +2658,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -2436,6 +2784,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -2450,6 +2801,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -2467,7 +2821,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -2516,6 +2870,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2532,13 +2889,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -2565,6 +2934,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -2577,6 +2955,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -2584,6 +2965,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -2601,7 +2985,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -2643,6 +3027,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -2652,13 +3039,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -2677,6 +3076,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -2820,6 +3228,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -2860,6 +3271,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -2887,10 +3310,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3008,6 +3443,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -3022,6 +3460,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -3039,7 +3480,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -3088,6 +3529,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3104,13 +3548,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -3137,6 +3593,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -3149,6 +3614,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -3156,6 +3624,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -3173,7 +3644,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -3215,6 +3686,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3224,13 +3698,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -3249,6 +3735,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -3392,6 +3887,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -3432,6 +3930,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -3459,10 +3969,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -3580,6 +4102,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -3594,6 +4119,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -3611,7 +4139,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -3660,6 +4188,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3676,13 +4207,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -3709,6 +4252,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -3721,6 +4273,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -3728,6 +4283,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -3745,7 +4303,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -3787,6 +4345,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -3796,13 +4357,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -3821,6 +4394,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -3963,6 +4545,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -4001,6 +4586,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -4037,10 +4634,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -4151,6 +4760,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -4165,6 +4777,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -4182,7 +4797,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -4231,6 +4846,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4247,13 +4865,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -4280,6 +4910,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -4292,6 +4931,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -4299,6 +4941,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -4316,7 +4961,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -4358,6 +5003,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4367,13 +5015,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -4392,6 +5052,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -4535,6 +5204,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -4575,6 +5247,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -4602,10 +5286,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:
@@ -4723,6 +5419,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     Projection: #1 AS #5
       Inner Join:  Filter: #1 = #4
@@ -4737,6 +5436,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -4754,7 +5456,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -4803,6 +5505,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4819,13 +5524,25 @@ data:
             Filter: ?table?.id % Int64(2) = Int64(0)
               TableScan: ?table?, partial_filters=[?table?.id % Int64(2) = Int64(0)]
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -4852,6 +5569,15 @@ data:
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after decorrelate_lateral_projection:
     SAME TEXT AS ABOVE
 
@@ -4864,6 +5590,9 @@ data:
     logical_plan after unions_to_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after wrap_row_order_sums:
+    SAME TEXT AS ABOVE
+
     logical_plan after simplify_expressions:
     SAME TEXT AS ABOVE
 
@@ -4871,6 +5600,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_down_left_semi_anti_join_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after pull_up_correlated_filters_above_partition_sensitive_nodes:
@@ -4888,7 +5620,7 @@ data:
     logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
-    logical_plan after restore_predicate_subquery_cast_keys:
+    logical_plan after project_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_predicate_subquery:
@@ -4930,6 +5662,9 @@ data:
     logical_plan after eliminate_outer_join:
     SAME TEXT AS ABOVE
 
+    logical_plan after eliminate_outer_join_below_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_sorts:
     SAME TEXT AS ABOVE
 
@@ -4939,13 +5674,25 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after outer_join_unmatched_to_anti_join:
+    SAME TEXT AS ABOVE
+
+    logical_plan after pull_up_outer_join_through_inner_joins:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
+    SAME TEXT AS ABOVE
+
+    logical_plan after multiple_distinct_aggregation_to_grouping_sets:
     SAME TEXT AS ABOVE
 
     logical_plan after single_distinct_aggregation_to_group_by:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_group_by_constant:
+    SAME TEXT AS ABOVE
+
+    logical_plan after unshared_conjunct_first:
     SAME TEXT AS ABOVE
 
     logical_plan after common_sub_expression_eliminate:
@@ -4964,6 +5711,15 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:
+    SAME TEXT AS ABOVE
+
+    logical_plan after share_approx_percentile_summaries:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_sliding_frame_aggregates:
+    SAME TEXT AS ABOVE
+
+    logical_plan after wrap_row_order_sums:
     SAME TEXT AS ABOVE
 
     logical_plan:
@@ -5107,6 +5863,9 @@ data:
     physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[#1@0 as #5]
@@ -5147,6 +5906,18 @@ data:
     physical_plan after TopKRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartialFirstRowPerKey:
+    SAME TEXT AS ABOVE
+
+    physical_plan after AggregateBeforeJoin:
+    SAME TEXT AS ABOVE
+
+    physical_plan after ExpandPartialGroupingSets:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardProjectionEvaluation:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
@@ -5174,10 +5945,22 @@ data:
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
+    physical_plan after PartitionCollectLeftJoinOverPartitionedInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteCollectLeftHashJoin:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PruneFilePartitionsAtExecution:
+    SAME TEXT AS ABOVE
+
+    physical_plan after HashJoinFallback:
+    SAME TEXT AS ABOVE
+
+    physical_plan after GuardBooleanEvaluation:
     SAME TEXT AS ABOVE
 
     physical_plan:

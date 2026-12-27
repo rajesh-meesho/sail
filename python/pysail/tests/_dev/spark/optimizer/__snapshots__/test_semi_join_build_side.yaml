@@ -11,7 +11,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)]
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -30,7 +30,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], NullsEqual: true
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -49,7 +49,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], filter=#1@0 < #9@1, projection=[#0@0]
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -68,7 +68,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], filter=#1@0 < #9@1, projection=[#0@0], NullsEqual: true
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -89,7 +89,7 @@ data:
                 RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=1
                   DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #0], file_type=parquet
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -108,7 +108,7 @@ data:
                 RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=1
                   DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #0], file_type=parquet
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -127,7 +127,7 @@ data:
                 RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=1
                   DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #0, ticket@1 as #1], file_type=parquet
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -146,7 +146,7 @@ data:
                 RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=1
                   DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #0, ticket@1 as #1], file_type=parquet
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -163,7 +163,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)]
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -182,7 +182,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], NullsEqual: true
                 ProjectionExec: expr=[#2@0 as #8]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -201,7 +201,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], filter=#1@0 < #9@1, projection=[#0@0]
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -220,7 +220,7 @@ data:
             AggregateExec: mode=SinglePartitioned, gby=[#0@0 as #0], aggr=[count(Int64(1))]
               HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(#8@0, #0@0)], filter=#1@0 < #9@1, projection=[#0@0], NullsEqual: true
                 ProjectionExec: expr=[#2@0 as #8, count(Int64(1))@1 as #9]
-                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[rank() PARTITION BY [semi_join_facts.#2] ORDER BY [count(Int64(1)) DESC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+                  PartitionedTopKExec: fn=rank, fetch=5, partition=[#2@0], order=[count(Int64(1))@1 DESC NULLS LAST], emit=[#4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[count(Int64(1))]
                       RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[count(Int64(1))]
@@ -265,8 +265,11 @@ data:
                   ProjectionExec: expr=[#2@0 as #4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
                       RepartitionExec: partitioning=Hash([#2@0, __grouping_id@1], 4), input_partitions=1
-                        AggregateExec: mode=Partial, gby=[(#2@0 as #2), (NULL as #2)], aggr=[]
-                          DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
+                        AggregateExec: mode=PartialReduce, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
+                          ProjectionExec: expr=[__sail_grouping_set_key_0@1 as #2, __sail_grouping_set_id@2 as __grouping_id]
+                            GroupingSetExpandExec: keys=[#2@0 as #2], sets=2
+                              AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
+                                DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
 ---
 name: "test_unsupported_or_larger_filter_keeps_build_side[reorder-off-swap-on-SELECT k, ticket FROM semi_join_facts GROUP BY k, ticket]"
 data:
@@ -343,8 +346,11 @@ data:
                   ProjectionExec: expr=[#2@0 as #4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
                       RepartitionExec: partitioning=Hash([#2@0, __grouping_id@1], 4), input_partitions=1
-                        AggregateExec: mode=Partial, gby=[(#2@0 as #2), (NULL as #2)], aggr=[]
-                          DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
+                        AggregateExec: mode=PartialReduce, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
+                          ProjectionExec: expr=[__sail_grouping_set_key_0@1 as #2, __sail_grouping_set_id@2 as __grouping_id]
+                            GroupingSetExpandExec: keys=[#2@0 as #2], sets=2
+                              AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
+                                DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
 ---
 name: "test_unsupported_or_larger_filter_keeps_build_side[reorder-on-swap-off-SELECT k, ticket FROM semi_join_facts GROUP BY k, ticket]"
 data:
@@ -421,8 +427,11 @@ data:
                   ProjectionExec: expr=[#2@0 as #4]
                     AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
                       RepartitionExec: partitioning=Hash([#2@0, __grouping_id@1], 4), input_partitions=1
-                        AggregateExec: mode=Partial, gby=[(#2@0 as #2), (NULL as #2)], aggr=[]
-                          DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
+                        AggregateExec: mode=PartialReduce, gby=[#2@0 as #2, __grouping_id@1 as __grouping_id], aggr=[]
+                          ProjectionExec: expr=[__sail_grouping_set_key_0@1 as #2, __sail_grouping_set_id@2 as __grouping_id]
+                            GroupingSetExpandExec: keys=[#2@0 as #2], sets=2
+                              AggregateExec: mode=Partial, gby=[#2@0 as #2], aggr=[]
+                                DataSourceExec: file_groups={1 group: [[<tmp>/facts/part-00000-<uuid>-c000.zstd.parquet]]}, projection=[k@0 as #2], file_type=parquet
 ---
 name: "test_unsupported_or_larger_filter_keeps_build_side[reorder-on-swap-on-SELECT k, ticket FROM semi_join_facts GROUP BY k, ticket]"
 data:

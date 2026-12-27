@@ -23,39 +23,38 @@ data:
       SortPreservingMergeExec: [#48@0 DESC NULLS LAST, #50@2 ASC, #49@1 ASC, #51@3 ASC], fetch=100
         SortExec: TopK(fetch=100), expr=[#48@0 DESC NULLS LAST, #50@2 ASC, #49@1 ASC, #51@3 ASC], preserve_partitioning=[true]
           ProjectionExec: expr=[#14@0 as #48, #10@1 as #49, #22@2 as #50, #0@3 as #51, #2@4 as #52, #11@5 as #53, #13@6 as #54, #15@7 as #55]
-            HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#28@1, #0@0), (#47@0, #19@7)], projection=[#14@5, #10@2, #22@8, #0@0, #2@1, #11@3, #13@4, #15@6]
+            HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#0@0, #28@1), (#19@7, #47@0)], projection=[#14@5, #10@2, #22@8, #0@0, #2@1, #11@3, #13@4, #15@6]
               CoalescePartitionsExec
-                ProjectionExec: expr=[min(partsupp.#31)@1 as #47, #28@0 as #28]
-                  AggregateExec: mode=FinalPartitioned, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
-                    RepartitionExec: partitioning=Hash([#28@0], 4), input_partitions=4
-                      AggregateExec: mode=Partial, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
-                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#44@0, #42@2)], projection=[#28@0, #31@1]
+                ProjectionExec: expr=[p_partkey@0 as #0, p_mfgr@1 as #2, s_name@3 as #10, s_address@4 as #11, s_phone@5 as #13, s_acctbal@6 as #14, s_comment@7 as #15, ps_supplycost@2 as #19, n_name@8 as #22]
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@9)], projection=[p_partkey@1, p_mfgr@2, ps_supplycost@3, s_name@4, s_address@5, s_phone@6, s_acctbal@7, s_comment@8, n_name@9]
+                    CoalescePartitionsExec
+                      FilterExec: r_name@1 = ASIA, projection=[r_regionkey@0]
+                        DataSourceExec: file_groups={1 group: [[<tmp>/region.parquet]]}, projection=[r_regionkey, r_name], file_type=parquet, predicate=r_name@1 = ASIA, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= ASIA AND ASIA <= r_name_max@1, required_guarantees=[r_name in (ASIA)]
+                    RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_nationkey@5, n_nationkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_supplycost@2, s_name@3, s_address@4, s_phone@6, s_acctbal@7, s_comment@8, n_name@10, n_regionkey@11]
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(ps_suppkey@2, s_suppkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_supplycost@3, s_name@5, s_address@6, s_nationkey@7, s_phone@8, s_acctbal@9, s_comment@10]
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_partkey@0, ps_partkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_suppkey@3, ps_supplycost@4]
+                            CoalescePartitionsExec
+                              FilterExec: p_size@3 = 48 AND p_type@2 LIKE %TIN, projection=[p_partkey@0, p_mfgr@1]
+                                DataSourceExec: file_groups={1 group: [[<tmp>/part.parquet]]}, projection=[p_partkey, p_mfgr, p_type, p_size], file_type=parquet, predicate=p_size@5 = 48 AND p_type@4 LIKE %TIN, pruning_predicate=p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 48 AND 48 <= p_size_max@1, required_guarantees=[p_size in (48)]
+                            DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+              ProjectionExec: expr=[min(partsupp.#31)@1 as #47, #28@0 as #28]
+                AggregateExec: mode=FinalPartitioned, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
+                  RepartitionExec: partitioning=Hash([#28@0], 4), input_partitions=4
+                    AggregateExec: mode=Partial, gby=[#28@0 as #28], aggr=[min(#31) as min(partsupp.#31)]
+                      HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#40@0, #36@2)], projection=[#28@0, #31@1]
+                        HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#44@0, #42@1)], projection=[#40@0]
                           CoalescePartitionsExec
                             ProjectionExec: expr=[r_regionkey@0 as #44]
                               FilterExec: r_name@1 = ASIA, projection=[r_regionkey@0]
                                 DataSourceExec: file_groups={1 group: [[<tmp>/region.parquet]]}, projection=[r_regionkey, r_name], file_type=parquet, predicate=r_name@1 = ASIA, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= ASIA AND ASIA <= r_name_max@1, required_guarantees=[r_name in (ASIA)]
-                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                            ProjectionExec: expr=[ps_partkey@1 as #28, ps_supplycost@2 as #31, n_regionkey@0 as #42]
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, ps_suppkey@1)], projection=[n_regionkey@1, ps_partkey@2, ps_supplycost@4]
-                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_nationkey@1, n_nationkey@0)], projection=[s_suppkey@0, n_regionkey@3]
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_nationkey], file_type=parquet
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                                DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-              ProjectionExec: expr=[p_partkey@0 as #0, p_mfgr@1 as #2, s_name@3 as #10, s_address@4 as #11, s_phone@5 as #13, s_acctbal@6 as #14, s_comment@7 as #15, ps_supplycost@2 as #19, n_name@8 as #22]
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@9)], projection=[p_partkey@1, p_mfgr@2, ps_supplycost@3, s_name@4, s_address@5, s_phone@6, s_acctbal@7, s_comment@8, n_name@9]
-                  CoalescePartitionsExec
-                    FilterExec: r_name@1 = ASIA, projection=[r_regionkey@0]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/region.parquet]]}, projection=[r_regionkey, r_name], file_type=parquet, predicate=r_name@1 = ASIA, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= ASIA AND ASIA <= r_name_max@1, required_guarantees=[r_name in (ASIA)]
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@5)], projection=[p_partkey@3, p_mfgr@4, ps_supplycost@5, s_name@6, s_address@7, s_phone@9, s_acctbal@10, s_comment@11, n_name@1, n_regionkey@2]
-                    DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, ps_suppkey@2)], projection=[p_partkey@7, p_mfgr@8, ps_supplycost@10, s_name@1, s_address@2, s_nationkey@3, s_phone@4, s_acctbal@5, s_comment@6]
-                      DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(p_partkey@0, ps_partkey@0)], projection=[p_partkey@0, p_mfgr@1, ps_suppkey@3, ps_supplycost@4]
-                          CoalescePartitionsExec
-                            FilterExec: p_size@3 = 48 AND p_type@2 LIKE %TIN, projection=[p_partkey@0, p_mfgr@1]
-                              DataSourceExec: file_groups={1 group: [[<tmp>/part.parquet]]}, projection=[p_partkey, p_mfgr, p_type, p_size], file_type=parquet, predicate=p_size@5 = 48 AND p_type@4 LIKE %TIN, pruning_predicate=p_size_null_count@2 != row_count@3 AND p_size_min@0 <= 48 AND 48 <= p_size_max@1, required_guarantees=[p_size in (48)]
-                          DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey, ps_suppkey, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey@0 as #40, n_regionkey@2 as #42], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#33@0, #29@1)], projection=[#28@2, #31@4, #36@1]
+                            DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey@0 as #33, s_nationkey@3 as #36], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                            DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey@0 as #28, ps_suppkey@1 as #29, ps_supplycost@3 as #31], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_derived_tpch_query_plan[03]"
 data:
@@ -268,12 +267,12 @@ data:
     ProjectionExec: expr=[#33@0 as ps_partkey, #34@1 as value]
       ScalarSubqueryExec: subqueries=1
         SortPreservingMergeExec: [#34@1 DESC NULLS LAST]
-          ProjectionExec: expr=[#0@0 as #33, sum(partsupp.#3 * partsupp.#2)@1 as #34]
-            SortExec: expr=[sum(partsupp.#3 * partsupp.#2)@1 DESC NULLS LAST], preserve_partitioning=[true]
-              FilterExec: CAST(sum(partsupp.#3 * partsupp.#2)@1 AS Decimal128(38, 12)) > scalar_subquery(<pending>)
-                AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0], aggr=[sum(partsupp.#3 * partsupp.#2)]
+          ProjectionExec: expr=[#0@0 as #33, sum(spark_decimal_multiply(partsupp.#3,partsupp.#2))@1 as #34]
+            SortExec: expr=[sum(spark_decimal_multiply(partsupp.#3,partsupp.#2))@1 DESC NULLS LAST], preserve_partitioning=[true]
+              FilterExec: CAST(sum(spark_decimal_multiply(partsupp.#3,partsupp.#2))@1 AS Decimal128(38, 6)) > scalar_subquery(<pending>)
+                AggregateExec: mode=FinalPartitioned, gby=[#0@0 as #0], aggr=[sum(spark_decimal_multiply(partsupp.#3,partsupp.#2))]
                   RepartitionExec: partitioning=Hash([#0@0], 4), input_partitions=4
-                    AggregateExec: mode=Partial, gby=[#0@0 as #0], aggr=[sum(partsupp.#3 * partsupp.#2)]
+                    AggregateExec: mode=Partial, gby=[#0@0 as #0], aggr=[sum(spark_decimal_multiply(partsupp.#3,partsupp.#2))]
                       RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                         ProjectionExec: expr=[ps_partkey@0 as #0, ps_availqty@1 as #2, ps_supplycost@2 as #3]
                           HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, ps_suppkey@1)], projection=[ps_partkey@1, ps_availqty@3, ps_supplycost@4]
@@ -283,10 +282,10 @@ data:
                                   DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name], file_type=parquet, predicate=n_name@1 = ALGERIA, pruning_predicate=n_name_null_count@2 != row_count@3 AND n_name_min@0 <= ALGERIA AND ALGERIA <= n_name_max@1, required_guarantees=[n_name in (ALGERIA)]
                               DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                             DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey, ps_suppkey, ps_availqty, ps_supplycost], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-        ProjectionExec: expr=[sum(partsupp.#19 * partsupp.#18)@0 * 0.0001000000 as #32]
-          AggregateExec: mode=Final, gby=[], aggr=[sum(partsupp.#19 * partsupp.#18)]
+        ProjectionExec: expr=[spark_decimal_multiply(sum(spark_decimal_multiply(partsupp.#19,partsupp.#18))@0, 0.0001000000) as #32]
+          AggregateExec: mode=Final, gby=[], aggr=[sum(spark_decimal_multiply(partsupp.#19,partsupp.#18))]
             CoalescePartitionsExec
-              AggregateExec: mode=Partial, gby=[], aggr=[sum(partsupp.#19 * partsupp.#18)]
+              AggregateExec: mode=Partial, gby=[], aggr=[sum(spark_decimal_multiply(partsupp.#19,partsupp.#18))]
                 RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                   ProjectionExec: expr=[ps_availqty@0 as #18, ps_supplycost@1 as #19]
                     HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, ps_suppkey@0)], projection=[ps_availqty@2, ps_supplycost@3]
@@ -437,17 +436,25 @@ data:
   |-
     == Physical Plan ==
     ProjectionExec: expr=[#42@0 as avg_yearly]
-      ProjectionExec: expr=[sum(lineitem.#5)@0 / 7.0 as #42]
+      ProjectionExec: expr=[spark_decimal_divide(sum(lineitem.#5)@0, 7.0) as #42]
         AggregateExec: mode=Final, gby=[], aggr=[sum(lineitem.#5)]
           CoalescePartitionsExec
             AggregateExec: mode=Partial, gby=[], aggr=[sum(lineitem.#5)]
               HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(#26@1, #16@2)], filter=CAST(#4@0 AS Decimal128(21, 7)) < #41@1, projection=[#5@1]
                 CoalescePartitionsExec
-                  ProjectionExec: expr=[0.2 * avg(lineitem.#29)@1 as #41, #26@0 as #26]
+                  ProjectionExec: expr=[spark_decimal_multiply(0.2, avg(lineitem.#29)@1) as #41, #26@0 as #26]
                     AggregateExec: mode=FinalPartitioned, gby=[#26@0 as #26], aggr=[avg(#29) as avg(lineitem.#29)]
-                      RepartitionExec: partitioning=Hash([#26@0], 4), input_partitions=1
+                      RepartitionExec: partitioning=Hash([#26@0], 4), input_partitions=4
                         AggregateExec: mode=Partial, gby=[#26@0 as #26], aggr=[avg(#29) as avg(lineitem.#29)]
-                          DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_partkey@1 as #26, l_quantity@4 as #29], file_type=parquet
+                          RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                            ProjectionExec: expr=[l_partkey@0 as #26, l_quantity@1 as #29]
+                              HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__early_join_key_0@0, l_partkey@0)]
+                                AggregateExec: mode=Single, gby=[__early_join_key_0@0 as __early_join_key_0], aggr=[]
+                                  CoalescePartitionsExec
+                                    ProjectionExec: expr=[p_partkey@0 as __early_join_key_0]
+                                      FilterExec: p_brand@1 = Brand#42 AND p_container@2 = LG BAG, projection=[p_partkey@0]
+                                        DataSourceExec: file_groups={1 group: [[<tmp>/part.parquet]]}, projection=[p_partkey, p_brand, p_container], file_type=parquet, predicate=p_brand@3 = Brand#42 AND p_container@6 = LG BAG, pruning_predicate=p_brand_null_count@2 != row_count@3 AND p_brand_min@0 <= Brand#42 AND Brand#42 <= p_brand_max@1 AND p_container_null_count@6 != row_count@3 AND p_container_min@4 <= LG BAG AND LG BAG <= p_container_max@5, required_guarantees=[p_brand in (Brand#42), p_container in (LG BAG)]
+                                DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_partkey, l_quantity], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                 RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
                   HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#16@0, #1@0)], projection=[#4@2, #5@3, #16@0]
                     CoalescePartitionsExec
@@ -518,7 +525,7 @@ data:
                         FilterExec: p_name@1 LIKE blanched%, projection=[p_partkey@0]
                           DataSourceExec: file_groups={1 group: [[<tmp>/part.parquet]]}, projection=[p_partkey, p_name], file_type=parquet, predicate=p_name@1 LIKE blanched%, pruning_predicate=p_name_null_count@2 != row_count@3 AND p_name_min@0 <= blanchee AND blanched <= p_name_max@1, required_guarantees=[]
                     DataSourceExec: file_groups={1 group: [[<tmp>/partsupp.parquet]]}, projection=[ps_partkey@0 as #11, ps_suppkey@1 as #12, ps_availqty@2 as #13], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                  ProjectionExec: expr=[0.5 * sum(lineitem.#30)@2 as #42, #27@0 as #27, #28@1 as #28]
+                  ProjectionExec: expr=[spark_decimal_multiply(0.5, sum(lineitem.#30)@2) as #42, #27@0 as #27, #28@1 as #28]
                     AggregateExec: mode=FinalPartitioned, gby=[#27@0 as #27, #28@1 as #28], aggr=[sum(#30) as sum(lineitem.#30)]
                       RepartitionExec: partitioning=Hash([#27@0, #28@1], 4), input_partitions=1
                         AggregateExec: mode=Partial, gby=[#27@0 as #27, #28@1 as #28], aggr=[sum(#30) as sum(lineitem.#30)]
@@ -544,28 +551,30 @@ data:
         ProjectionExec: expr=[#1@0 as #100, count(Int64(1))@1 as #101]
           SortExec: TopK(fetch=100), expr=[count(Int64(1))@1 DESC NULLS LAST, #1@0 ASC], preserve_partitioning=[true]
             AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[count(Int64(1))]
-              RepartitionExec: partitioning=Hash([#1@0], 4), input_partitions=1
+              RepartitionExec: partitioning=Hash([#1@0], 4), input_partitions=4
                 AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[count(Int64(1))]
-                  HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#7@1, #68@0)], filter=#70@1 != #9@0, projection=[#1@0]
-                    HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#7@1, #36@0)], filter=#38@1 != #9@0
+                  RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+                    HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#7@1, #36@0)], filter=#38@1 != #9@0, projection=[#1@0]
                       CoalescePartitionsExec
-                        ProjectionExec: expr=[s_name@0 as #1, l_orderkey@1 as #7, l_suppkey@2 as #9]
-                          HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, l_suppkey@1)], projection=[s_name@1, l_orderkey@2, l_suppkey@3]
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@2)], projection=[s_suppkey@1, s_name@2]
-                              CoalescePartitionsExec
-                                FilterExec: n_name@1 = ARGENTINA, projection=[n_nationkey@0]
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name], file_type=parquet, predicate=n_name@1 = ARGENTINA, pruning_predicate=n_name_null_count@2 != row_count@3 AND n_name_min@0 <= ARGENTINA AND ARGENTINA <= n_name_max@1, required_guarantees=[n_name in (ARGENTINA)]
-                              DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_name, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[l_orderkey@1, l_suppkey@2]
-                              CoalescePartitionsExec
-                                FilterExec: o_orderstatus@1 = F, projection=[o_orderkey@0]
-                                  DataSourceExec: file_groups={1 group: [[<tmp>/orders.parquet]]}, projection=[o_orderkey, o_orderstatus], file_type=parquet, predicate=o_orderstatus@2 = F, pruning_predicate=o_orderstatus_null_count@2 != row_count@3 AND o_orderstatus_min@0 <= F AND F <= o_orderstatus_max@1, required_guarantees=[o_orderstatus in (F)]
-                              FilterExec: l_receiptdate@3 > l_commitdate@2, projection=[l_orderkey@0, l_suppkey@1]
-                                DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_orderkey, l_suppkey, l_commitdate, l_receiptdate], file_type=parquet, predicate=l_receiptdate@12 > l_commitdate@11 AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                        HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(#7@1, #68@0)], filter=#70@1 != #9@0
+                          CoalescePartitionsExec
+                            ProjectionExec: expr=[s_name@0 as #1, l_orderkey@1 as #7, l_suppkey@2 as #9]
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(s_suppkey@0, l_suppkey@1)], projection=[s_name@1, l_orderkey@2, l_suppkey@3]
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, s_nationkey@2)], projection=[s_suppkey@1, s_name@2]
+                                  CoalescePartitionsExec
+                                    FilterExec: n_name@1 = ARGENTINA, projection=[n_nationkey@0]
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/nation.parquet]]}, projection=[n_nationkey, n_name], file_type=parquet, predicate=n_name@1 = ARGENTINA, pruning_predicate=n_name_null_count@2 != row_count@3 AND n_name_min@0 <= ARGENTINA AND ARGENTINA <= n_name_max@1, required_guarantees=[n_name in (ARGENTINA)]
+                                  DataSourceExec: file_groups={1 group: [[<tmp>/supplier.parquet]]}, projection=[s_suppkey, s_name, s_nationkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[l_orderkey@1, l_suppkey@2]
+                                  CoalescePartitionsExec
+                                    FilterExec: o_orderstatus@1 = F, projection=[o_orderkey@0]
+                                      DataSourceExec: file_groups={1 group: [[<tmp>/orders.parquet]]}, projection=[o_orderkey, o_orderstatus], file_type=parquet, predicate=o_orderstatus@2 = F, pruning_predicate=o_orderstatus_null_count@2 != row_count@3 AND o_orderstatus_min@0 <= F AND F <= o_orderstatus_max@1, required_guarantees=[o_orderstatus in (F)]
+                                  FilterExec: l_receiptdate@3 > l_commitdate@2, projection=[l_orderkey@0, l_suppkey@1]
+                                    DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_orderkey, l_suppkey, l_commitdate, l_receiptdate], file_type=parquet, predicate=l_receiptdate@12 > l_commitdate@11 AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+                          ProjectionExec: expr=[l_orderkey@0 as #68, l_suppkey@1 as #70]
+                            FilterExec: l_receiptdate@3 > l_commitdate@2, projection=[l_orderkey@0, l_suppkey@1]
+                              DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_orderkey, l_suppkey, l_commitdate, l_receiptdate], file_type=parquet, predicate=l_receiptdate@12 > l_commitdate@11 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                       DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_orderkey@0 as #36, l_suppkey@2 as #38], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
-                    ProjectionExec: expr=[l_orderkey@0 as #68, l_suppkey@1 as #70]
-                      FilterExec: l_receiptdate@3 > l_commitdate@2, projection=[l_orderkey@0, l_suppkey@1]
-                        DataSourceExec: file_groups={1 group: [[<tmp>/lineitem.parquet]]}, projection=[l_orderkey, l_suppkey, l_commitdate, l_receiptdate], file_type=parquet, predicate=l_receiptdate@12 > l_commitdate@11 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
 ---
 name: "test_derived_tpch_query_plan[22]"
 data:
