@@ -35,10 +35,10 @@ name: "test_replay_estimates_cannot_answer_aggregates"
 data:
   aggregate: |-
     ProjectionExec: expr=[#1@0 as count(id), #2@1 as min(id), #3@2 as max(id)], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
-      ProjectionExec: expr=[count(Int64(1))@0 as #1, min(stale.#0)@1 as #2, max(stale.#0)@2 as #3], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
-        AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), min(stale.#0), max(stale.#0)], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
+      ProjectionExec: expr=[count(stale.#0)@0 as #1, min(stale.#0)@1 as #2, max(stale.#0)@2 as #3], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
+        AggregateExec: mode=Final, gby=[], aggr=[count(stale.#0), min(stale.#0), max(stale.#0)], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
           CoalescePartitionsExec, statistics=[Rows=Exact(4), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
-            AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), min(stale.#0), max(stale.#0)], statistics=[Rows=Exact(4), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
+            AggregateExec: mode=Partial, gby=[], aggr=[count(stale.#0), min(stale.#0), max(stale.#0)], statistics=[Rows=Exact(4), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:),(Col[2]:)]]
               ProjectionExec: expr=[id@0 as #0], statistics=[Rows=Inexact(42), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int64(99)) Max=Inexact(Int64(101)) Null=Inexact(5) ScanBytes=Inexact(<bytes>))]]
                 DeltaScanByAddsExec(table_path=file://<tmp>/stale/, version=0, projection=Some([0]), limit=None, pushdown=false), statistics=[Rows=Inexact(42), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int64(99)) Max=Inexact(Int64(101)) Null=Inexact(5) ScanBytes=Inexact(<bytes>))]]
                   DeltaDiscoveryExec(table_path=file://<tmp>/stale/), statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:),(Col[6]:)]]

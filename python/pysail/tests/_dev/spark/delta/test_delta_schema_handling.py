@@ -212,7 +212,7 @@ def _exercise_catalog_nullability(
         initial.write.format("delta").mode("append").saveAsTable(table_name)
     else:
         initial.write.format("delta").option("path", str(delta_path)).saveAsTable(table_name)
-    expected_type = initial_schema["payload"].dataType
+    expected_type = _catalog_nullability_schema(shape, True)["payload"].dataType
     _assert_catalog_nullability(spark, table_name, delta_path, expected_type, initial_rows)
 
     strict = spark.createDataFrame(strict_rows, _catalog_nullability_schema(shape, False))
@@ -235,7 +235,7 @@ def _exercise_catalog_nullability(
         pytest.param("ddl", "overwrite", "array", True, id="ddl-array"),
         pytest.param("dataframe", "overwrite", "array", True, id="dataframe-array"),
         pytest.param("dataframe", "append", "array", True, id="append-array"),
-        pytest.param("dataframe", "overwrite", "array", False, id="always-strict-array"),
+        pytest.param("dataframe", "overwrite", "array", False, id="strict-source-array"),
         pytest.param("dataframe", "overwrite", "struct", True, id="nested-struct"),
         pytest.param("dataframe", "overwrite", "map", True, id="nested-map"),
     ],
@@ -288,6 +288,107 @@ def test_delta_catalog_nullability_delta_spark(spark, delta_jvm_spark, tmp_path,
         delta_jvm_spark.sql(f"DROP TABLE IF EXISTS {jvm_table}").collect()
 
 
+def _not_null_paths(schema, path=""):
+    """The fields, list elements and map values that a Delta log schema records as not null."""
+    paths = []
+    kind = schema["type"] if isinstance(schema, dict) else None
+    if kind == "struct":
+        for field in schema["fields"]:
+            child = f"{path}.{field['name']}" if path else field["name"]
+            if not field["nullable"]:
+                paths.append(child)
+            paths.extend(_not_null_paths(field["type"], child))
+    elif kind == "array":
+        if not schema["containsNull"]:
+            paths.append(f"{path}.element")
+        paths.extend(_not_null_paths(schema["elementType"], f"{path}.element"))
+    elif kind == "map":
+        if not schema["valueContainsNull"]:
+            paths.append(f"{path}.value")
+        paths.extend(_not_null_paths(schema["valueType"], f"{path}.value"))
+    return paths
+
+
+NOT_NULL_QUERY = (
+    "SELECT 1L AS id, named_struct('x', 1) AS st, array(1, 2) AS arr, map('k', 1) AS m, "
+    "array(named_struct('y', 1)) AS las"
+)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "save",
+        "save_as_table",
+        "append_new",
+        "append_new_table",
+        "ctas",
+        "ctas_path",
+        "overwrite_schema",
+        "overwrite_schema_table",
+        "rtas",
+        "rtas_path",
+    ],
+)
+def test_delta_table_from_a_query_is_nullable_at_every_level(spark, tmp_path, route):
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    by_path = f"delta.`{escape_sql_identifier(str(path))}`"
+    table = "delta_nullable_from_query"
+    spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+    try:
+        if route in ("overwrite_schema", "overwrite_schema_table", "rtas"):
+            spark.sql(f"CREATE TABLE {table} (z STRING NOT NULL) USING delta LOCATION '{location}'").collect()
+        if route == "rtas_path":
+            spark.sql(f"CREATE TABLE {by_path} (z STRING NOT NULL) USING delta").collect()
+        query = spark.sql(NOT_NULL_QUERY)
+        if route == "save":
+            query.write.format("delta").save(str(path))
+        elif route == "save_as_table":
+            query.write.format("delta").option("path", str(path)).saveAsTable(table)
+        elif route == "append_new":
+            query.write.format("delta").mode("append").save(str(path))
+        elif route == "append_new_table":
+            query.write.format("delta").mode("append").option("path", str(path)).saveAsTable(table)
+        elif route == "ctas":
+            spark.sql(f"CREATE TABLE {table} USING delta LOCATION '{location}' AS {NOT_NULL_QUERY}").collect()
+        elif route == "ctas_path":
+            spark.sql(f"CREATE TABLE {by_path} USING delta AS {NOT_NULL_QUERY}").collect()
+        elif route == "overwrite_schema":
+            query.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(str(path))
+        elif route == "overwrite_schema_table":
+            query.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+        elif route == "rtas":
+            spark.sql(f"CREATE OR REPLACE TABLE {table} USING delta AS {NOT_NULL_QUERY}").collect()
+        else:
+            spark.sql(f"CREATE OR REPLACE TABLE {by_path} USING delta AS {NOT_NULL_QUERY}").collect()
+        assert _not_null_paths(_latest_delta_schema(path)) == []
+        assert spark.read.format("delta").load(str(path)).count() == 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+@pytest.mark.parametrize("target", ["catalog", "path"])
+def test_delta_declared_not_null_survives_writes(spark, tmp_path, target):
+    path = tmp_path / "table"
+    table = "delta_declared_not_null" if target == "catalog" else f"delta.`{escape_sql_identifier(str(path))}`"
+    location = f" LOCATION '{escape_sql_string_literal(str(path))}'" if target == "catalog" else ""
+    spark.sql("DROP TABLE IF EXISTS delta_declared_not_null").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT NOT NULL, st STRUCT<x: INT NOT NULL>, v STRING) USING delta{location}"
+        ).collect()
+        assert _not_null_paths(_latest_delta_schema(path)) == ["id", "st.x"]
+        source = "SELECT 1L AS id, named_struct('x', 1) AS st, 'a' AS v"
+        spark.sql(source).write.format("delta").mode("append").save(str(path))
+        spark.sql(f"INSERT OVERWRITE {table} {source}").collect()  # noqa: S608
+        assert _not_null_paths(_latest_delta_schema(path)) == ["id", "st.x"]
+        with pytest.raises(Exception, match=r"(?i)null"):
+            spark.sql(f"INSERT INTO {table} SELECT CAST(NULL AS BIGINT), named_struct('x', 2), 'b'").collect()  # noqa: S608
+    finally:
+        spark.sql("DROP TABLE IF EXISTS delta_declared_not_null").collect()
+
+
 def test_delta_schema_read_with_custom_schema(spark, tmp_path):
     """Test with a custom schema and filter conditions."""
     delta_path = tmp_path / "delta_custom_schema"
@@ -310,7 +411,9 @@ def test_delta_schema_read_with_custom_schema(spark, tmp_path):
     assert {row.name for row in result} == {"Alice", "Charlie"}
 
     loaded_schema = result_df.schema
-    assert loaded_schema == schema, f"Schema mismatch: expected {schema}, got {loaded_schema}"
+    # A table that a write creates from a query is nullable.
+    expected = StructType([StructField(field.name, field.dataType, True) for field in schema])
+    assert loaded_schema == expected, f"Schema mismatch: expected {expected}, got {loaded_schema}"
 
 
 def test_delta_schema_evolution_with_merge_schema(spark, tmp_path):
@@ -394,21 +497,28 @@ def test_delta_schema_enforcement_without_merge_schema(spark, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("initial", "value"),
+    ("data_type", "initial", "value"),
     [
-        ("named_struct('a', 1)", "named_struct('a', 2, 'b', 3)"),
-        ("array(named_struct('a', 1))", "array(named_struct('a', 2, 'b', 3))"),
+        ("STRUCT<a: INT>", "named_struct('a', 1)", "named_struct('a', 2, 'b', 3)"),
+        ("ARRAY<STRUCT<a: INT>>", "array(named_struct('a', 1))", "array(named_struct('a', 2, 'b', 3))"),
     ],
     ids=["struct", "array_of_structs"],
 )
-def test_delta_schema_enforcement_rejects_new_struct_field(spark, tmp_path, initial, value):
+def test_delta_schema_enforcement_rejects_new_struct_field(spark, tmp_path, data_type, initial, value):
     path = str(tmp_path / "table")
     spark.sql(f"SELECT 1 AS id, {initial} AS s").write.format("delta").save(path)  # noqa: S608
-    with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
+    with pytest.raises(Exception, match="Schema mismatch for field 's'"):
         spark.sql(f"SELECT 2 AS id, {value} AS s").write.format("delta").mode("append").save(path)  # noqa: S608
     with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
         spark.sql(f"INSERT INTO delta.`{path}` SELECT 2 AS id, {value} AS s")  # noqa: S608
     assert [row.id for row in spark.read.format("delta").load(path).collect()] == [1]
+
+    # An append to a table with a NOT NULL column is cast to the table types.
+    strict = str(tmp_path / "strict")
+    spark.sql(f"CREATE TABLE delta.`{strict}` (id INT NOT NULL, s {data_type}) USING delta").collect()
+    with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
+        spark.sql(f"SELECT 2 AS id, {value} AS s").write.format("delta").mode("append").save(strict)  # noqa: S608
+    assert spark.read.format("delta").load(strict).count() == 0
 
 
 @pytest.fixture

@@ -1641,7 +1641,11 @@ pub(crate) async fn plan_delta_write(
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))
     .with_target_nullability(target_nullability)
-    .with_metadata_schema(metadata_schema)
+    // A table that a write creates or replaces from a query is nullable at every level, as in
+    // Spark. Declared NOT NULL constraints arrive in the metadata schema.
+    .with_metadata_schema(metadata_schema.or_else(|| {
+        (make_query_nullable && !metadata_only).then(|| effective_write_schema.clone())
+    }))
     .with_identity_columns(extract_identity_columns(Some(logical_schema)))
     .with_identity_columns_to_track(identity_columns_to_track)
     .with_table_snapshot(table_snapshot)
