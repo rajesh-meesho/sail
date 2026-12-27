@@ -98,6 +98,10 @@ pub struct PlanConfig {
     /// Whether to omit null struct fields when generating JSON objects
     /// (`spark.sql.jsonGenerator.ignoreNullFields`, default true).
     pub json_generator_ignore_null_fields: bool,
+    /// Whether writes to and merges into a Delta table add the columns of the source that the
+    /// table lacks when they do not set `mergeSchema`
+    /// (`spark.databricks.delta.schema.autoMerge.enabled`, default false).
+    pub delta_schema_auto_merge: bool,
 }
 
 impl PlanConfig {
@@ -161,6 +165,7 @@ impl Default for PlanConfig {
             tvf_allow_multiple_table_arguments: false,
             legacy_allow_parameterless_count: false,
             json_generator_ignore_null_fields: true,
+            delta_schema_auto_merge: false,
         }
     }
 }
