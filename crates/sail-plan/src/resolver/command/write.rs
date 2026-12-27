@@ -2052,6 +2052,7 @@ impl PlanResolver<'_> {
         let is_delta = existing.format.eq_ignore_ascii_case("delta");
         let is_iceberg = existing.format.eq_ignore_ascii_case("iceberg");
         let (delta_merge_schema, delta_overwrite_schema) = if is_delta {
+            self.apply_delta_auto_merge(&mut sink_info.options)?;
             Self::delta_schema_options(&sink_info.options, mode)?
         } else {
             (false, false)
@@ -2070,7 +2071,18 @@ impl PlanResolver<'_> {
         input = self
             .resolve_replace_on(mode, input, &column_match, existing, state)
             .await?;
-        input = self.align_replace_matching_columns(
+        // With Delta schema merging, a positional write that supplies every table column and a
+        // by-name write to a table with column expressions are rewritten against the table
+        // extended with the new input columns.
+        let evolve = delta_merge_schema
+            && match &column_match {
+                WriteColumnMatch::ByPosition => {
+                    Self::positional_merge_extends_table(input.schema(), existing)
+                }
+                WriteColumnMatch::ByName => existing.has_column_expressions(),
+                WriteColumnMatch::ByColumns { .. } => false,
+            };
+        input = self.align_write_columns(
             input,
             mode,
             &column_match,
@@ -2094,7 +2106,6 @@ impl PlanResolver<'_> {
                 &["mergeSchema", "merge_schema", "merge-schema"],
             )?
             .unwrap_or(false);
-        let lake_source_merge_schema = delta_merge_schema || iceberg_merge_schema;
         let conditional_delta_by_name = is_delta
             && matches!(
                 mode,
@@ -2103,15 +2114,16 @@ impl PlanResolver<'_> {
                     | WriteMode::ReplaceOn(_)
             )
             && matches!(&column_match, WriteColumnMatch::ByName);
-        let evolve_replace = delta_merge_schema
-            && mode.is_replace_matching()
-            && (matches!(&column_match, WriteColumnMatch::ByPosition)
-                || existing.has_column_expressions());
-        if !lake_source_merge_schema || evolve_replace {
+        // The writer adds the new columns of an Iceberg merge, and of a by-name Delta merge into
+        // a table without column expressions.
+        let writer_evolves = iceberg_merge_schema
+            || (delta_merge_schema
+                && matches!(&column_match, WriteColumnMatch::ByName)
+                && !existing.has_column_expressions());
+        if !writer_evolves {
             let evolved;
-            let existing = if evolve_replace {
-                evolved =
-                    self.extend_replace_matching_schema(existing, input.schema(), &column_match)?;
+            let existing = if evolve {
+                evolved = self.extend_write_schema(existing, input.schema(), &column_match)?;
                 &evolved
             } else {
                 existing
@@ -2805,7 +2817,7 @@ impl PlanResolver<'_> {
 
     // Retain new fields while applying positional assignments and enforcing
     // generated, default and identity columns against the existing table.
-    pub(super) fn extend_replace_matching_schema(
+    pub(super) fn extend_write_schema(
         &self,
         info: &TableInfo,
         input: &DFSchema,
@@ -2880,7 +2892,13 @@ impl PlanResolver<'_> {
         Ok(())
     }
 
-    pub(super) fn align_replace_matching_columns(
+    /// Whether a positional write that merges the schema adds the columns past the end of the
+    /// table. A shorter input cannot add columns, and fills the required columns of the table.
+    pub(super) fn positional_merge_extends_table(input: &DFSchema, info: &TableInfo) -> bool {
+        input.fields().len() >= info.columns.len()
+    }
+
+    pub(super) fn align_write_columns(
         &self,
         input: LogicalPlan,
         mode: &WriteMode,
@@ -2889,8 +2907,16 @@ impl PlanResolver<'_> {
         sql_insert: bool,
         merge_schema: bool,
     ) -> PlanResult<LogicalPlan> {
-        let Some(columns) = mode.replace_matching_keys() else {
-            return Ok(input);
+        // A positional write that extends the table aligns nested fields with no key columns.
+        let columns = match mode.replace_matching_keys() {
+            Some(columns) => columns,
+            None if merge_schema
+                && matches!(column_match, WriteColumnMatch::ByPosition)
+                && Self::positional_merge_extends_table(input.schema(), info) =>
+            {
+                &[]
+            }
+            None => return Ok(input),
         };
         let widening = self.delta_write_widening(
             info,

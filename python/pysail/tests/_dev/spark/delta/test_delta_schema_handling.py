@@ -411,6 +411,147 @@ def test_delta_schema_enforcement_rejects_new_struct_field(spark, tmp_path, init
     assert [row.id for row in spark.read.format("delta").load(path).collect()] == [1]
 
 
+@pytest.fixture
+def delta_auto_merge(spark):
+    spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
+    yield
+    spark.conf.unset("spark.databricks.delta.schema.autoMerge.enabled")
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+def test_delta_auto_merge_evolves_appends(spark, tmp_path):
+    path = str(tmp_path / "table")
+    spark.sql("SELECT 1 AS id, named_struct('a', 1) AS s").write.format("delta").save(path)
+    spark.sql("SELECT 2 AS id, named_struct('a', 2, 'b', 3) AS s, 'x' AS extra").write.format("delta").mode(
+        "append"
+    ).save(path)
+    rows = sorted(spark.read.format("delta").load(path).collect(), key=lambda row: row.id)
+    assert rows == [Row(id=1, s=Row(a=1, b=None), extra=None), Row(id=2, s=Row(a=2, b=3), extra="x")]
+
+    with pytest.raises(Exception, match=r"(?i)(schema|field)"):
+        spark.sql("SELECT 3 AS id, named_struct('a', 3, 'b', 4) AS s, 'y' AS extra, 5 AS other").write.format(
+            "delta"
+        ).mode("append").option("mergeSchema", "false").save(path)
+
+    spark.sql("SELECT 'z' AS name").write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(path)
+    assert spark.read.format("delta").load(path).collect() == [Row(name="z")]
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+def test_delta_auto_merge_evolves_merge_star(spark, tmp_path):
+    path = str(tmp_path / "table")
+    spark.sql("SELECT 1 AS id, 'a' AS v").write.format("delta").save(path)
+    spark.sql("SELECT * FROM VALUES (1, 'b', 10), (2, 'c', 20) AS t(id, v, extra)").createOrReplaceTempView("source")
+    table = f"delta.`{escape_sql_identifier(path)}`"
+    spark.sql(
+        f"MERGE INTO {table} AS t USING source AS s ON t.id = s.id "  # noqa: S608
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+    ).collect()
+    rows = sorted(spark.read.format("delta").load(path).collect(), key=lambda row: row.id)
+    assert rows == [Row(id=1, v="b", extra=10), Row(id=2, v="c", extra=20)]
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+@pytest.mark.parametrize(
+    ("statement", "expected_columns", "expected_rows"),
+    [
+        ("INSERT INTO {t} VALUES (2, 'b', 'x')", ["id", "v", "p"], [(1, "a", "x"), (2, "b", "x"), (3, "c", "y")]),
+        (
+            "INSERT INTO {t} SELECT 2 AS k, 'b' AS w, 'x' AS q",
+            ["id", "v", "p"],
+            [(1, "a", "x"), (2, "b", "x"), (3, "c", "y")],
+        ),
+        (
+            "INSERT INTO {t} (p, v, id) SELECT 'x', 'b', 2",
+            ["id", "v", "p"],
+            [(1, "a", "x"), (2, "b", "x"), (3, "c", "y")],
+        ),
+        (
+            "INSERT INTO {t} PARTITION (p = 'y') SELECT 2, 'b'",
+            ["id", "v", "p"],
+            [(1, "a", "x"), (2, "b", "y"), (3, "c", "y")],
+        ),
+        ("INSERT OVERWRITE {t} SELECT 2 AS k, 'b' AS w, 'x' AS q", ["id", "v", "p"], [(2, "b", "x")]),
+        ("INSERT OVERWRITE {t} PARTITION (p = 'x') SELECT 2, 'b'", ["id", "v", "p"], [(2, "b", "x"), (3, "c", "y")]),
+        (
+            "INSERT INTO {t} SELECT 2 AS k, 'b' AS w, 'x' AS q, 4 AS extra",
+            ["id", "v", "p", "extra"],
+            [(1, "a", "x", None), (2, "b", "x", 4), (3, "c", "y", None)],
+        ),
+    ],
+    ids=[
+        "values",
+        "other_names",
+        "column_list",
+        "static_partition",
+        "overwrite",
+        "overwrite_partition",
+        "extra_column",
+    ],
+)
+def test_delta_auto_merge_positional_insert_into_catalog_table(
+    spark, tmp_path, statement, expected_columns, expected_rows
+):
+    table = "delta_auto_merge_insert"
+    location = escape_sql_string_literal(str(tmp_path / "table"))
+    spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, v STRING, p STRING) USING delta PARTITIONED BY (p) LOCATION '{location}'"
+        ).collect()
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'a', 'x'), (3, 'c', 'y')").collect()  # noqa: S608
+        spark.sql(statement.format(t=table)).collect()
+        result = spark.table(table)
+        assert result.columns == expected_columns
+        assert sorted(tuple(row) for row in result.collect()) == expected_rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+def test_delta_auto_merge_positional_insert_checks_the_column_count(spark, tmp_path):
+    path = escape_sql_identifier(str(tmp_path / "table"))
+    spark.sql(f"CREATE TABLE delta.`{path}` (id BIGINT, v STRING) USING delta").collect()
+    with pytest.raises(Exception, match=r"(?i)(column|field)"):
+        spark.sql(f"INSERT INTO delta.`{path}` SELECT 1").collect()  # noqa: S608
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+def test_delta_auto_merge_short_positional_insert_skips_the_identity_column(spark, tmp_path):
+    path = escape_sql_identifier(str(tmp_path / "table"))
+    table = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT GENERATED ALWAYS AS IDENTITY, ts TIMESTAMP) USING delta").collect()
+    spark.sql(f"INSERT INTO {table} SELECT TIMESTAMP '2024-01-02 03:04:05'").collect()  # noqa: S608
+    [row] = spark.sql(f"SELECT id, CAST(ts AS STRING) AS ts FROM {table}").collect()  # noqa: S608
+    assert row.id is not None
+    assert row.ts == "2024-01-02 03:04:05"
+
+
+@pytest.mark.usefixtures("delta_auto_merge")
+@pytest.mark.parametrize("target", ["catalog", "path"])
+def test_delta_auto_merge_by_name_append_into_table_with_identity_column(spark, tmp_path, target):
+    location = str(tmp_path / "table")
+    table = "delta_auto_merge_identity"
+    spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (id BIGINT GENERATED ALWAYS AS IDENTITY, v STRING) USING delta "
+            f"LOCATION '{escape_sql_string_literal(location)}'"
+        ).collect()
+        writer = spark.sql("SELECT 'b' AS v, 1 AS extra").write.format("delta").mode("append")
+        if target == "catalog":
+            writer.saveAsTable(table)
+        else:
+            writer.save(location)
+        result = spark.read.format("delta").load(location)
+        assert result.columns == ["id", "v", "extra"]
+        [row] = result.collect()
+        assert row.id is not None
+        assert (row.v, row.extra) == ("b", 1)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
 def test_delta_schema_allows_safe_cast_without_merge(spark, tmp_path):
     """Appending columns that can be safely widened should succeed without mergeSchema."""
     delta_path = tmp_path / "delta_safe_cast"

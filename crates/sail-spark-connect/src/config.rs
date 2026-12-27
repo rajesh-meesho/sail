@@ -491,6 +491,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.json_generator_ignore_null_fields = value;
         }
 
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_DATABRICKS_DELTA_SCHEMA_AUTO_MERGE_ENABLED)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.delta_schema_auto_merge = value;
+        }
+
         output.pyspark_udf_config = Arc::new(PySparkUdfConfig::try_from(config)?);
 
         Ok(output)

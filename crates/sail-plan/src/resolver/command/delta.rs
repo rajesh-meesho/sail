@@ -318,6 +318,25 @@ impl PlanResolver<'_> {
         }
     }
 
+    /// Adds `mergeSchema=true` to the options of a Delta write when the session enables automatic
+    /// schema merging, unless the write sets `mergeSchema` or sets `overwriteSchema=true`.
+    pub(super) fn apply_delta_auto_merge(&self, options: &mut Vec<OptionLayer>) -> PlanResult<()> {
+        if !self.config.delta_schema_auto_merge
+            || Self::resolve_boolean_write_option(options, &["mergeSchema", "merge_schema"])?
+                .is_some()
+            || Self::resolve_boolean_write_option(
+                options,
+                &["overwriteSchema", "overwrite_schema"],
+            )? == Some(true)
+        {
+            return Ok(());
+        }
+        options.push(OptionLayer::OptionList {
+            items: vec![("mergeSchema".to_string(), "true".to_string())],
+        });
+        Ok(())
+    }
+
     pub(super) fn delta_schema_options(
         options: &[OptionLayer],
         mode: &WriteMode,
@@ -417,6 +436,7 @@ impl PlanResolver<'_> {
         if !is_delta_format(format) {
             return Ok(input);
         }
+        self.apply_delta_auto_merge(&mut info.options)?;
         let (merge_schema, effective_overwrite_schema) =
             Self::delta_schema_options(&info.options, mode)?;
         if effective_overwrite_schema
@@ -606,7 +626,7 @@ impl PlanResolver<'_> {
         let input = self
             .resolve_replace_on(mode, input, &WriteColumnMatch::ByName, &table_info, state)
             .await?;
-        let input = self.align_replace_matching_columns(
+        let input = self.align_write_columns(
             input,
             mode,
             &WriteColumnMatch::ByName,
@@ -626,12 +646,8 @@ impl PlanResolver<'_> {
                 )
                 .await;
         }
-        let table_info = if merge_schema && mode.is_replace_matching() {
-            self.extend_replace_matching_schema(
-                &table_info,
-                input.schema(),
-                &WriteColumnMatch::ByName,
-            )?
+        let table_info = if merge_schema {
+            self.extend_write_schema(&table_info, input.schema(), &WriteColumnMatch::ByName)?
         } else {
             table_info
         };
@@ -1361,7 +1377,7 @@ impl PlanResolver<'_> {
         let zone = &self.config.session_timezone;
         let invalid = |kind: &str| {
             PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING or REPLACE ON"
+                "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to}"
             ))
         };
         if to_variant {
@@ -1871,13 +1887,13 @@ pub(super) fn replace_matching_nested_type(
         (true, true) => return Ok(source_type.clone()),
         (true, false) if !can_cast_to_variant(source, false) => {
             return Err(PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT for REPLACE USING or REPLACE ON"
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast {source_type} to VARIANT"
             )));
         }
         (true, false) => return Ok(target_type.clone()),
         (false, true) if target_type.is_nested() => {
             return Err(PlanError::analysis(format!(
-                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast VARIANT to {target_type} for REPLACE USING or REPLACE ON"
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast VARIANT to {target_type}"
             )));
         }
         (false, true) => return Ok(target_type.clone()),
@@ -1909,7 +1925,7 @@ pub(super) fn replace_matching_nested_type(
         (DataType::Struct(left), DataType::Struct(right)) => {
             if (!by_name || cast_keys) && right.len() < left.len() {
                 return Err(PlanError::analysis(
-                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING or REPLACE ON",
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields",
                 ));
             }
             if key && left.len() != right.len() {
@@ -1931,7 +1947,7 @@ pub(super) fn replace_matching_nested_type(
                         Some(t) => child(t, s),
                         None if merge_schema && !key => Ok(Arc::new(nullable_query_field(s))),
                         None => Err(PlanError::analysis(format!(
-                            "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}` for REPLACE USING or REPLACE ON",
+                            "[DELTA_METADATA_MISMATCH] Unexpected nested field `{}`",
                             s.name()
                         ))),
                     }
@@ -1946,7 +1962,7 @@ pub(super) fn replace_matching_nested_type(
                 })
             {
                 return Err(PlanError::analysis(
-                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields for REPLACE USING or REPLACE ON",
+                    "[DELTA_INSERT_COLUMN_ARITY_MISMATCH] Not enough nested fields",
                 ));
             }
             if key

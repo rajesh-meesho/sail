@@ -628,9 +628,10 @@ impl PlanResolver<'_> {
         mode: WriteMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         column_match: WriteColumnMatch,
-        builder: WritePlanBuilder,
+        mut builder: WritePlanBuilder,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        self.apply_delta_auto_merge(&mut builder.options)?;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let lake_source = registry.get_lake_source("delta")?;
         let metadata = lake_source
@@ -723,8 +724,8 @@ impl PlanResolver<'_> {
         };
         let original_input_schema = input.schema().inner().clone();
         let by_name = matches!(column_match, WriteColumnMatch::ByName);
-        let merge_schema = mode.is_replace_matching()
-            && matches!(column_match, WriteColumnMatch::ByPosition)
+        let merge_schema = matches!(column_match, WriteColumnMatch::ByPosition)
+            && Self::positional_merge_extends_table(input.schema(), &info)
             && Self::resolve_boolean_write_option(
                 &builder.options,
                 &["mergeSchema", "merge_schema"],
@@ -738,7 +739,7 @@ impl PlanResolver<'_> {
             builder.sql_insert,
             merge_schema,
         )?;
-        let input = self.align_replace_matching_columns(
+        let input = self.align_write_columns(
             input,
             &mode,
             &column_match,
@@ -747,7 +748,7 @@ impl PlanResolver<'_> {
             merge_schema,
         )?;
         let info = if merge_schema {
-            self.extend_replace_matching_schema(&info, input.schema(), &column_match)?
+            self.extend_write_schema(&info, input.schema(), &column_match)?
         } else {
             info
         };

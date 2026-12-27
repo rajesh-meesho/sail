@@ -73,7 +73,10 @@ impl PlanResolver<'_> {
 
         let target_metadata = self.resolve_row_level_target(&target, state).await?;
         let is_iceberg = target_metadata.format.eq_ignore_ascii_case("iceberg");
-        let with_schema_evolution = with_schema_evolution
+        let is_delta = target_metadata.format.eq_ignore_ascii_case("delta");
+        // The Delta setting evolves the schema as `WITH SCHEMA EVOLUTION` does.
+        let with_schema_evolution = (with_schema_evolution
+            || (is_delta && self.config.delta_schema_auto_merge))
             && (!is_iceberg
                 || Self::table_property_bool(
                     &target_metadata.options,
