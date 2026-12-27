@@ -60,6 +60,7 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::delta::parse_delta_generation_expr;
+use super::merge::{list_element_field, map_fields};
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -2751,6 +2752,24 @@ impl PlanResolver<'_> {
         schema: &DFSchema,
     ) -> PlanResult<Expr> {
         let data_type = field.data_type();
+        // A cast between structs keeps the fields of the target only, so a write of a field
+        // that the table lacks would lose its values.
+        if let Some((path, extra)) = extra_struct_fields(&expr.get_type(schema)?, data_type) {
+            let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
+            let path = std::iter::once(field.name())
+                .chain(&path)
+                .map(|name| quote(name))
+                .collect::<Vec<_>>()
+                .join(".");
+            let extra = extra
+                .iter()
+                .map(|name| quote(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PlanError::AnalysisError(format!(
+                "[INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_STRUCT_FIELDS] Cannot write incompatible data for the table: Cannot write extra fields {extra} to the struct {path}."
+            )));
+        }
         let expr = if sail_common_datafusion::uuid::contains_uuid(field) {
             datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
                 Arc::new(field.clone()),
@@ -2958,7 +2977,7 @@ impl PlanResolver<'_> {
                 && &current_type != target_field.data_type()
                 && !is_variant_storage_field(&target_field)
                 && requires_nested_struct_cast(&current_type, target_field.data_type())
-                && nested_struct_fields_subset(&current_type, target_field.data_type())
+                && extra_struct_fields(&current_type, target_field.data_type()).is_none()
                 && validate_data_type_compatibility(
                     target_field.name(),
                     &current_type,
@@ -4486,33 +4505,44 @@ impl TableInfo {
     }
 }
 
-fn nested_struct_fields_subset(source: &DataType, target: &DataType) -> bool {
-    match (source, target) {
-        (DataType::Struct(src), DataType::Struct(dst)) => src.iter().all(|s| {
-            dst.iter()
-                .find(|d| d.name() == s.name())
-                .is_some_and(|d| nested_struct_fields_subset(s.data_type(), d.data_type()))
-        }),
-        (DataType::List(s), DataType::List(t))
-        | (DataType::LargeList(s), DataType::LargeList(t))
-        | (DataType::ListView(s), DataType::ListView(t))
-        | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
-            nested_struct_fields_subset(s.data_type(), t.data_type())
-        }
-        (DataType::FixedSizeList(s, sn), DataType::FixedSizeList(t, tn)) if sn == tn => {
-            nested_struct_fields_subset(s.data_type(), t.data_type())
-        }
-        (DataType::Map(s, _), DataType::Map(t, _)) => match (s.data_type(), t.data_type()) {
-            (DataType::Struct(sf), DataType::Struct(tf)) if sf.len() == 2 && tf.len() == 2 => {
-                nested_struct_fields_subset(sf[0].data_type(), tf[0].data_type())
-                    && nested_struct_fields_subset(sf[1].data_type(), tf[1].data_type())
+/// The fields of a struct in `input` that the struct at the same place in `target` lacks, with
+/// the path of that struct below the column. The path names list elements, map keys and map
+/// values as `element`, `key` and `value`. Fields pair by exact name, as in a cast between
+/// structs, which drops the other fields of the input.
+fn extra_struct_fields(input: &DataType, target: &DataType) -> Option<(Vec<String>, Vec<String>)> {
+    let below = |name: &str, input: &DataType, target: &DataType| {
+        let (mut path, extra) = extra_struct_fields(input, target)?;
+        path.insert(0, name.to_string());
+        Some((path, extra))
+    };
+    match (input, target) {
+        (DataType::Dictionary(_, value), _) => extra_struct_fields(value, target),
+        (_, DataType::Dictionary(_, value)) => extra_struct_fields(input, value),
+        (DataType::Struct(inputs), DataType::Struct(targets)) => {
+            let find = |field: &FieldRef| targets.iter().find(|other| other.name() == field.name());
+            let extra = inputs
+                .iter()
+                .filter(|field| find(field).is_none())
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>();
+            if !extra.is_empty() {
+                return Some((vec![], extra));
             }
-            _ => false,
-        },
-        (DataType::Dictionary(_, s), DataType::Dictionary(_, t)) => {
-            nested_struct_fields_subset(s, t)
+            inputs
+                .iter()
+                .find_map(|field| below(field.name(), field.data_type(), find(field)?.data_type()))
         }
-        _ => true,
+        _ => {
+            if let (Some(input), Some(target)) =
+                (list_element_field(input), list_element_field(target))
+            {
+                return below("element", input.data_type(), target.data_type());
+            }
+            let ((input_key, input_value), (target_key, target_value)) =
+                (map_fields(input)?, map_fields(target)?);
+            below("key", input_key.data_type(), target_key.data_type())
+                .or_else(|| below("value", input_value.data_type(), target_value.data_type()))
+        }
     }
 }
 
@@ -4796,5 +4826,53 @@ mod tests {
             PlanResolver::take_listing_partition_overwrite_mode(&mut ds_options, true, true)?;
         assert_eq!(ds_mode, Some(true));
         Ok(())
+    }
+
+    #[test]
+    fn the_struct_fields_that_the_target_lacks_are_found_through_lists_and_maps() {
+        let fields = |names: &[&str]| {
+            DataType::Struct(
+                names
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Int64, true))
+                    .collect(),
+            )
+        };
+        let list = |item: DataType| DataType::List(Arc::new(Field::new_list_field(item, true)));
+        let map = |value: DataType| {
+            let entries = vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", value, true),
+            ];
+            let entries = Field::new("entries", DataType::Struct(entries.into()), false);
+            DataType::Map(Arc::new(entries), false)
+        };
+        let outer = |inner: DataType| DataType::Struct(vec![Field::new("s", inner, true)].into());
+        let found = |path: &[&str], extra: &[&str]| {
+            Some((
+                path.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                extra.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+            ))
+        };
+        let narrow = fields(&["a"]);
+        let wide = fields(&["a", "b", "c"]);
+        assert_eq!(extra_struct_fields(&wide, &narrow), found(&[], &["b", "c"]));
+        assert_eq!(extra_struct_fields(&narrow, &wide), None);
+        assert_eq!(
+            extra_struct_fields(&list(wide.clone()), &list(narrow.clone())),
+            found(&["element"], &["b", "c"])
+        );
+        assert_eq!(
+            extra_struct_fields(&map(wide.clone()), &map(narrow.clone())),
+            found(&["value"], &["b", "c"])
+        );
+        assert_eq!(
+            extra_struct_fields(&outer(wide), &outer(narrow)),
+            found(&["s"], &["b", "c"])
+        );
+        assert_eq!(
+            extra_struct_fields(&fields(&["A"]), &fields(&["a"])),
+            found(&[], &["A"])
+        );
     }
 }

@@ -393,6 +393,24 @@ def test_delta_schema_enforcement_without_merge_schema(spark, tmp_path):
         df2.write.format("delta").mode("append").save(str(delta_path))
 
 
+@pytest.mark.parametrize(
+    ("initial", "value"),
+    [
+        ("named_struct('a', 1)", "named_struct('a', 2, 'b', 3)"),
+        ("array(named_struct('a', 1))", "array(named_struct('a', 2, 'b', 3))"),
+    ],
+    ids=["struct", "array_of_structs"],
+)
+def test_delta_schema_enforcement_rejects_new_struct_field(spark, tmp_path, initial, value):
+    path = str(tmp_path / "table")
+    spark.sql(f"SELECT 1 AS id, {initial} AS s").write.format("delta").save(path)  # noqa: S608
+    with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
+        spark.sql(f"SELECT 2 AS id, {value} AS s").write.format("delta").mode("append").save(path)  # noqa: S608
+    with pytest.raises(Exception, match="EXTRA_STRUCT_FIELDS"):
+        spark.sql(f"INSERT INTO delta.`{path}` SELECT 2 AS id, {value} AS s")  # noqa: S608
+    assert [row.id for row in spark.read.format("delta").load(path).collect()] == [1]
+
+
 def test_delta_schema_allows_safe_cast_without_merge(spark, tmp_path):
     """Appending columns that can be safely widened should succeed without mergeSchema."""
     delta_path = tmp_path / "delta_safe_cast"
