@@ -80,3 +80,68 @@ Feature: approx_count_distinct
         | a   | 1   | 2 |
         | a   | 2   | 2 |
         | b   | 3   | 1 |
+
+  # Spark sizes its sketch from `relativeSD`. Sail's sketch is at least as precise for any
+  # `relativeSD` of about 0.0087 or more, so small inputs give exact counts.
+  Rule: Relative standard deviation argument
+
+    Scenario Outline: approx_count_distinct with relativeSD <relative_sd>
+      When query
+        """
+        SELECT approx_count_distinct(v, <relative_sd>) AS c FROM VALUES (1), (1), (2), (3) AS t(v)
+        """
+      Then query result
+        | c |
+        | 3 |
+
+      Examples:
+        | relative_sd |
+        | 0.05        |
+        | 0.01        |
+        | 0.39        |
+        | 1e-1        |
+        | 0.05D       |
+
+    Scenario: approx_count_distinct with relativeSD per group
+      When query
+        """
+        SELECT grp, approx_count_distinct(pid, 0.01) AS c
+        FROM VALUES ('a', 1), ('a', 2), ('a', 1), ('b', 3) AS t(grp, pid)
+        GROUP BY grp ORDER BY grp
+        """
+      Then query result ordered
+        | grp | c |
+        | a   | 2 |
+        | b   | 1 |
+
+    Scenario: approx_count_distinct with relativeSD as a window function
+      When query
+        """
+        SELECT grp, pid, approx_count_distinct(pid, 0.05) OVER (PARTITION BY grp) AS c
+        FROM VALUES ('a', 1), ('a', 2), ('a', 1), ('b', 3) AS t(grp, pid)
+        ORDER BY grp, pid
+        """
+      Then query result ordered
+        | grp | pid | c |
+        | a   | 1   | 2 |
+        | a   | 1   | 2 |
+        | a   | 2   | 2 |
+        | b   | 3   | 1 |
+
+    Scenario Outline: approx_count_distinct rejects relativeSD <relative_sd>
+      When query
+        """
+        SELECT approx_count_distinct(v, <relative_sd>) AS c FROM VALUES (1), (2) AS t(v)
+        """
+      Then query error <error>
+
+      Examples:
+        | relative_sd          | error             |
+        | 0.4                  | at least 4 bits   |
+        | 0.0                  | bits of precision |
+        | -0.05                | at least 4 bits   |
+        | 0.001                | bits of precision |
+        | 1                    | double literal    |
+        | 0.05F                | double literal    |
+        | CAST(0.05 AS DOUBLE) | double literal    |
+        | v                    | double literal    |

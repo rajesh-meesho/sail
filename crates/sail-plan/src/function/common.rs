@@ -491,6 +491,58 @@ pub(crate) fn hll_args_with_default_lg(
     }
 }
 
+/// The arguments of `approx_count_distinct(expr[, relativeSD])` for DataFusion's
+/// `approx_distinct`, which takes only `expr`.
+///
+/// Spark sizes its sketch at `ceil(2 * log2(1.106 / relativeSD))` bits of register index.
+/// `approx_distinct` always uses 14 bits, so a `relativeSD` that needs at most 14 bits gets an
+/// estimate at least as precise as requested, and a smaller one is rejected.
+pub(crate) fn approx_count_distinct_args(
+    arguments: Vec<expr::Expr>,
+) -> PlanResult<Vec<expr::Expr>> {
+    const MAX_PRECISION: f64 = 14.0;
+    match arguments.len() {
+        1 => Ok(arguments),
+        2 => {
+            let (value, relative_sd) = arguments.two()?;
+            let relative_sd = match relative_sd.unalias_nested().data {
+                expr::Expr::Literal(
+                    literal @ (ScalarValue::Float64(_)
+                    | ScalarValue::Decimal32(..)
+                    | ScalarValue::Decimal64(..)
+                    | ScalarValue::Decimal128(..)
+                    | ScalarValue::Decimal256(..)),
+                    _,
+                ) => match literal.cast_to(&DataType::Float64) {
+                    Ok(ScalarValue::Float64(Some(value))) => Some(value),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .ok_or_else(|| {
+                PlanError::analysis(
+                    "approx_count_distinct requires relativeSD to be a double literal",
+                )
+            })?;
+            let precision = (2.0 * (1.106 / relative_sd).log2()).ceil();
+            if precision.is_nan() || precision < 4.0 {
+                return Err(PlanError::invalid(
+                    "HLL++ requires at least 4 bits for addressing. Use a lower error, at most 39%.",
+                ));
+            }
+            if precision > MAX_PRECISION {
+                return Err(PlanError::unsupported(format!(
+                    "approx_count_distinct with relativeSD {relative_sd}, which needs more than {MAX_PRECISION} bits of precision"
+                )));
+            }
+            Ok(vec![value])
+        }
+        count => Err(PlanError::invalid(format!(
+            "approx_count_distinct requires 1 or 2 arguments, got {count}"
+        ))),
+    }
+}
+
 pub(crate) fn hll_union_args_with_default_allow_different_lg(
     arguments: Vec<expr::Expr>,
 ) -> PlanResult<Vec<expr::Expr>> {

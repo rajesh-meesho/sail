@@ -51,9 +51,9 @@ use crate::function::aggregate::{
     narrow_decimal_sum, widen_decimal_sum_arguments,
 };
 use crate::function::common::{
-    WinFunction, WinFunctionBuilder, WinFunctionInput, coalesce_to_empty_array,
-    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
-    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    WinFunction, WinFunctionBuilder, WinFunctionInput, approx_count_distinct_args,
+    coalesce_to_empty_array, count_min_sketch_args, get_arguments_and_null_treatment,
+    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
     is_legacy_string_number_target, legacy_cast_string_to_number, normalize_distinct_floats,
     theta_args_with_default_lg,
 };
@@ -807,7 +807,7 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
             fun: WindowFunctionDefinition::AggregateUDF(approx_distinct::approx_distinct_udaf()),
             params: WindowFunctionParams {
-                args: arguments,
+                args: approx_count_distinct_args(arguments)?,
                 partition_by,
                 order_by,
                 window_frame,
