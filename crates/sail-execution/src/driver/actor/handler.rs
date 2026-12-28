@@ -981,7 +981,7 @@ mod tests {
     use crate::id::TaskKey;
 
     #[tokio::test]
-    async fn clean_up_job_and_late_terminal_tasks_sweep_staged_files_of_aborted_write()
+    async fn clean_up_job_late_terminal_tasks_and_stop_sweep_staged_files_of_aborted_write()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut system = ActorSystem::new();
         let other = system.spawn::<DriverActor>(test_driver_args("driver-abort-cleanup-sink")?);
@@ -1083,6 +1083,17 @@ mod tests {
             );
             wait_until_only_keep().await?;
         }
+
+        // An object staged after the last task status is swept when the driver stops,
+        // before `stop` returns.
+        let _staged_after_last_status = stage_object().await?;
+        actor.stop(&mut ctx).await;
+        let paths: Vec<String> = store
+            .list(Some(&table_path))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await?;
+        assert_eq!(paths, vec![keep.to_string()]);
         Ok(())
     }
 

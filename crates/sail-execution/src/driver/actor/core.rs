@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use log::{error, info};
+use futures::{StreamExt, stream};
+use log::{error, info, warn};
 use sail_celeborn::lifecycle::{
     LifecycleManager, LifecycleManagerActor, LifecycleManagerOptions, LocalLifecycleManager,
 };
 use sail_celeborn::master::MasterClientOptions;
 use sail_celeborn::shuffle::{ShuffleClient, ShuffleClientActor, ShuffleClientOptions};
 use sail_common::actor::{Actor, ActorAction, ActorContext};
+use sail_data_source::listing::commit::AbortedWriteCleanup;
 use sail_object_store::VendedObjectStores;
 
 use crate::driver::job_scheduler::{JobScheduler, JobSchedulerOptions};
@@ -25,6 +28,14 @@ use crate::task_runner::{
     TaskRunnerActor, TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerMessage,
     TaskRunnerPlacement,
 };
+
+/// How long a stopping driver waits for the final sweep of aborted writes. A sweep that takes
+/// longer goes on in the background while the process runs. A sweep that has not
+/// started by then is skipped.
+const FINAL_ABORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many aborted writes a stopping driver sweeps at the same time.
+const FINAL_ABORT_CLEANUP_CONCURRENCY: usize = 8;
 
 impl Actor for DriverActor {
     type Message = DriverMessage;
@@ -233,6 +244,22 @@ impl Actor for DriverActor {
             let _ = lifecycle_manager.stop().await;
         }
         ctx.children_mut().join().await;
+        // A worker can stage an object after the last sweep of an aborted write, and no task
+        // status reaches a stopped driver, so the aborted writes are swept once more here.
+        // This is best effort: a stopping worker does not wait for its write tasks, so an
+        // object that a task stages after this sweep stays behind.
+        let cleanups = self.job_scheduler.final_abort_cleanups();
+        if !cleanups.is_empty() {
+            let sweeps = stream::iter(cleanups.iter().map(AbortedWriteCleanup::run))
+                .buffer_unordered(FINAL_ABORT_CLEANUP_CONCURRENCY)
+                .collect::<Vec<_>>();
+            if tokio::time::timeout(FINAL_ABORT_CLEANUP_TIMEOUT, sweeps)
+                .await
+                .is_err()
+            {
+                warn!("timed out waiting for the final sweep of aborted writes");
+            }
+        }
         if let Some(result) = self.shutdown_notifier.take() {
             let _ = result.send(());
         }

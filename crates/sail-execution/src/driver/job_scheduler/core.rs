@@ -989,6 +989,18 @@ impl JobScheduler {
             .collect()
     }
 
+    /// Returns the aborted-write cleanups of all aborted jobs that need another directory sweep,
+    /// for a final sweep once the workers have stopped.
+    pub fn final_abort_cleanups(&self) -> Vec<AbortedWriteCleanup> {
+        self.jobs
+            .values()
+            .filter(|job| job.aborted)
+            .flat_map(|job| &job.abort_cleanups)
+            .filter(|entry| entry.cleanup.needs_late_sweep())
+            .map(|entry| entry.cleanup.clone())
+            .collect()
+    }
+
     /// Returns the retry region containing a task partition.
     pub fn task_region(&self, key: &TaskKey) -> Option<usize> {
         let job = self.jobs.get(&key.job_id)?;

@@ -40,7 +40,11 @@
 //! recording received multipart uploads in the write gate; if the job itself
 //! fails or is canceled before publication, `AbortedWriteCleanup` sweeps any
 //! leftover `_staged-<write id>-<random id>` objects on rename stores and aborts
-//! any recorded multipart uploads. When a distributed write retries a writer
+//! any recorded multipart uploads. In cluster mode the sweep runs again when a
+//! writer task reports its final status and when the driver stops after its
+//! workers. That last sweep is best effort: a stopping worker does not wait for
+//! its write tasks, so an object that a task stages after it stays behind. When a
+//! distributed write retries a writer
 //! task on a rename store, the table directory is also listed after publication
 //! to delete any leftover `_staged-<write id>-<random id>` objects.
 //!
