@@ -17,6 +17,15 @@ Feature: json_tuple with an argument coming from a column
         | c0 | c1 |
         | 1  | 2  |
 
+    Scenario: json_tuple with one field names its column c0
+      When query
+        """
+        SELECT json_tuple('{"a":1, "b":2}', 'a')
+        """
+      Then query result ordered
+        | c0 |
+        | 1  |
+
     # Sail rejects the column: Sail errors: invalid argument: json_tuple field names must be string literals
     @function(columnargs) @sail-bug
     Scenario Outline: Json_tuple: <case>
