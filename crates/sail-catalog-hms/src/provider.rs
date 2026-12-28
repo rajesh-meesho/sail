@@ -1022,6 +1022,9 @@ impl CatalogProvider for HmsCatalogProvider {
             LakehouseCapability::IcebergImportRegistration,
             LakehouseCapability::IcebergSnapshotProperties,
             LakehouseCapability::IcebergPointerGarbageCollection,
+            // `DROP TABLE` keeps the storage of the table, so a new table with the same name
+            // must not adopt the files left at its default location.
+            LakehouseCapability::RequireEmptyManagedLocation,
         ]
     }
 

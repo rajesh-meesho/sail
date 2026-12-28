@@ -611,7 +611,7 @@ impl CatalogCommand {
                         cleanup_guard.run_now();
                         let table_name = table.last().map(String::as_str).unwrap_or_default();
                         return Err(CatalogError::InvalidArgument(format!(
-                            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'.",
+                            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'. Remove the files at that location, or create the table with a LOCATION.",
                             staged.replacement.location
                         )));
                     }
@@ -695,7 +695,7 @@ impl CatalogCommand {
                             cleanup_guard.run_now();
                             let table_name = table.last().map(String::as_str).unwrap_or_default();
                             return Err(CatalogError::InvalidArgument(format!(
-                                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'.",
+                                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'. Remove the files at that location, or create the table with a LOCATION.",
                                 staged.replacement.location
                             )));
                         }
@@ -2099,8 +2099,13 @@ async fn managed_location_is_occupied(ctx: &TaskContext, location: &str) -> Cata
         .runtime_env()
         .object_store(&listing_url)
         .map_err(|e| CatalogError::External(e.to_string()))?;
-    match store.list_with_delimiter(Some(listing_url.prefix())).await {
-        Ok(result) => Ok(!result.objects.is_empty() || !result.common_prefixes.is_empty()),
+    let prefix = listing_url.prefix();
+    match store.list_with_delimiter(Some(prefix)).await {
+        Ok(result) => Ok(result
+            .objects
+            .iter()
+            .any(|meta| !crate::utils::is_directory_marker(meta, prefix))
+            || !result.common_prefixes.is_empty()),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(err) => Err(CatalogError::External(err.to_string())),
     }
@@ -2170,7 +2175,7 @@ async fn prepare_create_table_storage_metadata(
     {
         let table_name = table.last().map(String::as_str).unwrap_or_default();
         return Err(CatalogError::InvalidArgument(format!(
-            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{location}'."
+            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{location}'. Remove the files at that location, or create the table with a LOCATION."
         )));
     }
 

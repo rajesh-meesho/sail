@@ -164,6 +164,15 @@ pub fn resolve_local_table_dir(
     Ok(Some(cwd.join(path)))
 }
 
+/// Whether an object is the empty marker that a Hadoop file system writes on an object store
+/// for the directory `prefix`. The marker does not make the directory hold any data.
+pub fn is_directory_marker(
+    meta: &object_store::ObjectMeta,
+    prefix: &object_store::path::Path,
+) -> bool {
+    meta.size == 0 && &meta.location == prefix
+}
+
 /// Collapse parent segments of an absolute local path before resolving symlinks,
 /// matching the URL parsing used by file source reads and writes.
 pub fn normalize_local_table_dir(path: std::path::PathBuf) -> std::path::PathBuf {

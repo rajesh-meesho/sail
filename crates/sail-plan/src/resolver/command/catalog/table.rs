@@ -958,7 +958,7 @@ impl PlanResolver<'_> {
         };
         let occupied_error = || {
             PlanError::analysis(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'. Remove the files at that location, or create the table with a LOCATION."
             ))
         };
         let Some(provider) = provider else {

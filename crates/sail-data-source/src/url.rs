@@ -18,6 +18,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme};
 use percent_encoding::{percent_decode, percent_encode_byte};
 use sail_cache::scope::try_listing_table_ref_for_prefix;
+use sail_catalog::utils::is_directory_marker;
 use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
@@ -803,7 +804,13 @@ impl TryFrom<GlobUrl> for ListingTableUrl {
 pub async fn table_location_has_objects(ctx: &dyn Session, location: &str) -> Result<bool> {
     let url = ListingTableUrl::try_new(resolve_table_url(location.to_owned())?, None)?;
     let store = ctx.runtime_env().object_store(&url)?;
-    Ok(store.list(Some(url.prefix())).try_next().await?.is_some())
+    let prefix = url.prefix();
+    Ok(store
+        .list(Some(prefix))
+        .try_filter(|meta| std::future::ready(!is_directory_marker(meta, prefix)))
+        .try_next()
+        .await?
+        .is_some())
 }
 
 /// Check an input location after a read found no data. A local directory can
@@ -1580,6 +1587,25 @@ async fn rewrite_directory_url_with_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_empty_object_at_the_prefix_is_a_directory_marker() {
+        let prefix = object_store::path::Path::from("db/t");
+        let meta = |location: &str, size: u64| object_store::ObjectMeta {
+            location: object_store::path::Path::from(location),
+            last_modified: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            size,
+            e_tag: None,
+            version: None,
+        };
+        assert!(is_directory_marker(&meta("db/t", 0), &prefix));
+        assert!(!is_directory_marker(&meta("db/t", 1), &prefix));
+        assert!(!is_directory_marker(
+            &meta("db/t/part-0.parquet", 0),
+            &prefix
+        ));
+        assert!(!is_directory_marker(&meta("db/t/p=1", 0), &prefix));
+    }
 
     #[test]
     fn test_pattern_segment_parser() {

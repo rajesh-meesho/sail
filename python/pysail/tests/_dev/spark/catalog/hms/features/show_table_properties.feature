@@ -15,12 +15,12 @@ Feature: HMS table property inspection
   Scenario Outline: Show catalog table properties reads HMS tables before and after writes
     Given statement
       """
-      CREATE TABLE sail.show_properties_db.show_properties (id INT) USING <format>
+      CREATE TABLE sail.show_properties_db.show_properties_<format> (id INT) USING <format>
       TBLPROPERTIES ('custom.show' = 'initial')
       """
     When query
       """
-      SHOW TBLPROPERTIES sail.show_properties_db.show_properties
+      SHOW TBLPROPERTIES sail.show_properties_db.show_properties_<format>
       """
     Then query result row where "key" is "custom.show" has "value" equal to "initial"
     Then query schema
@@ -31,23 +31,23 @@ Feature: HMS table property inspection
       """
     When query
       """
-      SHOW TBLPROPERTIES sail.show_properties_db.show_properties ('custom.show')
+      SHOW TBLPROPERTIES sail.show_properties_db.show_properties_<format> ('custom.show')
       """
     Then query result
       | key | value |
       | custom.show | initial |
     When query
       """
-      SHOW TBLPROPERTIES sail.show_properties_db.show_properties ('custom.missing')
+      SHOW TBLPROPERTIES sail.show_properties_db.show_properties_<format> ('custom.missing')
       """
     Then query result row where "key" is "custom.missing" has "value" containing "does not have property: custom.missing"
     Given statement
       """
-      INSERT INTO sail.show_properties_db.show_properties VALUES (1)
+      INSERT INTO sail.show_properties_db.show_properties_<format> VALUES (1)
       """
     When query
       """
-      SHOW TBLPROPERTIES sail.show_properties_db.show_properties ('custom.show')
+      SHOW TBLPROPERTIES sail.show_properties_db.show_properties_<format> ('custom.show')
       """
     Then query result
       | key | value |
