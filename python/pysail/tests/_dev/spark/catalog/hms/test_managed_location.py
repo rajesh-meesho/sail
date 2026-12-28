@@ -31,6 +31,9 @@ def test_a_new_table_does_not_adopt_the_files_of_a_dropped_table(spark, table_fo
             with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
                 spark.sql(statement).collect()
             assert spark.sql(f"SHOW TABLES IN {database}").collect() == []
+        with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+            spark.sql("SELECT 'z' AS y").write.format(table_format).saveAsTable(f"{database}.t")
+        assert spark.sql(f"SHOW TABLES IN {database}").collect() == []
 
         # A table with its own location is not affected.
         spark.sql(
@@ -73,8 +76,13 @@ def test_statements_on_an_existing_table_are_not_affected(spark, table_format):
         assert [row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()] == [1]  # noqa: S608
         assert spark.sql(f"INSERT OVERWRITE {database}.t VALUES (2)").collect() == []  # noqa: S608
         assert [row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()] == [2]  # noqa: S608
+        spark.sql("SELECT 3 AS x").write.format(table_format).mode("append").saveAsTable(f"{database}.t")
+        assert sorted(row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()) == [2, 3]  # noqa: S608
+        # The Hive Metastore catalog replaces only Delta tables.
         if table_format == "delta":
-            spark.sql(f"CREATE OR REPLACE TABLE {database}.t USING delta AS SELECT 3 AS x").collect()
-            assert [row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()] == [3]  # noqa: S608
+            spark.sql(f"CREATE OR REPLACE TABLE {database}.t USING delta AS SELECT 4 AS x").collect()
+            assert [row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()] == [4]  # noqa: S608
+            spark.sql("SELECT 5 AS x").write.format("delta").mode("overwrite").saveAsTable(f"{database}.t")
+            assert [row.x for row in spark.sql(f"SELECT x FROM {database}.t").collect()] == [5]  # noqa: S608
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
