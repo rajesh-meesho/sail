@@ -251,3 +251,42 @@ Feature: Set operation multiplicity and type coercion
     Then query result collected
       | n |
       | 0 |
+
+  Scenario Outline: UNION widens a date or a string with a timestamp (ANSI <ansi>, <left> with <right>)
+    Given config spark.sql.ansi.enabled = <ansi>
+    When query
+      """
+      SELECT <left> AS x UNION ALL SELECT <right> AS x
+      """
+    Then query column types
+      | column | type   |
+      | x      | <type> |
+
+    Examples:
+      | ansi  | left               | right                                  | type          |
+      | true  | DATE '2026-01-01'  | TIMESTAMP '2026-01-01 00:00:00'        | timestamp     |
+      | false | DATE '2026-01-01'  | TIMESTAMP '2026-01-01 00:00:00'        | timestamp     |
+      | true  | DATE '2026-01-01'  | TIMESTAMP_NTZ '2026-01-01 00:00:00'    | timestamp_ntz |
+      | false | DATE '2026-01-01'  | TIMESTAMP_NTZ '2026-01-01 00:00:00'    | timestamp_ntz |
+      | true  | '2026-01-01'       | TIMESTAMP '2026-01-01 00:00:00'        | timestamp     |
+      | false | '2026-01-01'       | TIMESTAMP '2026-01-01 00:00:00'        | string        |
+      | false | '2026-01-01'       | DATE '2026-01-01'                      | string        |
+
+  Scenario Outline: UNION matches rows after widening a date or a string with a timestamp (ANSI <ansi>, <operation>, <left>)
+    Given config spark.sql.ansi.enabled = <ansi>
+    When query
+      """
+      SELECT COUNT(*) AS n, MIN(CAST(x AS STRING)) AS lo, MAX(CAST(x AS STRING)) AS hi
+      FROM (SELECT <left> AS x <operation> SELECT TIMESTAMP '2026-01-01 00:00:00' AS x)
+      """
+    Then query result collected
+      | n   | lo   | hi                  |
+      | <n> | <lo> | 2026-01-01 00:00:00 |
+
+    Examples:
+      | ansi  | operation | left              | n | lo                  |
+      | true  | UNION ALL | DATE '2026-01-01' | 2 | 2026-01-01 00:00:00 |
+      | true  | UNION     | DATE '2026-01-01' | 1 | 2026-01-01 00:00:00 |
+      | false | UNION     | DATE '2026-01-01' | 1 | 2026-01-01 00:00:00 |
+      | true  | UNION     | '2026-01-01'      | 1 | 2026-01-01 00:00:00 |
+      | false | UNION     | '2026-01-01'      | 2 | 2026-01-01          |
