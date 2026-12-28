@@ -47,13 +47,13 @@ use crate::shared_cte::inline_deterministic_reference;
 struct ResolvedProjections {
     expressions: Vec<Option<NamedExpr>>,
     deferred: Vec<(usize, spec::Expr)>,
-    lateral_columns: Vec<Column>,
+    lateral_columns: Vec<Vec<Column>>,
     schema: DFSchemaRef,
 }
 
 struct AggregateProjections {
     expressions: Vec<NamedExpr>,
-    lateral_columns: Vec<Column>,
+    lateral_columns: Vec<Vec<Column>>,
 }
 
 /// A map from a grouping expression to the column that materializes it.
@@ -159,8 +159,8 @@ impl PlanResolver<'_> {
                             .iter()
                             .any(|column| aggregate_aliases.contains(*column));
                     if aggregate {
-                        if let Some(column) = lateral_columns.get(index) {
-                            aggregate_aliases.insert(column.clone());
+                        if let Some(columns) = lateral_columns.get(index) {
+                            aggregate_aliases.extend(columns.iter().cloned());
                         }
                         None
                     } else {
@@ -347,7 +347,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         projections: Vec<NamedExpr>,
         grouping: Vec<NamedExpr>,
-        columns: &[Column],
+        columns: &[Vec<Column>],
         state: &mut PlanResolverState,
     ) -> PlanResult<(
         LogicalPlan,
@@ -359,18 +359,23 @@ impl PlanResolver<'_> {
             .iter()
             .flat_map(|named| named.expr.column_refs().into_iter().cloned())
             .collect::<std::collections::HashSet<_>>();
-        for (column, named) in columns.iter().zip(&projections).rev() {
-            if required.contains(column) {
+        for (columns, named) in columns.iter().zip(&projections).rev() {
+            if columns.iter().any(|column| required.contains(column)) {
                 required.extend(named.expr.column_refs().into_iter().cloned());
             }
         }
         let mut expressions = vec![];
         let mut fields = vec![];
         let mut replacements = vec![];
-        for (column, named) in columns.iter().zip(&projections) {
-            if !required.contains(column) {
+        for (columns, named) in columns.iter().zip(&projections) {
+            if !columns.iter().any(|column| required.contains(column)) {
                 continue;
             }
+            let [column] = columns.as_slice() else {
+                return Err(PlanError::analysis(
+                    "the output columns of a generator cannot be used in GROUP BY",
+                ));
+            };
             if !find_aggregate_exprs(std::slice::from_ref(&named.expr)).is_empty() {
                 return Err(PlanError::analysis(
                     "aggregate functions are not allowed in GROUP BY",
@@ -380,7 +385,7 @@ impl PlanResolver<'_> {
             replacements.push((named.expr.clone(), value.clone()));
             replacements.push((named.expr.clone().unalias(), value));
             expressions.push(named.clone());
-            fields.push(column.clone());
+            fields.push(vec![column.clone()]);
         }
         if expressions.is_empty() {
             return Ok((input, projections, grouping, vec![]));
@@ -609,9 +614,11 @@ impl PlanResolver<'_> {
                             Some((field_id, relation)) => {
                                 let field_id =
                                     state.register_identity_field(String::new(), &field_id)?;
-                                Ok(Column::new(relation, field_id))
+                                Ok(vec![Column::new(relation, field_id)])
                             }
-                            None => Ok(Column::new_unqualified(state.register_field_name(""))),
+                            None => {
+                                Ok(vec![Column::new_unqualified(state.register_field_name(""))])
+                            }
                         }
                     })
                     .collect::<PlanResult<Vec<_>>>()?;

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::expr::{Alias, FieldMetadata, ScalarFunction};
@@ -12,10 +13,14 @@ use datafusion_expr::utils::{
     columnize_expr, conjunction, expand_qualified_wildcard, expand_wildcard,
     split_conjunction_owned,
 };
-use datafusion_expr::{Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Projection};
+use datafusion_expr::{
+    EmptyRelation, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Projection,
+    ScalarUDF,
+};
 use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::explode::Explode;
 use sail_function::scalar::multi_expr::MultiExpr;
 
 use crate::error::{PlanError, PlanResult};
@@ -38,7 +43,9 @@ use crate::resolver::tree::window::WindowRewriter;
 pub(super) struct LateralExpressions {
     pub expressions: Vec<Option<NamedExpr>>,
     pub deferred: Vec<(usize, spec::Expr)>,
-    pub columns: Vec<Column>,
+    /// The staged columns of each expression: one per output name of a generator with
+    /// several names, and one otherwise.
+    pub columns: Vec<Vec<Column>>,
     pub schema: DFSchemaRef,
 }
 
@@ -214,7 +221,6 @@ impl PlanResolver<'_> {
         let input_columns = input.schema().columns().into_iter().collect::<HashSet<_>>();
         let mut deferred = vec![];
         let mut has_dependencies = false;
-        let mut has_multi_alias = false;
         for expression in expressions {
             let named = {
                 let mut scope =
@@ -231,7 +237,7 @@ impl PlanResolver<'_> {
                     resolved.push(None);
                     let column = Column::new_unqualified(state.register_lateral_field(None)?);
                     lateral_columns.insert(column.clone());
-                    columns.push(column);
+                    columns.push(vec![column]);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -248,7 +254,6 @@ impl PlanResolver<'_> {
                     .column_refs()
                     .iter()
                     .any(|c| lateral_columns.contains(*c));
-                has_multi_alias |= named.name.len() != 1;
                 for aggregate in
                     datafusion_expr::utils::find_aggregate_exprs(std::slice::from_ref(&named.expr))
                 {
@@ -262,17 +267,29 @@ impl PlanResolver<'_> {
                         ));
                     }
                 }
-                let (qualifier, name) = if let Expr::Column(column) = &named.expr {
-                    (
+                // The outputs of a generator are known once it is planned. A generator
+                // without an alias is named by its outputs, one column for each.
+                let generator = self.generator_outputs(&named, &schema, state)?;
+                let named = match &generator {
+                    Some(outputs) => NamedExpr {
+                        name: outputs.iter().map(|(name, _)| name.clone()).collect(),
+                        ..named
+                    },
+                    None => named,
+                };
+                let expression_columns = match (named.name.as_slice(), &named.expr) {
+                    ([_], Expr::Column(column)) => vec![Column::new(
                         column.relation.clone(),
                         state.register_lateral_field(Some(column.name()))?,
-                    )
-                } else {
-                    (None, state.register_lateral_field(None)?)
+                    )],
+                    ([_], _) => vec![Column::new_unqualified(state.register_lateral_field(None)?)],
+                    (names, _) => names
+                        .iter()
+                        .map(|_| Ok(Column::new_unqualified(state.register_lateral_field(None)?)))
+                        .collect::<PlanResult<Vec<_>>>()?,
                 };
-                let column = Column::new(qualifier.clone(), &name);
-                lateral_columns.insert(column.clone());
-                columns.push(column.clone());
+                lateral_columns.extend(expression_columns.iter().cloned());
+                columns.push(expression_columns.clone());
                 // Only referenced names need a typed staging field. Independent
                 // projections must not repeatedly copy an ever-growing schema
                 // and alias list merely to discard them after resolution.
@@ -300,36 +317,51 @@ impl PlanResolver<'_> {
                 }
                 // Generators and expressions awaiting type analysis need no staged
                 // field unless a later expression actually references their alias.
-                let field = match named.expr.to_field(&schema) {
-                    Ok((_, field)) if named.name.len() == 1 => field,
-                    _ => {
-                        resolved.push(Some(named));
-                        continue;
-                    }
+                let staged = match (&generator, named.name.as_slice()) {
+                    (Some(outputs), _) => Some(
+                        outputs
+                            .iter()
+                            .map(|(_, field)| Arc::clone(field))
+                            .collect::<Vec<_>>(),
+                    ),
+                    (None, [_]) => named
+                        .expr
+                        .to_field(&schema)
+                        .ok()
+                        .map(|(_, field)| vec![field]),
+                    (None, _) => None,
+                };
+                let Some(staged) = staged else {
+                    resolved.push(Some(named));
+                    continue;
                 };
                 let mut fields = schema
                     .iter()
                     .map(|(q, f)| (q.cloned(), Arc::clone(f)))
                     .collect::<Vec<_>>();
-                fields.push((
-                    qualifier.clone(),
-                    Arc::new(field.as_ref().clone().with_name(&name)),
-                ));
+                for (column, field) in expression_columns.iter().zip(staged) {
+                    fields.push((
+                        column.relation.clone(),
+                        Arc::new(field.as_ref().clone().with_name(&column.name)),
+                    ));
+                }
                 schema = Arc::new(DFSchema::new_with_metadata(
                     fields,
                     schema.metadata().clone(),
                 )?);
-                aliases.push(NamedExpr {
-                    expr: Expr::Column(column.clone()),
-                    ..named.clone()
-                });
+                match expression_columns.as_slice() {
+                    [column] => aliases.push(NamedExpr {
+                        expr: Expr::Column(column.clone()),
+                        ..named.clone()
+                    }),
+                    _ => aliases.extend(named.name.iter().zip(&expression_columns).map(
+                        |(name, column)| {
+                            NamedExpr::new(vec![name.clone()], Expr::Column(column.clone()))
+                        },
+                    )),
+                }
                 resolved.push(Some(named));
             }
-        }
-        if has_dependencies && has_multi_alias {
-            return Err(PlanError::analysis(
-                "unsupported lateral alias with generator",
-            ));
         }
         if !has_dependencies {
             columns.clear();
@@ -341,6 +373,73 @@ impl PlanResolver<'_> {
             columns,
             schema,
         })
+    }
+
+    /// The name and field of each output column when `named` is a generator, or `None` for
+    /// any other expression. The generator is planned over the staged schema as it is when
+    /// materialized, so the fields match the materialized columns.
+    ///
+    /// A generator without an alias and with several outputs takes their default names. With
+    /// one output it keeps the name of the expression, since a function planned as a generator
+    /// can be named after the function, such as `window`, and not after its output.
+    ///
+    /// A generator that cannot be planned here gives `None`, so its outputs get no staged
+    /// columns. A later expression that uses one of their names then fails on the missing
+    /// column; otherwise planning the generator again when it is materialized reports the error.
+    fn generator_outputs(
+        &self,
+        named: &NamedExpr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<Vec<(String, FieldRef)>>> {
+        let (generator, aliased) = match &named.expr {
+            Expr::Alias(alias) => (alias.expr.as_ref(), true),
+            expr => (expr, named.name.len() > 1),
+        };
+        if !is_generator(generator) {
+            return Ok(None);
+        }
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(schema),
+        });
+        let Ok((input, rewritten)) = self.rewrite_projection::<ExplodeRewriter>(
+            input,
+            vec![NamedExpr::new(named.name.clone(), generator.clone())],
+            state,
+        ) else {
+            return Ok(None);
+        };
+        let outputs = match rewritten.one()?.expr {
+            Expr::ScalarFunction(ScalarFunction { func, args })
+                if func.inner().is::<MultiExpr>() =>
+            {
+                args
+            }
+            expr => vec![expr],
+        };
+        let names = if aliased || outputs.len() == 1 {
+            if outputs.len() != named.name.len() {
+                return Err(generator_alias_count_error(outputs.len(), named.name.len()));
+            }
+            named.name.clone()
+        } else {
+            outputs
+                .iter()
+                .map(|output| match output {
+                    Expr::Alias(alias) => Ok(alias.name.clone()),
+                    _ => Err(PlanError::internal("generator output without a name")),
+                })
+                .collect::<PlanResult<Vec<_>>>()?
+        };
+        let Ok(fields) = outputs
+            .iter()
+            .map(|output| Ok(output.to_field(input.schema())?.1))
+            .collect::<PlanResult<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(names.into_iter().zip(fields).collect()))
     }
 
     /// Collect possible lateral roots without resolving expressions twice. For
@@ -379,7 +478,7 @@ impl PlanResolver<'_> {
         &self,
         input: LogicalPlan,
         expressions: Vec<NamedExpr>,
-        columns: Vec<Column>,
+        columns: Vec<Vec<Column>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         // Siblings share the original input context even when lateral aliases
@@ -388,7 +487,7 @@ impl PlanResolver<'_> {
             self.materialize_window_input_file_metadata(input, expressions, &columns, state)?;
         // Spark extracts the generators before resolving lateral aliases (`ExtractGenerator`),
         // so the nondeterministic expressions are evaluated over the output of the generators.
-        let aliases = columns.iter().cloned().collect::<HashSet<_>>();
+        let aliases = columns.iter().flatten().cloned().collect::<HashSet<_>>();
         let volatile = expressions.iter().any(|named| named.expr.is_volatile());
         let (generators, others): (Vec<_>, Vec<_>) = expressions
             .into_iter()
@@ -404,10 +503,11 @@ impl PlanResolver<'_> {
                         .any(|c| aliases.contains(c))
             });
         let mut resolved = vec![];
-        for (index, (named, column)) in generators.into_iter().chain(others) {
+        for (index, (named, columns)) in generators.into_iter().chain(others) {
             // A grouping key may already have materialized this alias below
             // the aggregate and carried it into the aggregate output.
-            if input.schema().has_column(&column)
+            if let [column] = columns.as_slice()
+                && input.schema().has_column(column)
                 && named.expr.clone().unalias() == Expr::Column(column.clone())
             {
                 resolved.push((index, named));
@@ -426,26 +526,53 @@ impl PlanResolver<'_> {
                 self.rewrite_projection::<SeededRandomRewriter>(next, named, state)?;
             let (next, named) = self.rewrite_projection::<ExistsRewriter>(next, named, state)?;
             input = next;
-            let named = named.one()?;
+            let NamedExpr {
+                name,
+                expr,
+                metadata,
+            } = named.one()?;
+            // A single alias of a generator with several outputs fails the count check below.
+            let expr = match expr {
+                Expr::Alias(alias) if is_multi_expr(&alias.expr) => *alias.expr,
+                expr => expr,
+            };
+            // Each output column of a generator is staged under its own column.
+            let (name, values) = if is_multi_expr(&expr) {
+                let outputs = self.rewrite_multi_expr(vec![NamedExpr::new(name, expr)])?;
+                let mut names = vec![];
+                let mut values = vec![];
+                for output in outputs {
+                    names.push(output.name.one()?);
+                    values.push(output.expr.unalias_nested().data);
+                }
+                (names, values)
+            } else {
+                (name, vec![expr])
+            };
+            if values.len() != columns.len() {
+                return Err(generator_alias_count_error(values.len(), columns.len()));
+            }
             let mut exprs = input
                 .schema()
                 .columns()
                 .into_iter()
                 .map(Expr::Column)
                 .collect::<Vec<_>>();
-            exprs.push(
-                named
-                    .expr
-                    .alias_qualified(column.relation.clone(), &column.name),
-            );
+            exprs.extend(values.into_iter().zip(&columns).map(|(value, column)| {
+                value.alias_qualified(column.relation.clone(), &column.name)
+            }));
             input = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(input))?);
-            resolved.push((
-                index,
-                NamedExpr {
-                    expr: Expr::Column(column),
-                    ..named
-                },
-            ));
+            let expr = match columns.as_slice() {
+                [column] => Expr::Column(column.clone()),
+                _ => ScalarUDF::from(MultiExpr::new())
+                    .call(columns.into_iter().map(Expr::Column).collect()),
+            };
+            let named = NamedExpr {
+                name,
+                expr,
+                metadata,
+            };
+            resolved.push((index, named));
         }
         resolved.sort_by_key(|(index, _)| *index);
         let resolved = resolved.into_iter().map(|(_, named)| named).collect();
@@ -618,7 +745,7 @@ impl PlanResolver<'_> {
         &self,
         mut input: LogicalPlan,
         mut expressions: Vec<NamedExpr>,
-        lateral_columns: &[Column],
+        lateral_columns: &[Vec<Column>],
         state: &mut PlanResolverState,
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let mut has_window = false;
@@ -666,8 +793,8 @@ impl PlanResolver<'_> {
                     .column_refs()
                     .iter()
                     .any(|column| window_aliases.contains(*column));
-            if depends_on_window && let Some(column) = lateral_columns.get(index) {
-                window_aliases.insert(column.clone());
+            if depends_on_window && let Some(columns) = lateral_columns.get(index) {
+                window_aliases.extend(columns.iter().cloned());
             }
             named.expr = if depends_on_window {
                 // Metadata combined with a window result stays above that window.
@@ -1118,6 +1245,20 @@ fn has_join_subquery(expr: &Expr) -> bool {
         })
     })
     .unwrap_or(true)
+}
+
+fn generator_alias_count_error(outputs: usize, aliases: usize) -> PlanError {
+    PlanError::analysis(format!(
+        "[UDTF_ALIAS_NUMBER_MISMATCH] The number of aliases supplied in the AS clause does not match the number of columns output by the UDTF. Expected {outputs} aliases, but got {aliases}."
+    ))
+}
+
+fn is_generator(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(ScalarFunction { func, .. }) if func.inner().is::<Explode>())
+}
+
+fn is_multi_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::ScalarFunction(ScalarFunction { func, .. }) if func.inner().is::<MultiExpr>())
 }
 
 #[cfg(test)]
