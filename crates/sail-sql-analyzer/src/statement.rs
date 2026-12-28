@@ -3344,6 +3344,18 @@ pub fn omit_schema_on_empty_result(command: &spec::CommandPlan) -> bool {
 }
 // SPDX-SnippetEnd
 
+/// Whether the result of the command is empty, with no columns and no rows. Spark reports no
+/// row count for a statement that writes a query result.
+pub fn has_empty_result(command: &spec::CommandPlan) -> bool {
+    match &command.node {
+        spec::CommandNode::WithRelations { root, .. } => has_empty_result(root),
+        spec::CommandNode::InsertInto { .. }
+        | spec::CommandNode::InsertOverwriteDirectory { .. }
+        | spec::CommandNode::CreateTableAsSelect { .. } => true,
+        _ => false,
+    }
+}
+
 fn delta_table_procedure(
     procedure: &str,
     target: Either<

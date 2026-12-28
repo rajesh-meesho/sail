@@ -281,9 +281,12 @@ pub(crate) async fn handle_execute_sql_command(
     match plan {
         spec::Plan::Command(command) => {
             let omit_schema = sail_sql_analyzer::statement::omit_schema_on_empty_result(&command);
+            let empty_result = sail_sql_analyzer::statement::has_empty_result(&command);
             let mode = ExecutorMode::command_with_completion(move |schema, data| {
                 let mut data = concat_batches(&schema, data.iter())?;
-                if omit_schema && data.num_rows() == 0 {
+                if empty_result {
+                    data = data.slice(0, 0).project(&[])?;
+                } else if omit_schema && data.num_rows() == 0 {
                     data = data.project(&[])?;
                 }
                 let relation = Relation {
