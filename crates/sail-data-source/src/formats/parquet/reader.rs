@@ -395,8 +395,19 @@ fn sanitize_float_parquet_metadata(metadata: Arc<ParquetMetaData>) -> Result<Arc
     if float_columns.is_empty() {
         return Ok(metadata);
     }
+    without_column_statistics(&metadata, metadata.file_metadata().clone(), &float_columns)
+}
 
-    let mut builder = ParquetMetaDataBuilder::new(metadata.file_metadata().clone());
+/// Copies `metadata` with `file_metadata`, without the statistics, column index and bloom filter
+/// of the leaf columns at the sorted indices `columns`, and with the sorting columns of each row
+/// group cut before the first of them.
+pub(super) fn without_column_statistics(
+    metadata: &ParquetMetaData,
+    file_metadata: FileMetaData,
+    columns: &[usize],
+) -> Result<Arc<ParquetMetaData>> {
+    let schema = metadata.file_metadata().schema_descr();
+    let mut builder = ParquetMetaDataBuilder::new(file_metadata);
     for group in metadata.row_groups() {
         let filtered_sorting = group.sorting_columns().map(|sorting| {
             sorting
@@ -404,17 +415,17 @@ fn sanitize_float_parquet_metadata(metadata: Arc<ParquetMetaData>) -> Result<Arc
                 .take_while(|sc| {
                     usize::try_from(sc.column_idx)
                         .ok()
-                        .is_none_or(|idx| float_columns.binary_search(&idx).is_err())
+                        .is_none_or(|idx| columns.binary_search(&idx).is_err())
                 })
                 .cloned()
                 .collect::<Vec<_>>()
         });
         let mut group = group.clone().into_builder();
-        let mut columns = group.take_columns();
-        for &index in &float_columns {
-            let column = columns.get_mut(index).ok_or_else(|| {
+        let mut chunks = group.take_columns();
+        for &index in columns {
+            let column = chunks.get_mut(index).ok_or_else(|| {
                 ParquetError::General(format!(
-                    "Missing Parquet column {index} during float metadata sanitization"
+                    "Missing Parquet column {index} while dropping its statistics"
                 ))
             })?;
             *column = column
@@ -430,7 +441,7 @@ fn sanitize_float_parquet_metadata(metadata: Arc<ParquetMetaData>) -> Result<Arc
         let next_sorting = filtered_sorting.filter(|v| !v.is_empty());
         builder = builder.add_row_group(
             group
-                .set_column_metadata(columns)
+                .set_column_metadata(chunks)
                 .set_sorting_columns(next_sorting)
                 .build()?,
         );
@@ -440,7 +451,7 @@ fn sanitize_float_parquet_metadata(metadata: Arc<ParquetMetaData>) -> Result<Arc
         let mut page_index = PageIndexBuilder::try_new(metadata.num_row_groups(), num_columns)?;
         for row_group in 0..metadata.num_row_groups() {
             for column in 0..num_columns {
-                if float_columns.binary_search(&column).is_err()
+                if columns.binary_search(&column).is_err()
                     && let Some(index) = indexes.column_index(row_group, column)
                 {
                     page_index.try_put_column_index(index.clone(), row_group, column)?;

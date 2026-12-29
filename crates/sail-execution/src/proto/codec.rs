@@ -125,6 +125,9 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
+use sail_common_datafusion::spark_calendar::{
+    LegacyCalendarColumns, SPARK_CALENDAR_METADATA_KEY, SparkCalendarRebaseExpr,
+};
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
@@ -860,6 +863,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 virtual_columns,
                 file_validators,
                 immutable_files,
+                spark_legacy_calendar,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -938,6 +942,15 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     } else {
                         scoped_reader
                     };
+                let reader_factory: Arc<dyn ParquetFileReaderFactory> = if spark_legacy_calendar {
+                    Arc::new(
+                        sail_data_source::formats::parquet::SparkCalendarParquetReaderFactory(
+                            reader_factory,
+                        ),
+                    )
+                } else {
+                    reader_factory
+                };
                 let mut source = with_parquet_options(ParquetSource::new(table_schema), options)
                     .with_parquet_file_reader_factory(reader_factory);
                 if let Some(predicate) = predicate {
@@ -989,6 +1002,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         struct_field_matching,
                         cast_mode,
                     );
+                let adapter_factory = if spark_legacy_calendar {
+                    adapter_factory.with_spark_legacy_calendar()
+                } else {
+                    adapter_factory
+                };
                 let source = FileScanConfigBuilder::from(source)
                     .with_expr_adapter(Some(Arc::new(adapter_factory)))
                     .build();
@@ -3661,6 +3679,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, cast_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
+                    let spark_legacy_calendar =
+                        Self::parquet_reads_spark_legacy_calendar(file_scan)?;
                     // Only opt into remote caching without object validators when every
                     // file in the scan is explicitly marked protocol-immutable.
                     let has_files = file_scan.file_groups.iter().any(|group| !group.is_empty());
@@ -3712,6 +3732,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             .collect::<Result<Vec<_>>>()?,
                         file_validators,
                         immutable_files,
+                        spark_legacy_calendar,
                     })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -7117,25 +7138,10 @@ impl RemoteExecutionCodec {
         };
 
         let field_name = "__sail_schema_evolution_codec_probe";
-        let field_id = "1";
-        // Every supported identity resolves the same field, while the type difference
-        // forces the adapter to expose its matching and cast modes through a cast.
-        let logical_field =
-            Field::new(field_name, DataType::Int64, true).with_metadata(HashMap::from([
-                (
-                    ColumnMetadataKey::ColumnMappingPhysicalName
-                        .as_ref()
-                        .to_string(),
-                    field_name.to_string(),
-                ),
-                (
-                    ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
-                    field_id.to_string(),
-                ),
-            ]));
-        let physical_field = Field::new(field_name, DataType::Int32, true).with_metadata(
-            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), field_id.to_string())]),
-        );
+        // The type difference forces the adapter to expose its matching and cast modes
+        // through a cast.
+        let (logical_field, physical_field) =
+            Self::codec_probe_fields(field_name, DataType::Int64, DataType::Int32);
         let logical_schema = Arc::new(Schema::new(vec![logical_field]));
         let physical_schema = Arc::new(Schema::new(vec![physical_field]));
         let adapter = factory.create(logical_schema, physical_schema)?;
@@ -7148,6 +7154,58 @@ impl RemoteExecutionCodec {
             Self::parquet_struct_field_matching(file_scan),
             SchemaEvolutionCastMode::Strict,
         ))
+    }
+
+    /// A logical and a physical field that every supported struct field matching resolves to
+    /// each other, for probing the expression adapter of a scan.
+    fn codec_probe_fields(
+        name: &str,
+        logical_type: DataType,
+        physical_type: DataType,
+    ) -> (Field, Field) {
+        let field_id = "1";
+        let logical_field = Field::new(name, logical_type, true).with_metadata(HashMap::from([
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName
+                    .as_ref()
+                    .to_string(),
+                name.to_string(),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
+                field_id.to_string(),
+            ),
+        ]));
+        let physical_field =
+            Field::new(name, physical_type, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                field_id.to_string(),
+            )]));
+        (logical_field, physical_field)
+    }
+
+    /// Whether the adapter of the scan rebases the columns that a file records as being in
+    /// Spark's legacy hybrid calendar.
+    fn parquet_reads_spark_legacy_calendar(file_scan: &FileScanConfig) -> Result<bool> {
+        let Some(factory) = file_scan.expr_adapter_factory.as_ref() else {
+            return Ok(false);
+        };
+        let field_name = "__sail_spark_calendar_codec_probe";
+        let columns = LegacyCalendarColumns {
+            time_zone: "UTC".to_string(),
+            date_columns: vec![field_name.to_string()],
+            timestamp_columns: vec![],
+        };
+        let (logical_field, physical_field) =
+            Self::codec_probe_fields(field_name, DataType::Date32, DataType::Date32);
+        let logical_schema = Arc::new(Schema::new(vec![logical_field]));
+        let physical_schema = Arc::new(Schema::new_with_metadata(
+            vec![physical_field],
+            HashMap::from([(SPARK_CALENDAR_METADATA_KEY.to_string(), columns.encode()?)]),
+        ));
+        let adapter = factory.create(logical_schema, physical_schema)?;
+        let rewritten = adapter.rewrite(Arc::new(Column::new(field_name, 0)))?;
+        rewritten.exists(|expr| Ok(expr.downcast_ref::<SparkCalendarRebaseExpr>().is_some()))
     }
 
     fn parquet_struct_field_matching(file_scan: &FileScanConfig) -> StructFieldMatching {
@@ -11254,22 +11312,33 @@ mod tests {
                 SchemaEvolutionCastMode::RelaxedTimezone,
                 SchemaEvolutionCastMode::Parquet,
             ] {
-                let adapter_factory =
-                    SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
-                        matching, cast_mode,
-                    );
-                let parquet_source = Arc::new(ParquetSource::new(Arc::clone(&table_schema)));
-                let file_scan = FileScanConfigBuilder::new(
-                    datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
-                    parquet_source,
-                )
-                .with_expr_adapter(Some(Arc::new(adapter_factory)))
-                .build();
+                for spark_legacy_calendar in [false, true] {
+                    let adapter_factory =
+                        SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
+                            matching, cast_mode,
+                        );
+                    let adapter_factory = if spark_legacy_calendar {
+                        adapter_factory.with_spark_legacy_calendar()
+                    } else {
+                        adapter_factory
+                    };
+                    let parquet_source = Arc::new(ParquetSource::new(Arc::clone(&table_schema)));
+                    let file_scan = FileScanConfigBuilder::new(
+                        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(),
+                        parquet_source,
+                    )
+                    .with_expr_adapter(Some(Arc::new(adapter_factory)))
+                    .build();
 
-                assert_eq!(
-                    RemoteExecutionCodec::parquet_schema_evolution_modes(&file_scan)?,
-                    (matching, cast_mode)
-                );
+                    assert_eq!(
+                        RemoteExecutionCodec::parquet_schema_evolution_modes(&file_scan)?,
+                        (matching, cast_mode)
+                    );
+                    assert_eq!(
+                        RemoteExecutionCodec::parquet_reads_spark_legacy_calendar(&file_scan)?,
+                        spark_legacy_calendar
+                    );
+                }
             }
         }
         Ok(())

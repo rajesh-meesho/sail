@@ -440,10 +440,15 @@ pub async fn build_file_scan_config(
     }
 
     // Configure Parquet source with pushdown filter.
-    let parquet_options = TableParquetOptions {
+    let mut parquet_options = TableParquetOptions {
         global: session.config_options().execution.parquet.clone(),
         ..Default::default()
     };
+    // INT96 values are instants, so they are read with the time zone of Delta timestamps. The
+    // Spark calendar rebase applies only to timestamps with a time zone.
+    if parquet_options.global.coerce_int96.is_some() {
+        parquet_options.global.coerce_int96_tz = Some("UTC".parse()?);
+    }
 
     let has_deletion_vectors = files.iter().any(|add| add.deletion_vector.is_some());
     let mut table_schema = TableSchema::builder(logical_file_schema)
@@ -561,6 +566,9 @@ pub async fn build_file_scan_config(
         } else {
             scoped_reader
         };
+    let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+        sail_data_source::formats::parquet::SparkCalendarParquetReaderFactory(reader_factory),
+    );
     let mut parquet_source =
         with_parquet_options(ParquetSource::new(table_schema), parquet_options)
             .with_parquet_file_reader_factory(reader_factory);
@@ -626,7 +634,8 @@ pub async fn build_file_scan_config(
                     crate::spec::ColumnMappingMode::Name => StructFieldMatching::PhysicalName,
                     crate::spec::ColumnMappingMode::Id => StructFieldMatching::FieldId,
                 },
-            ),
+            )
+            .with_spark_legacy_calendar(),
         )))
         .build();
 

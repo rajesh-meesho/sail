@@ -36,6 +36,7 @@ use crate::parquet_schema::{
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
     validate_parquet_field,
 };
+use crate::spark_calendar::with_spark_calendar_rebase;
 use crate::variant::{is_binary_variant_field, is_variant_arrow_field, is_variant_storage_type};
 
 pub const FIELD_DEFAULT_METADATA_KEY: &str = "sail.schema_evolution.default";
@@ -230,6 +231,7 @@ impl PhysicalExprAdapterFactory for SchemaEvolutionPhysicalExprAdapterFactory {
             physical_file_schema,
             StructFieldMatching::Name,
             SchemaEvolutionCastMode::Strict,
+            false,
         )
     }
 }
@@ -238,6 +240,7 @@ impl PhysicalExprAdapterFactory for SchemaEvolutionPhysicalExprAdapterFactory {
 pub struct SchemaEvolutionPhysicalExprAdapterFactoryWithMatching {
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
+    spark_legacy_calendar: bool,
 }
 
 impl SchemaEvolutionPhysicalExprAdapterFactoryWithMatching {
@@ -248,21 +251,24 @@ impl SchemaEvolutionPhysicalExprAdapterFactoryWithMatching {
         Self {
             matching,
             cast_mode,
+            spark_legacy_calendar: false,
         }
     }
 
     pub fn new(matching: StructFieldMatching) -> Self {
-        Self {
-            matching,
-            cast_mode: SchemaEvolutionCastMode::Strict,
-        }
+        Self::with_cast_mode(matching, SchemaEvolutionCastMode::Strict)
     }
 
     pub fn new_relaxed_timezone(matching: StructFieldMatching) -> Self {
-        Self {
-            matching,
-            cast_mode: SchemaEvolutionCastMode::RelaxedTimezone,
-        }
+        Self::with_cast_mode(matching, SchemaEvolutionCastMode::RelaxedTimezone)
+    }
+
+    /// Reads the columns that the physical file schema records as being in Spark's legacy
+    /// hybrid calendar (see [`with_spark_calendar_rebase`]). Spark rebases such columns in its
+    /// Parquet data source, which Delta tables also read through.
+    pub fn with_spark_legacy_calendar(mut self) -> Self {
+        self.spark_legacy_calendar = true;
+        self
     }
 }
 
@@ -277,6 +283,7 @@ impl PhysicalExprAdapterFactory for SchemaEvolutionPhysicalExprAdapterFactoryWit
             physical_file_schema,
             self.matching,
             self.cast_mode,
+            self.spark_legacy_calendar,
         )
     }
 }
@@ -286,6 +293,7 @@ fn create_schema_evolution_adapter(
     physical_file_schema: SchemaRef,
     matching: StructFieldMatching,
     cast_mode: SchemaEvolutionCastMode,
+    spark_legacy_calendar: bool,
 ) -> Result<Arc<dyn PhysicalExprAdapter>> {
     let column_mapping = create_column_mapping(
         &logical_file_schema,
@@ -294,13 +302,18 @@ fn create_schema_evolution_adapter(
         cast_mode,
     )?;
 
-    Ok(Arc::new(SchemaEvolutionPhysicalExprAdapter {
+    let adapter = Arc::new(SchemaEvolutionPhysicalExprAdapter {
         logical_file_schema,
-        physical_file_schema,
+        physical_file_schema: Arc::clone(&physical_file_schema),
         column_mapping,
         matching,
         cast_mode,
-    }))
+    });
+    if spark_legacy_calendar {
+        with_spark_calendar_rebase(adapter, &physical_file_schema)
+    } else {
+        Ok(adapter)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4650,6 +4663,7 @@ mod tests {
             physical,
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::RelaxedTimezone,
+            false,
         )?;
         let rewritten = adapter.rewrite(Arc::new(Column::new("_row-id-col-1", 1)))?;
         let col = rewritten
@@ -4686,6 +4700,7 @@ mod tests {
             legacy,
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         assert!(
             adapter
@@ -4702,6 +4717,7 @@ mod tests {
             identified,
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         assert_eq!(
             adapter
@@ -4721,6 +4737,7 @@ mod tests {
             reused,
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         assert_eq!(
             adapter
@@ -4739,6 +4756,7 @@ mod tests {
             Arc::new(Schema::empty()),
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         assert!(
             adapter
@@ -4775,6 +4793,7 @@ mod tests {
             physical.clone(),
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         let batch = RecordBatch::try_new(physical, vec![Arc::new(Int64Array::from(vec![1, 2]))])?;
         let expression = adapter.rewrite(Arc::new(Column::new("values", 0)))?;
@@ -4824,6 +4843,7 @@ mod tests {
                 Arc::clone(&physical),
                 matching,
                 SchemaEvolutionCastMode::Strict,
+                false,
             )?;
             let expr = adapter.rewrite(Arc::new(Column::new("position", 0)))?;
             assert!(
@@ -4875,6 +4895,7 @@ mod tests {
             Arc::clone(&physical_schema),
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
 
         let rewritten = adapter.rewrite(Arc::new(Column::new("renamed_b", 0)))?;
@@ -4893,6 +4914,7 @@ mod tests {
             physical_schema,
             StructFieldMatching::FieldId,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         let rewritten = adapter.rewrite(Arc::new(Column::new("renamed_a", 0)))?;
         let column = rewritten
@@ -6562,6 +6584,7 @@ mod tests {
             physical.clone(),
             StructFieldMatching::Name,
             SchemaEvolutionCastMode::RelaxedTimezone,
+            false,
         )?;
         let rewritten_id = adapter.rewrite(Arc::new(Column::new("id", 0)))?;
         assert!(rewritten_id.downcast_ref::<Column>().is_some());
@@ -6771,6 +6794,7 @@ mod tests {
             physical.clone(),
             StructFieldMatching::Name,
             SchemaEvolutionCastMode::Strict,
+            false,
         )?;
         let d_expr = adapter.rewrite(Arc::new(Column::new("d", 0)))?;
         let u_expr = adapter.rewrite(Arc::new(Column::new("u", 1)))?;

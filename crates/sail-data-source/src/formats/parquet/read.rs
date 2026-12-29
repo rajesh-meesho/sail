@@ -49,6 +49,7 @@ use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, find_matching_struct_field,
 };
 use sail_common_datafusion::session::config::SessionConfigService;
+use sail_common_datafusion::spark_calendar::SPARK_CALENDAR_METADATA_KEY;
 use sail_common_datafusion::uuid::is_uuid_field;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_common_spark::data_type::JsonDataType;
@@ -628,6 +629,7 @@ impl ReadFormat for ParquetReadFormat {
         )
         .await?;
         let metadata = drop_float_maximums_below_nan(metadata)?;
+        let metadata = super::mark_spark_legacy_calendar(metadata)?;
         // Read integer statistics with their physical signedness before converting
         // bounds to the scan type. UINT32 and UINT64 can exceed the signed range.
         let file_metadata = metadata.file_metadata();
@@ -821,12 +823,20 @@ impl ReadFormat for ParquetReadFormat {
                 if projected.is_empty() {
                     return Ok(());
                 }
+                let file_metadata = metadata.file_metadata();
                 let mut physical = parquet_to_arrow_schema(
-                    metadata.schema_descr(),
-                    metadata.key_value_metadata(),
+                    file_metadata.schema_descr(),
+                    file_metadata.key_value_metadata(),
                 )?;
+                // The scan reads with this schema in place of the footer, so it carries the
+                // columns to rebase that the reader records in the footer.
+                if let Some((columns, _)) = super::spark_legacy_calendar_columns(metadata) {
+                    physical
+                        .metadata
+                        .insert(SPARK_CALENDAR_METADATA_KEY.to_string(), columns.encode()?);
+                }
                 if let Some(schema) = reconciled_read_schema(
-                    metadata,
+                    file_metadata,
                     &physical,
                     DurationHints::Storage,
                     int96_type.as_ref(),
@@ -850,14 +860,15 @@ impl ReadFormat for ParquetReadFormat {
             },
         )
         .await?;
-        let cached_parquet_read_factory = Arc::new(super::ListingParquetReaderFactory(Arc::new(
-            ScopedParquetFileReaderFactory::new(
-                store,
-                &input.object_store_url,
-                ctx,
-                metadata_cache,
-            ),
-        )));
+        let cached_parquet_read_factory =
+            Arc::new(super::SparkCalendarParquetReaderFactory(Arc::new(
+                super::ListingParquetReaderFactory(Arc::new(ScopedParquetFileReaderFactory::new(
+                    store,
+                    &input.object_store_url,
+                    ctx,
+                    metadata_cache,
+                ))),
+            )));
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
@@ -868,7 +879,8 @@ impl ReadFormat for ParquetReadFormat {
                 SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::with_cast_mode(
                     self.matching,
                     SchemaEvolutionCastMode::Parquet,
-                ),
+                )
+                .with_spark_legacy_calendar(),
             )))
             .with_projection_indices(input.projection)?
             .with_limit(input.limit)

@@ -996,6 +996,7 @@ message ParquetExecNode {
   repeated bytes virtual_columns = 7;
   repeated FileGroupValidators file_validators = 8;
   bool immutable_files = 9;
+  bool spark_legacy_calendar = 10;
 }
 
 message ArrowExecNode {
