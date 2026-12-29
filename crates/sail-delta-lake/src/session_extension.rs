@@ -14,6 +14,7 @@ use sail_cache::scope::{
 };
 use url::Url;
 
+pub use crate::auto_compact::DeltaAutoCompaction;
 use crate::delta_log::{LogStoreRef, StorageConfig};
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::table::{DeltaSnapshot, DeltaTable, create_logstore_with_object_store};

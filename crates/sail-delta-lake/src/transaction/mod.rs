@@ -21,6 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::auto_compact::AutoCompaction;
 use crate::checkpoint::{
     create_checkpoint_for, create_log_compaction_for, should_create_compaction,
 };
@@ -1415,6 +1416,7 @@ pub struct CommitProperties {
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
+    auto_compaction: Option<AutoCompaction>,
 }
 
 impl Default for CommitProperties {
@@ -1430,6 +1432,7 @@ impl Default for CommitProperties {
             all_files_in_crc: None,
             create_checkpoint: true,
             cleanup_expired_logs: None,
+            auto_compaction: None,
         }
     }
 }
@@ -1443,8 +1446,16 @@ impl CommitProperties {
     pub(crate) fn with_checksum_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
         Ok(Self {
             all_files_in_crc: AllFilesInCrc::from_session(config)?,
+            auto_compaction: AutoCompaction::from_session(config),
             ..Self::default()
         })
+    }
+
+    /// Marks a commit that adds the files that its statement wrote, which auto compaction may
+    /// compact after the statement.
+    pub(crate) fn with_written_files(mut self) -> Self {
+        self.auto_compaction = self.auto_compaction.map(AutoCompaction::with_written_files);
+        self
     }
 
     /// Attach operation metrics that will be merged into the Delta log `commitInfo` action
@@ -1559,6 +1570,7 @@ impl From<CommitProperties> for CommitBuilder {
             user_metadata: value.user_metadata,
             reads_target_table: value.reads_target_table,
             read_scope: value.read_scope,
+            auto_compaction: value.auto_compaction,
             ..Default::default()
         }
     }
@@ -1577,6 +1589,7 @@ pub struct CommitBuilder {
     read_scope: Option<CommitReadScope>,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
+    auto_compaction: Option<AutoCompaction>,
     operation_id: Uuid,
 }
 
@@ -1594,6 +1607,7 @@ impl Default for CommitBuilder {
             read_scope: None,
             post_commit_hook: None,
             post_commit_hook_handler: None,
+            auto_compaction: None,
             operation_id: Uuid::new_v4(),
         }
     }
@@ -1677,6 +1691,7 @@ impl CommitBuilder {
             data,
             post_commit_hook: self.post_commit_hook,
             post_commit_hook_handler: self.post_commit_hook_handler,
+            auto_compaction: self.auto_compaction,
             operation_id: self.operation_id,
         }
     }
@@ -1692,6 +1707,7 @@ pub struct PreCommit {
     reject_concurrent_creation: bool,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
+    auto_compaction: Option<AutoCompaction>,
     operation_id: Uuid,
 }
 
@@ -1736,6 +1752,7 @@ impl PreCommit {
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 post_commit_hook_handler: this.post_commit_hook_handler,
+                auto_compaction: this.auto_compaction,
                 operation_id: this.operation_id,
             })
         })
@@ -1772,6 +1789,7 @@ pub struct PreparedCommit {
     reject_concurrent_creation: bool,
     post_commit: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
+    auto_compaction: Option<AutoCompaction>,
     operation_id: Uuid,
 }
 
@@ -2005,6 +2023,7 @@ impl std::future::IntoFuture for PreparedCommit {
                             log_store: this.log_store,
                             table_data: read_snapshot,
                             custom_execute_handler: this.post_commit_hook_handler,
+                            auto_compaction: this.auto_compaction,
                             metrics: CommitMetrics {
                                 num_retries: attempt_number as u64 - 1,
                             },
@@ -2282,6 +2301,7 @@ pub struct PostCommit {
     log_store: LogStoreRef,
     table_data: Option<Arc<DeltaSnapshot>>,
     custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
+    auto_compaction: Option<AutoCompaction>,
     metrics: CommitMetrics,
 }
 
@@ -2357,6 +2377,40 @@ fn file_stats_match_schema(
 }
 
 impl PostCommit {
+    /// Counts the files of the commit for auto compaction, and asks for a compaction after the
+    /// statement when the commit adds files that the statement wrote. It cannot fail, since the
+    /// commit has succeeded.
+    fn run_auto_compaction(&self, state: Option<&DeltaSnapshot>) {
+        let Some(auto_compaction) = &self.auto_compaction else {
+            return;
+        };
+        let table_id = state
+            .map(|snapshot| snapshot.metadata().id())
+            .or_else(|| {
+                self.data
+                    .actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata.id()),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                self.table_data
+                    .as_deref()
+                    .map(|snapshot| snapshot.metadata().id())
+            });
+        if let Some(table_id) = table_id {
+            auto_compaction.after_commit(
+                &self.data.actions,
+                table_id,
+                state,
+                &self.log_store.config().location,
+            );
+        }
+    }
+
     fn include_all_files(&self, metadata: &Metadata, num_files: i64) -> bool {
         let Some(config) = self.all_files_in_crc else {
             return false;
@@ -3532,6 +3586,8 @@ impl std::future::IntoFuture for PostCommit {
                     this.version
                 );
             }
+
+            this.run_auto_compaction(state.as_deref());
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
             let commit_actions = this.table_data.as_deref().map(|base| {
@@ -4740,6 +4796,8 @@ mod tests {
                         predicate: Some("part = 'a'".to_string()),
                         z_order_by: vec![],
                         cluster_by: vec![],
+                        auto: false,
+                        is_full: None,
                     },
                 )
                 .into_prepared_commit_future()
@@ -6211,6 +6269,7 @@ mod tests {
             log_store,
             table_data: None,
             custom_execute_handler: None,
+            auto_compaction: None,
             metrics: CommitMetrics { num_retries: 0 },
         };
 

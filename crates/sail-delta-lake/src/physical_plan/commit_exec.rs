@@ -601,7 +601,8 @@ impl ExecutionPlan for DeltaCommitExec {
         let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
         let table_replacement = self.table_replacement.clone();
 
-        let properties = CommitProperties::with_checksum_config(context.session_config())?;
+        let properties =
+            CommitProperties::with_checksum_config(context.session_config())?.with_written_files();
         let records_empty_commit = self.table_exists
             && staged_create.is_none()
             && table_replacement.is_none()

@@ -169,7 +169,7 @@ async fn handle_execute_plan(
                 }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service.runner().execute(ctx, plan).in_span(span).await?;
+            let stream = service.execute(ctx, plan).in_span(span).await?;
             Ok::<_, SparkError>(stream)
         } => result?,
     };
@@ -342,6 +342,7 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
     let mut info = vec![];
     let plan = resolve_and_execute_plan(ctx, spark.plan_config()?, plan, Some(&mut info)).await?;
+    // The output of a streaming query does not end, so its commits run no post-commit jobs.
     let stream = service.runner().execute(ctx, plan).await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;

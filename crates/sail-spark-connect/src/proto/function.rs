@@ -93,7 +93,7 @@ mod tests {
                         let plan =
                             resolve_and_execute_plan(&context, spark.plan_config()?, plan, None)
                                 .await?;
-                        let stream = service.runner().execute(&context, plan).await?;
+                        let stream = service.execute(&context, plan).await?;
                         stream.err_into().try_collect::<Vec<_>>().await
                     });
                     // TODO: validate the result against the expected output

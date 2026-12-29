@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod auto_compact;
 mod catalog;
 mod catalog_managed;
 mod change_data_feed;

@@ -66,6 +66,9 @@ pub struct DeltaOptimizePlan {
     pub zorder_columns: Vec<String>,
     #[serde(default)]
     pub clustering_columns: Vec<String>,
+    /// Whether auto compaction runs the OPTIMIZE after a write.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 pub(crate) async fn plan(
@@ -205,10 +208,12 @@ pub(crate) async fn plan(
     let (min_size, ratio) = if purge {
         (0, 0.0)
     } else {
-        let min_size = positive_size(
+        // As in Delta Lake, a minimum of zero leaves no file small enough to compact.
+        let min_size = size_option(
             options,
             "spark.databricks.delta.optimize.minFileSize",
             1 << 30,
+            0,
         )?;
         let ratio = options
             .get("spark.databricks.delta.optimize.maxDeletedRowsRatio")
@@ -467,7 +472,12 @@ pub(crate) async fn plan(
     let scan_output_schema =
         scan_config.enable_row_tracking(&snapshot, &schema, &row_tracking_cols);
     writer_options.materialized_row_tracking_columns = row_tracking_cols;
-    let operation = rewrite_operation(invocation, &zorder_column_names, &clustering_column_names)?;
+    let operation = rewrite_operation(
+        invocation,
+        &zorder_column_names,
+        &clustering_column_names,
+        node.auto,
+    )?;
     let mut write_context = prepare_delta_write_context(
         snapshot.table_url(),
         Some(&snapshot),
@@ -503,6 +513,7 @@ pub(crate) async fn plan(
         parallelism,
         zorder_columns: zorder_column_names,
         clustering_columns: clustering_column_names,
+        auto: node.auto,
     };
     let mut assignments = vec![Vec::new(); parallelism];
     let mut assigned_bytes = vec![0_i64; parallelism];
@@ -641,16 +652,24 @@ fn rewrite_operation(
     invocation: &LakeProcedureInvocation,
     zorder_columns: &[String],
     clustering_columns: &[String],
+    auto: bool,
 ) -> Result<DeltaOperation> {
     let predicate = optional_string(invocation, "predicate")?.map(str::to_string);
     Ok(
         if matches!(invocation.procedure.name.as_str(), "reorg" | "drop_feature") {
             DeltaOperation::Reorg { predicate }
         } else {
+            let is_full = if clustering_columns.is_empty() {
+                None
+            } else {
+                Some(optional_bool(invocation, "full")?.unwrap_or(false))
+            };
             DeltaOperation::Optimize {
                 predicate,
                 z_order_by: zorder_columns.to_vec(),
                 cluster_by: clustering_columns.to_vec(),
+                auto,
+                is_full,
             }
         },
     )
@@ -700,10 +719,11 @@ where
         parallelism,
         zorder_columns,
         clustering_columns,
+        auto,
         ..
     } = plan;
     let schema = snapshot.input_schema()?;
-    let operation = rewrite_operation(invocation, zorder_columns, clustering_columns)?;
+    let operation = rewrite_operation(invocation, zorder_columns, clustering_columns, *auto)?;
     let finished = Utc::now().timestamp_millis();
     if !removed.is_empty() {
         let actions = rewrite_actions(removed, &added, finished);
@@ -922,14 +942,24 @@ fn retain_clustered_bin(bins: &mut Vec<Vec<Add>>, bin: Vec<Add>, is_full: bool) 
 }
 
 fn positive_size(options: &BTreeMap<String, String>, key: &str, default: i64) -> Result<i64> {
+    size_option(options, key, default, 1)
+}
+
+/// A size option of at least `minimum` bytes.
+fn size_option(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    default: i64,
+    minimum: i64,
+) -> Result<i64> {
     let size = options
         .get(key)
         .map(|value| value.parse::<i64>())
         .transpose()
         .map_err(|e| DeltaError::generic(e.to_string()))?
         .unwrap_or(default);
-    if size <= 0 {
-        return plan_err!("{key} must be positive");
+    if size < minimum {
+        return plan_err!("{key} must be at least {minimum}");
     }
     Ok(size)
 }
@@ -1275,6 +1305,7 @@ mod tests {
                 parallelism: 1,
                 zorder_columns: vec![],
                 clustering_columns: vec![],
+                auto: false,
             };
             let concurrent_action = match concurrent_change {
                 "append" => CommitAction::Add(file("appended.parquet")),

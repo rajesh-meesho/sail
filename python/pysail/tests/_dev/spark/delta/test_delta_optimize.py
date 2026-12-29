@@ -161,6 +161,8 @@ def test_optimize_metrics_history_and_artifacts(spark, semantic_table, indexed):
         assert (path / unquote(file.path)).stat().st_size == file.size
     history = spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first()
     assert history.operation == "OPTIMIZE"
+    # Delta Lake records isFull only for a clustered table.
+    assert "isFull" not in history.operationParameters
     sizes = sorted(file.size for file in after)
     expected = {
         "numAddedFiles": len(after),

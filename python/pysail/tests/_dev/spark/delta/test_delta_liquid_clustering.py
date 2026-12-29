@@ -220,6 +220,13 @@ def test_optimize_incremental_and_full_liquid_clustering(spark, tmp_path, reques
     assert metrics3.numFilesAdded >= 1
     assert metrics3.clusteringStats.inputZCubeFiles.numFiles == len(after_files)
     assert spark.table(name).orderBy("x", "y", "payload").collect() == before_rows
+    full, incremental = (
+        spark.sql(f"DESCRIBE HISTORY {name}")
+        .where("operation = 'OPTIMIZE'")
+        .orderBy("version", ascending=False)
+        .collect()[:2]
+    )
+    assert (full.operationParameters["isFull"], incremental.operationParameters["isFull"]) == ("true", "false")
 
 
 def test_nested_struct_and_column_mapping_rename(spark, tmp_path, request):

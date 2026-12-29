@@ -89,10 +89,7 @@ pub async fn execute_plan(
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let execution_plan = build_physical_plan(context, config, kernels, plan).await?;
     if let Ok(job_service) = context.extension::<JobService>() {
-        Ok(job_service
-            .runner()
-            .execute(context, execution_plan)
-            .await?)
+        Ok(job_service.execute(context, execution_plan).await?)
     } else {
         Ok(execute_stream(execution_plan, context.task_ctx())?)
     }

@@ -23,7 +23,7 @@ use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
-use sail_delta_lake::session_extension::DeltaTableCache;
+use sail_delta_lake::session_extension::{DeltaAutoCompaction, DeltaTableCache};
 use sail_execution::job_runner::apply_cluster_constraints;
 use sail_object_store::VendedObjectStores;
 use sail_physical_optimizer::{
@@ -72,6 +72,7 @@ pub struct ServerSessionFactory {
     mutator: Box<dyn ServerSessionMutator>,
     runtime_env: RuntimeEnvFactory,
     catalog_cache_manager: Arc<CatalogCacheManager>,
+    auto_compaction: Arc<DeltaAutoCompaction>,
 }
 
 impl ServerSessionFactory {
@@ -87,6 +88,7 @@ impl ServerSessionFactory {
             mutator,
             runtime_env,
             catalog_cache_manager: Arc::new(CatalogCacheManager::new()),
+            auto_compaction: Arc::new(DeltaAutoCompaction::default()),
         }
     }
 }
@@ -162,6 +164,7 @@ impl ServerSessionFactory {
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
             .with_extension(Arc::new(DeltaTableCache::default()))
+            .with_extension(Arc::clone(&self.auto_compaction))
             .with_extension(Arc::new(IcebergStatisticsSessionConfig::new(
                 self.config.execution.iceberg_statistics.clone(),
             )))

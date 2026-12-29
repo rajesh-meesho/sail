@@ -520,6 +520,8 @@ mod tests {
                 predicate: None,
                 z_order_by: vec!["id".to_string()],
                 cluster_by: vec![],
+                auto: false,
+                is_full: None,
             },
         )?;
         assert_eq!(preserved_tag(&actions).as_deref(), Some("true"));

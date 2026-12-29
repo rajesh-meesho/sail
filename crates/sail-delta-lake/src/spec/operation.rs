@@ -94,6 +94,13 @@ pub enum DeltaOperation {
         z_order_by: Vec<String>,
         #[serde(default)]
         cluster_by: Vec<String>,
+        /// Whether auto compaction runs the OPTIMIZE after a write.
+        #[serde(default)]
+        auto: bool,
+        /// Whether an OPTIMIZE of a clustered table rewrites every file; nothing for an
+        /// unclustered table.
+        #[serde(default)]
+        is_full: Option<bool>,
     },
     DropFeature {
         feature: TableFeature,
@@ -291,6 +298,8 @@ impl DeltaOperation {
                 predicate,
                 z_order_by,
                 cluster_by,
+                auto,
+                is_full,
             } => {
                 insert_json(
                     &mut parameters,
@@ -299,7 +308,8 @@ impl DeltaOperation {
                 )?;
                 insert_json(&mut parameters, "zOrderBy", z_order_by)?;
                 insert_json(&mut parameters, "clusterBy", cluster_by)?;
-                insert_opt(&mut parameters, "auto", Some(false));
+                insert_opt(&mut parameters, "auto", Some(*auto));
+                insert_opt(&mut parameters, "isFull", *is_full);
             }
             Self::DropFeature {
                 feature,

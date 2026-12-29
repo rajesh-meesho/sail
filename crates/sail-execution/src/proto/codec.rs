@@ -9667,6 +9667,7 @@ mod tests {
             parallelism: 2,
             zorder_columns: vec![],
             clustering_columns: vec!["id".to_string()],
+            auto: true,
         };
         let maintenance = DeltaMaintenanceExec::try_new(call.clone(), Default::default(), None)?
             .with_optimize(rewrite, plan)?;

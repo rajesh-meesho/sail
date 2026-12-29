@@ -48,6 +48,8 @@ pub(crate) struct DeltaMaintenanceNode {
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     #[educe(PartialOrd(ignore))]
     pub predicate: Option<LakeProcedurePredicate>,
+    /// Whether the procedure is an OPTIMIZE that auto compaction runs after a write.
+    pub auto: bool,
     #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
 }
@@ -77,8 +79,14 @@ impl DeltaMaintenanceNode {
             read_options: info.options,
             lakehouse_table: info.lakehouse_table,
             predicate,
+            auto: false,
             schema,
         })
+    }
+
+    pub fn with_auto(mut self, auto: bool) -> Self {
+        self.auto = auto;
+        self
     }
 }
 

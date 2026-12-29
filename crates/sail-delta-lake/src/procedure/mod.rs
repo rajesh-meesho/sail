@@ -19,9 +19,11 @@ use datafusion::common::{Column, Result, not_impl_err, plan_err};
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, col};
 use sail_common_datafusion::lakeprocedure::{
     LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
-    LakeProcedureField, LakeProcedureParameter, LakeProcedurePlan, LakeProcedurePlanningTarget,
-    LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTarget, LakeProcedureValue,
+    LakeProcedureField, LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureParameter,
+    LakeProcedurePlan, LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
+    LakeProcedureTableTarget, LakeProcedureTarget, LakeProcedureValue,
 };
+use uuid::Uuid;
 
 use crate::DeltaLakeSource;
 use crate::inspection::{load_state, memory_source, record_batch};
@@ -214,6 +216,34 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
         },
         target: LakeProcedureTarget::TableOrPath {
             parameter: "table".to_string(),
+        },
+    }
+}
+
+/// The OPTIMIZE that auto compaction runs on the table at `location`, for the partitions that
+/// `predicate` selects, or for the whole table.
+pub(crate) fn auto_compaction_call(
+    catalog: String,
+    location: &str,
+    predicate: Option<String>,
+) -> LakeProcedureCall {
+    let table = format!("`delta`.`{}`", location.replace('`', "``"));
+    LakeProcedureCall {
+        invocation_id: LakeProcedureInvocationId(Uuid::new_v4().to_string()),
+        catalog,
+        namespace: vec!["delta".to_string()],
+        lake_source: "delta".to_string(),
+        target: Some(LakeProcedureTableTarget::Path {
+            location: location.to_string(),
+        }),
+        invocation: LakeProcedureInvocation {
+            procedure: descriptor(DeltaCommandType::Optimize),
+            arguments: vec![
+                LakeProcedureValue::Utf8(table),
+                predicate.map_or(LakeProcedureValue::Null, LakeProcedureValue::Utf8),
+                LakeProcedureValue::Null,
+                LakeProcedureValue::Null,
+            ],
         },
     }
 }

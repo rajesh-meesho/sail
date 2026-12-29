@@ -837,6 +837,8 @@ mod tests {
             predicate: None,
             z_order_by: vec![],
             cluster_by: vec![],
+            auto: false,
+            is_full: None,
         };
         let actions = vec![
             CommitAction::CommitInfo(CommitInfo::default()),

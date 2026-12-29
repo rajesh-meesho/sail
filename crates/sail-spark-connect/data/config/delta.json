@@ -15,6 +15,64 @@
     "defaultValue": "50"
   },
   {
+    "key": "spark.databricks.delta.autoCompact.earlySkipPartitionTable.enabled",
+    "doc": "Skip auto compaction when the small file counts that the server keeps show no partition to compact.",
+    "defaultValue": "true"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.enabled",
+    "doc": "Enable or disable auto compaction for every table, over the table properties. Unset leaves it to the table properties."
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.maxFileSize",
+    "doc": "Target file size in bytes for files written by auto compaction.",
+    "defaultValue": "134217728"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.maxNumModifiedPartitions",
+    "doc": "Maximum number of partitions that one auto compaction compacts.",
+    "defaultValue": "128"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.maxTablePartitionStats",
+    "doc": "Maximum number of partitions of one table whose small file counts the server keeps for auto compaction. The server reads it when it first counts files.",
+    "defaultValue": "16384"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.minFileSize",
+    "doc": "Auto compaction compacts and counts files smaller than this size in bytes. Unset compacts files smaller than half the maximum file size and counts every file."
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.minNumFiles",
+    "doc": "Number of small files in a partition that starts an auto compaction once auto compaction has compacted the partition.",
+    "defaultValue": "50"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.modifiedPartitionsOnly.enabled",
+    "doc": "Auto compaction compacts only the partitions that the commit added files to.",
+    "defaultValue": "true"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.nonBlindAppend.enabled",
+    "doc": "With modified partitions only, skip auto compaction after a blind append.",
+    "defaultValue": "false"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.partitionStatsSize",
+    "doc": "Maximum number of partitions, across tables, whose small file counts the server keeps for auto compaction. The server reads it when it first counts files.",
+    "defaultValue": "65536"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.recordPartitionStats.enabled",
+    "doc": "Count the small files that each commit adds and removes, for auto compaction.",
+    "defaultValue": "true"
+  },
+  {
+    "key": "spark.databricks.delta.autoCompact.reservePartitions.enabled",
+    "doc": "Keep concurrent auto compactions from compacting the same partitions.",
+    "defaultValue": "true"
+  },
+  {
     "key": "spark.databricks.delta.commitInfo.userMetadata",
     "doc": "Optional user-defined metadata to include in Delta commitInfo."
   },
@@ -56,6 +114,11 @@
   {
     "key": "spark.databricks.delta.optimizeWrite.enabled",
     "doc": "Enable or disable optimized writes for every table, over the table properties. Unset leaves it to the table properties."
+  },
+  {
+    "key": "spark.databricks.delta.postCommitHook.throwOnError",
+    "doc": "A failed auto compaction fails its statement; the commit of the statement stays.",
+    "defaultValue": "false"
   },
   {
     "key": "spark.databricks.delta.replaceWhere.constraintCheck.enabled",

@@ -118,7 +118,6 @@ impl SailFlightSqlService {
             .extension::<FlightSession>()
             .map_err(|e| Status::internal(format!("session not found: {e}")))?;
         let stream = service
-            .runner()
             .execute(&ctx, plan)
             .await
             .map_err(|e| Status::internal(format!("execution error: {e}")))?;
