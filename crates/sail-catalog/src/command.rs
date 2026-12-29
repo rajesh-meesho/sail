@@ -136,6 +136,13 @@ pub enum CatalogCommand {
     TableExists {
         table: Vec<String>,
     },
+    RefreshTable {
+        /// The location of the table, or the locations of the file scans that the view reads.
+        locations: Vec<String>,
+    },
+    RefreshByPath {
+        path: String,
+    },
     GetTable {
         table: Vec<String>,
     },
@@ -290,6 +297,8 @@ impl CatalogCommand {
             CatalogCommand::CloneTable { .. } => "CloneTable",
             CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
             CatalogCommand::TableExists { .. } => "TableExists",
+            CatalogCommand::RefreshTable { .. } => "RefreshTable",
+            CatalogCommand::RefreshByPath { .. } => "RefreshByPath",
             CatalogCommand::GetTable { .. } => "GetTable",
             CatalogCommand::ShowTables { .. } => "ShowTables",
             CatalogCommand::ShowTableExtended { .. } => "ShowTableExtended",
@@ -351,7 +360,9 @@ impl CatalogCommand {
             | CatalogCommand::SetCurrentNamespace { .. }
             | CatalogCommand::RegisterFunction { .. }
             | CatalogCommand::RegisterTableFunction { .. }
-            | CatalogCommand::ConvertToDelta { .. } => display.empty().schema()?,
+            | CatalogCommand::ConvertToDelta { .. }
+            | CatalogCommand::RefreshTable { .. }
+            | CatalogCommand::RefreshByPath { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -861,6 +872,23 @@ impl CatalogCommand {
             } => {
                 super::convert::convert_to_delta(ctx, manager, target, collect_stats, partition_by)
                     .await?;
+                display.empty().to_record_batch(vec![])?
+            }
+            CatalogCommand::RefreshTable { locations } => {
+                // Table metadata is read from the catalog for each query, and the Delta and
+                // Iceberg caches keep only entries checked against the table log or immutable
+                // files, so cached file listings are the only state that a refresh drops.
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    for location in &locations {
+                        cache_scope.invalidate_location(location);
+                    }
+                }
+                display.empty().to_record_batch(vec![])?
+            }
+            CatalogCommand::RefreshByPath { path } => {
+                if let Some(cache_scope) = ListingCacheScope::resolve(ctx) {
+                    cache_scope.invalidate_location(&path);
+                }
                 display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::TableExists { table } => {

@@ -23,6 +23,7 @@ mod function;
 mod insert;
 mod merge;
 mod procedure;
+mod refresh;
 mod replace_on;
 mod row_level;
 mod show;
@@ -271,8 +272,8 @@ impl PlanResolver<'_> {
             CommandNode::CacheTable { .. } => Err(PlanError::todo("PlanNode::CacheTable")),
             CommandNode::UncacheTable { .. } => Err(PlanError::todo("PlanNode::UncacheTable")),
             CommandNode::ClearCache => Err(PlanError::todo("PlanNode::ClearCache")),
-            CommandNode::RefreshTable { .. } => Err(PlanError::todo("PlanNode::RefreshTable")),
-            CommandNode::RefreshByPath { .. } => Err(PlanError::todo("PlanNode::RefreshByPath")),
+            CommandNode::RefreshTable { table } => self.resolve_refresh_table(table, state).await,
+            CommandNode::RefreshByPath { path } => self.resolve_refresh_by_path(path),
             CommandNode::CurrentCatalog => {
                 self.resolve_catalog_command(CatalogCommand::CurrentCatalog)
             }

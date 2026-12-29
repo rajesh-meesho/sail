@@ -172,3 +172,10 @@ def test_create_table_returns_readable_dataframe(created_table):
 def test_system_table_rejects_snapshot_procedure(spark, name, argument):
     with pytest.raises(Exception, match="procedure target is not a table"):
         spark.sql(f"CALL system.system.{name}('system.session.options', {argument})").collect()
+
+
+def test_catalog_refreshes_a_table_and_a_path(spark, created_table, tmp_path):
+    name, _, _, _ = created_table
+    spark.catalog.refreshTable(name)
+    spark.catalog.refreshByPath(str(tmp_path))
+    assert spark.table(name).collect() == []

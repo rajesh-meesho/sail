@@ -842,3 +842,40 @@ def test_rename_table_invalidates_listing_cache(cache_sessions: _SparkSessionFac
         _replace_dir(loc, staging_v2)
 
         assert sorted(row.id for row in spark.table(new_table).collect()) == [10, 20]
+
+
+@pytest.mark.parametrize("refresh", ["table", "path", "view", "temporary_view"])
+def test_refresh_invalidates_listing_cache(cache_sessions: _SparkSessionFactory, tmp_path: Path, refresh: str) -> None:
+    table = _unique_name(f"refresh_{refresh}_t")
+    loc = tmp_path / table
+    staging_v2 = tmp_path / f"{table}_v2"
+
+    with _new_session(cache_sessions) as spark:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING PARQUET LOCATION {_sql_literal(loc)}")
+        spark.sql(f"INSERT INTO {table} VALUES (1), (2)")  # noqa: S608
+        assert sorted(row.id for row in spark.table(table).collect()) == [1, 2]
+
+        # A file added outside Sail is not listed until the table or its path is refreshed.
+        spark.createDataFrame([(10,), (20,)], schema="id INT").coalesce(1).write.mode("overwrite").parquet(
+            str(staging_v2)
+        )
+        for file in staging_v2.glob("*.parquet"):
+            shutil.copy(file, loc / f"added-{file.name}")
+        assert sorted(row.id for row in spark.table(table).collect()) == [1, 2]
+
+        if refresh == "table":
+            spark.sql(f"REFRESH TABLE {table}").collect()
+        elif refresh == "path":
+            spark.catalog.refreshByPath(str(loc))
+        else:
+            # Refreshing a view refreshes the file scans that it reads, as in Spark.
+            view = f"{table}_v"
+            kind = "TEMPORARY VIEW" if refresh == "temporary_view" else "VIEW"
+            spark.sql(f"CREATE {kind} {view} AS SELECT id FROM {table} WHERE id > 0")  # noqa: S608
+            spark.sql(f"REFRESH TABLE {view}").collect()
+        assert sorted(row.id for row in spark.table(table).collect()) == [1, 2, 10, 20]
+
+
+def test_refresh_by_path_rejects_an_empty_path(cache_sessions: _SparkSessionFactory) -> None:
+    with _new_session(cache_sessions) as spark, pytest.raises(Exception, match="table path cannot be empty"):
+        spark.catalog.refreshByPath("")
