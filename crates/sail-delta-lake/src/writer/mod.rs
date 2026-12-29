@@ -31,13 +31,15 @@ use object_store::buffered::BufWriter;
 use object_store::path::Path;
 use parquet::arrow::AsyncArrowWriter;
 use parquet::basic::Compression;
-use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::file::metadata::{KeyValue, ParquetMetaData};
+use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use partitioning::partition_ranges;
 use rand::distr::{Alphanumeric, SampleString};
 use sail_common::utils::hive_partition::escape_path_name;
-use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::parquet::{
+    SAIL_PARQUET_CREATED_BY, SPARK_VERSION_METADATA_KEY, SPARK_VERSION_METADATA_VALUE,
+};
 use stats::{FloatStatBounds, StatsSelection, create_add_with_float_bounds};
 use uuid::Uuid;
 use variant_shredding::{
@@ -73,6 +75,16 @@ impl PartitionsExt for IndexMap<String, ScalarValue> {
             })
             .collect()
     }
+}
+
+/// The writer properties of each Parquet file that Sail writes for a Delta table.
+pub(crate) fn parquet_writer_properties() -> WriterPropertiesBuilder {
+    WriterProperties::builder()
+        .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            SPARK_VERSION_METADATA_KEY.to_string(),
+            SPARK_VERSION_METADATA_VALUE.to_string(),
+        )]))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -181,9 +193,8 @@ impl WriterConfig {
         variant_shredding: VariantShreddingConfig,
     ) -> Self {
         let writer_properties = writer_properties.unwrap_or_else(|| {
-            WriterProperties::builder()
+            parquet_writer_properties()
                 .set_compression(Compression::SNAPPY)
-                .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
                 .build()
         });
 

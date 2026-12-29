@@ -5,10 +5,10 @@ data:
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 759
+    numAddedBytes: 793
     numAddedFiles: 1
     numFiles: 1
-    numOutputBytes: 759
+    numOutputBytes: 793
     numOutputFiles: 1
     numOutputRows: 3
     writeTimeMs: <time_ms>
@@ -18,17 +18,17 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 4036
+    numAddedBytes: 4172
     numAddedFiles: 4
     numFiles: 4
-    numOutputBytes: 4036
+    numOutputBytes: 4172
     numOutputFiles: 4
     numOutputRows: 6
-    numRemovedBytes: 1062
+    numRemovedBytes: 1096
     numRemovedFiles: 1
     numSourceRows: 4
-    numTargetBytesAdded: 4036
-    numTargetBytesRemoved: 1062
+    numTargetBytesAdded: 4172
+    numTargetBytesRemoved: 1096
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
@@ -53,17 +53,17 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 2163
+    numAddedBytes: 2265
     numAddedFiles: 3
     numFiles: 3
-    numOutputBytes: 2163
+    numOutputBytes: 2265
     numOutputFiles: 3
     numOutputRows: 3
-    numRemovedBytes: 757
+    numRemovedBytes: 791
     numRemovedFiles: 1
     numSourceRows: 1
-    numTargetBytesAdded: 2163
-    numTargetBytesRemoved: 757
+    numTargetBytesAdded: 2265
+    numTargetBytesRemoved: 791
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
@@ -88,7 +88,7 @@ data:
   operation: DELETE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 727
+    numAddedBytes: 761
     numAddedChangeFiles: 0
     numAddedFiles: 1
     numCopiedRows: 3
@@ -97,10 +97,10 @@ data:
     numDeletionVectorsRemoved: 0
     numDeletionVectorsUpdated: 0
     numFiles: 1
-    numOutputBytes: 727
+    numOutputBytes: 761
     numOutputFiles: 1
     numOutputRows: 3
-    numRemovedBytes: 744
+    numRemovedBytes: 778
     numRemovedFiles: 1
     numTouchedRows: 5
     rewriteTimeMs: <time_ms>
@@ -127,17 +127,17 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 3014
+    numAddedBytes: 3116
     numAddedFiles: 3
     numFiles: 3
-    numOutputBytes: 3014
+    numOutputBytes: 3116
     numOutputFiles: 3
     numOutputRows: 4
-    numRemovedBytes: 1062
+    numRemovedBytes: 1096
     numRemovedFiles: 1
     numSourceRows: 3
-    numTargetBytesAdded: 3014
-    numTargetBytesRemoved: 1062
+    numTargetBytesAdded: 3116
+    numTargetBytesRemoved: 1096
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
@@ -162,14 +162,14 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 978
+    numAddedBytes: 1012
     numAddedFiles: 1
     numFiles: 1
-    numOutputBytes: 978
+    numOutputBytes: 1012
     numOutputFiles: 1
     numOutputRows: 1
     numSourceRows: 3
-    numTargetBytesAdded: 978
+    numTargetBytesAdded: 1012
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
@@ -191,14 +191,14 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 978
+    numAddedBytes: 1012
     numAddedFiles: 1
     numFiles: 1
-    numOutputBytes: 978
+    numOutputBytes: 1012
     numOutputFiles: 1
     numOutputRows: 1
     numSourceRows: 3
-    numTargetBytesAdded: 978
+    numTargetBytesAdded: 1012
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
@@ -263,7 +263,7 @@ data:
     numOutputBytes: 0
     numOutputFiles: 0
     numOutputRows: 0
-    numRemovedBytes: 720
+    numRemovedBytes: 754
     numRemovedFiles: 1
     numTouchedRows: 2
     rewriteTimeMs: <time_ms>
@@ -275,13 +275,13 @@ data:
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 1474
+    numAddedBytes: 1542
     numAddedFiles: 2
     numFiles: 2
-    numOutputBytes: 1474
+    numOutputBytes: 1542
     numOutputFiles: 2
     numOutputRows: 3
-    numRemovedBytes: 759
+    numRemovedBytes: 793
     numRemovedFiles: 1
     numTouchedRows: 3
     scanTimeMs: <time_ms>
@@ -292,17 +292,17 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 1077
+    numAddedBytes: 1111
     numAddedFiles: 1
     numFiles: 1
-    numOutputBytes: 1077
+    numOutputBytes: 1111
     numOutputFiles: 1
     numOutputRows: 4
-    numRemovedBytes: 1062
+    numRemovedBytes: 1096
     numRemovedFiles: 1
     numSourceRows: 0
-    numTargetBytesAdded: 1077
-    numTargetBytesRemoved: 1062
+    numTargetBytesAdded: 1111
+    numTargetBytesRemoved: 1096
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0

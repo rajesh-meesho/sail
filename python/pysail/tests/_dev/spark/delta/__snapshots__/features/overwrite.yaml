@@ -10,13 +10,13 @@ data:
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 1060
+    numAddedBytes: 1094
     numAddedFiles: 1
     numFiles: 1
-    numOutputBytes: 1060
+    numOutputBytes: 1094
     numOutputFiles: 1
     numOutputRows: 2
-    numRemovedBytes: 1086
+    numRemovedBytes: 1120
     numRemovedFiles: 1
     numTouchedRows: 4
     scanTimeMs: <time_ms>
@@ -37,13 +37,13 @@ data:
   operation: WRITE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 2108
+    numAddedBytes: 2176
     numAddedFiles: 2
     numFiles: 2
-    numOutputBytes: 2108
+    numOutputBytes: 2176
     numOutputFiles: 2
     numOutputRows: 4
-    numRemovedBytes: 1086
+    numRemovedBytes: 1120
     numRemovedFiles: 1
     numTouchedRows: 4
     scanTimeMs: <time_ms>

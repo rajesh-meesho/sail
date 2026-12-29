@@ -2,7 +2,7 @@
 
 import base64
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pyarrow as pa
@@ -35,6 +35,58 @@ def test_parquet_spark_footer_intervals(spark, tmp_path):
     pq.write_table(physical, tmp_path / "b.parquet")
     with pytest.raises(Exception, match=r"CANNOT_MERGE|Cannot merge"):
         _ = reader.parquet(str(tmp_path)).schema
+
+
+def _assert_spark_version_footers(path, compression=None):
+    files = [f for f in path.rglob("*.parquet") if "_delta_log" not in f.parts]
+    assert files
+    for file in files:
+        footer = pq.read_metadata(file)
+        assert footer.metadata[b"org.apache.spark.version"] == b"3.1.0"
+        assert not any(key.startswith(b"org.apache.spark.legacy") for key in footer.metadata)
+        if compression is not None:
+            assert footer.row_group(0).column(0).compression == compression.upper()
+    return files
+
+
+@pytest.mark.parametrize("compression", ["snappy", "zstd"])
+@pytest.mark.parametrize("fmt", ["parquet", "delta"])
+def test_parquet_footer_names_a_spark_version_for_ancient_values(spark, tmp_path, fmt, compression):
+    # A Spark reader takes a file without a Spark version to be in the legacy hybrid calendar,
+    # and in its default read mode fails on dates before 1582-10-15 and timestamps before 1900.
+    path = tmp_path / "t"
+    days = (date(1000, 1, 1) - date(1970, 1, 1)).days
+    micros = days * 86_400_000_000
+    spark.sql(f"SELECT date_from_unix_date({days}) AS d, timestamp_micros({micros}) AS t").write.format(fmt).option(
+        "compression", compression
+    ).save(str(path))
+    _assert_spark_version_footers(path, compression)
+    df = spark.read.format(fmt).load(str(path))
+    assert df.selectExpr("unix_date(d)", "unix_micros(t)").collect() == [(days, micros)]
+
+
+def test_parquet_footer_of_delta_files_rewritten_by_dml_and_optimize(spark, tmp_path):
+    path = tmp_path / "t"
+    table = f"delta.`{path}`"
+    days = (date(1000, 1, 1) - date(1970, 1, 1)).days
+    query = f"SELECT id, date_from_unix_date({days} + CAST(id AS INT)) AS d FROM range(10)"  # noqa: S608
+    spark.sql(query).repartition(4).write.format("delta").save(str(path))
+    written = set(_assert_spark_version_footers(path))
+    spark.sql(f"UPDATE {table} SET d = date_add(d, 100) WHERE id < 3").collect()  # noqa: S608
+    spark.sql(f"DELETE FROM {table} WHERE id = 9").collect()  # noqa: S608
+    spark.sql(
+        f"SELECT 4 AS id, date_from_unix_date({days}) AS d UNION ALL SELECT 20, date_from_unix_date({days})"
+    ).createOrReplaceTempView("footer_src")
+    spark.sql(
+        f"MERGE INTO {table} AS t USING footer_src AS s ON t.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+    ).collect()
+    spark.sql(f"OPTIMIZE {table}").collect()
+    assert set(_assert_spark_version_footers(path)) - written
+    rows = spark.read.format("delta").load(str(path)).selectExpr("id", "unix_date(d) - " + str(days)).collect()
+    assert sorted(tuple(row) for row in rows) == sorted(
+        [(0, 100), (1, 101), (2, 102), (3, 3), (4, 0), (5, 5), (6, 6), (7, 7), (8, 8), (20, 0)]
+    )
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -189,7 +241,7 @@ def test_parquet_footer_statistics_of_other_string_layouts(spark, tmp_path, text
         assert df.selectExpr("min(s)", "max(s)", "count(s)", "min(b)", "max(b)", "count(b)").collect() == [
             ("a", "c", 3, bytearray(b"x"), bytearray(b"z"), 3)
         ]
-        assert df.where("s >= 'b'").count() == 2  # noqa: PLR2004
+        assert df.where("s >= 'b'").count() == 2
         assert df.where("b < X'79'").count() == 1
     finally:
         spark.catalog.dropTempView("string_layouts")

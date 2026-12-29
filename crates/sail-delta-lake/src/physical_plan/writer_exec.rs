@@ -37,7 +37,6 @@ use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
-use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::datasource::{
@@ -1075,9 +1074,7 @@ impl DeltaWriterExec {
                     let relative_path = change_layout
                         .relative_path(&[], format!("cdc-{}.parquet", uuid::Uuid::new_v4()))
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let properties = parquet::file::properties::WriterProperties::builder()
-                        .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
-                        .build();
+                    let properties = crate::writer::parquet_writer_properties().build();
                     let schema = if options.change_data {
                         writer_schema
                     } else {

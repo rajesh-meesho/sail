@@ -23,8 +23,6 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{AsyncArrowWriter, ProjectionMask};
-use parquet::file::properties::WriterProperties;
-use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use serde_json::Deserializer as JsonDeserializer;
 use uuid::Uuid;
@@ -415,9 +413,7 @@ async fn write_checkpoint_batches(
         .map_err(|_| DeltaTableError::generic("checkpoint action count overflow"))?;
 
     let object_store_writer = BufWriter::new(store.clone(), path.clone());
-    let properties = WriterProperties::builder()
-        .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
-        .build();
+    let properties = crate::writer::parquet_writer_properties().build();
     let mut writer =
         AsyncArrowWriter::try_new(object_store_writer, first_batch.schema(), Some(properties))
             .map_err(DeltaTableError::generic_err)?;

@@ -196,7 +196,7 @@ data:
     - 137438953472
     - 274877906944
     totalBytes:
-    - 1445
+    - 1513
     - 0
     - 0
     - 0
@@ -319,7 +319,7 @@ data:
   protocol:
     minReaderVersion: 1
     minWriterVersion: 2
-  tableSizeBytes: 1445
+  tableSizeBytes: 1513
 ---
 name: "test_delta_log_contains_checksum_files_and_latest_checksum_matches_snapshot"
 data:
@@ -517,7 +517,7 @@ data:
     - 137438953472
     - 274877906944
     totalBytes:
-    - 1445
+    - 1513
     - 0
     - 0
     - 0
@@ -645,4 +645,4 @@ data:
     - inCommitTimestamp
     - appendOnly
     - invariants
-  tableSizeBytes: 1445
+  tableSizeBytes: 1513

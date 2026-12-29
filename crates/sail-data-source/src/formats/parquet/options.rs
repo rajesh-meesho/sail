@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use datafusion::catalog::Session;
@@ -9,7 +10,9 @@ use datafusion_common::config::{
 };
 use datafusion_common::parquet_config::{DFParquetCompression, DFParquetWriterVersion};
 use datafusion_common::{DataFusionError, Result};
-use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::parquet::{
+    SAIL_PARQUET_CREATED_BY, SPARK_VERSION_METADATA_KEY, SPARK_VERSION_METADATA_VALUE,
+};
 use sail_common_datafusion::datasource::OptionLayer;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::config::SessionConfigService;
@@ -241,6 +244,10 @@ impl ParquetWriteOptions {
         };
         Ok(TableParquetOptions {
             global,
+            key_value_metadata: HashMap::from([(
+                SPARK_VERSION_METADATA_KEY.to_string(),
+                Some(SPARK_VERSION_METADATA_VALUE.to_string()),
+            )]),
             ..TableParquetOptions::default()
         })
     }
@@ -310,7 +317,9 @@ mod tests {
     use datafusion_common::parquet_config::{
         DFParquetCompression, DFParquetStatistics, DFParquetWriterVersion, DFTimeUnit,
     };
-    use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+    use sail_common::utils::parquet::{
+        SAIL_PARQUET_CREATED_BY, SPARK_VERSION_METADATA_KEY, SPARK_VERSION_METADATA_VALUE,
+    };
     use sail_common_datafusion::datasource::OptionLayer;
     use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 
@@ -604,6 +613,10 @@ mod tests {
         assert_eq!(options.global.content_defined_chunking.max_chunk_size, 8192);
         assert_eq!(options.global.content_defined_chunking.norm_level, -1);
         assert_eq!(options.global.created_by, SAIL_PARQUET_CREATED_BY);
+        assert_eq!(
+            options.key_value_metadata.get(SPARK_VERSION_METADATA_KEY),
+            Some(&Some(SPARK_VERSION_METADATA_VALUE.to_string()))
+        );
         assert_eq!(
             options.global.max_row_group_bytes.map(|v| v.get()),
             Some(65536)
