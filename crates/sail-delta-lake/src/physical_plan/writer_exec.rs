@@ -619,10 +619,9 @@ impl DeltaWriterExec {
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
             let exec_start = Instant::now();
+            let target_file_size = options.effective_target_file_size();
             let DeltaWriterExecOptions {
-                target_file_size,
-                write_batch_size,
-                ..
+                write_batch_size, ..
             } = &options;
             let timezone = session_timezone;
 
@@ -776,7 +775,7 @@ impl DeltaWriterExec {
                 partition_columns.clone(),
                 physical_partition_columns.clone(),
                 None,
-                *target_file_size,
+                target_file_size,
                 write_batch_size.get(),
                 table_properties.data_skipping_num_indexed_cols(),
                 None,

@@ -33,3 +33,4 @@ pub mod spark_partition_id;
 pub mod streaming;
 pub mod tail;
 pub mod writer_input;
+pub mod writer_route;

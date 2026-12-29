@@ -44,6 +44,15 @@
     "defaultValue": "true"
   },
   {
+    "key": "spark.databricks.delta.optimizeWrite.binSize",
+    "doc": "Bin size of an optimized write, as uncompressed data; a value without a unit counts mebibytes.",
+    "defaultValue": "536870912b"
+  },
+  {
+    "key": "spark.databricks.delta.optimizeWrite.enabled",
+    "doc": "Enable or disable optimized writes for every table, over the table properties. Unset leaves it to the table properties."
+  },
+  {
     "key": "spark.databricks.delta.replaceWhere.constraintCheck.enabled",
     "doc": "Validates that incoming rows satisfy the Delta conditional overwrite predicate.",
     "defaultValue": "true"

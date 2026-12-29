@@ -478,6 +478,9 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         "delta.logcompactioninterval" | "log_compaction_interval" | "logcompactioninterval" => {
             Some("delta.logCompactionInterval")
         }
+        "delta.autooptimize" => Some("delta.autoOptimize"),
+        "delta.autooptimize.optimizewrite" => Some("delta.autoOptimize.optimizeWrite"),
+        "delta.autooptimize.autocompact" => Some("delta.autoOptimize.autoCompact"),
         _ => None,
     }
 }
@@ -529,7 +532,10 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
         | "delta.enableMaterializePartitionColumnsFeature"
         | ENABLE_ROW_TRACKING_KEY
         | ROW_TRACKING_SUSPENDED_KEY
-        | "delta.randomizeFilePrefixes" => parse_bool(value).map(|_| ()).ok_or_else(|| {
+        | "delta.randomizeFilePrefixes"
+        | "delta.autoOptimize"
+        | "delta.autoOptimize.optimizeWrite"
+        | "delta.autoOptimize.autoCompact" => parse_bool(value).map(|_| ()).ok_or_else(|| {
             DeltaTableError::generic(format!("invalid boolean value for {key}: {value}"))
         }),
         "delta.enableIcebergCompatV1" | "delta.enableIcebergCompatV2" => match parse_bool(value) {
@@ -1032,6 +1038,41 @@ mod tests {
         Ok(())
     }
     // SPDX-SnippetEnd
+
+    #[test]
+    fn auto_optimize_properties_are_known_booleans() -> DeltaResult<()> {
+        for (key, canonical) in [
+            ("DELTA.AUTOOPTIMIZE", "delta.autoOptimize"),
+            (
+                "delta.autoOptimize.optimizeWrite",
+                "delta.autoOptimize.optimizeWrite",
+            ),
+            (
+                "delta.autooptimize.autocompact",
+                "delta.autoOptimize.autoCompact",
+            ),
+        ] {
+            for value in ["true", "FALSE"] {
+                let alter =
+                    canonicalize_and_validate_alter_table_properties(&[(key, value)], false)?;
+                assert_eq!(alter.get(canonical).map(String::as_str), Some(value));
+            }
+            for invalid in ["1", "auto"] {
+                assert!(
+                    canonicalize_and_validate_alter_table_properties(&[(key, invalid)], true)
+                        .is_err()
+                );
+            }
+        }
+        assert!(
+            canonicalize_and_validate_alter_table_properties(
+                &[("delta.tuneFileSizesForRewrites", "true")],
+                false
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn delta_integer_bounds_apply_to_new_properties_only() -> DeltaResult<()> {

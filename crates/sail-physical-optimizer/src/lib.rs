@@ -44,6 +44,7 @@ pub use crate::statistics::sail_statistics_registry;
 use crate::struct_field_pushdown::PushDownStructFieldAccess;
 use crate::window_topn::WindowTopN;
 use crate::writer_input::ResolveWriterInputs;
+use crate::writer_route::RemoveSinglePartitionWriterRoute;
 
 mod aggregate_before_join;
 mod aggregate_merge;
@@ -72,6 +73,7 @@ mod statistics;
 mod struct_field_pushdown;
 mod window_topn;
 mod writer_input;
+mod writer_route;
 
 #[derive(Debug, Clone, Default)]
 pub struct PhysicalOptimizerOptions {
@@ -160,6 +162,8 @@ pub fn get_physical_optimizers(
     ));
     rules.push(Arc::new(RewriteCollectLeftHashJoin::new()));
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
+    // Runs once the rules that change the partitions of the writer input have run.
+    rules.push(Arc::new(RemoveSinglePartitionWriterRoute));
     // Runs after the rules that match file scans by their type, since it wraps scans.
     rules.push(Arc::new(PruneFilePartitionsAtExecution));
     // Runs after the rules that match hash joins, since it wraps partitioned hash joins.

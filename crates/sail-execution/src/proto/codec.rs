@@ -394,6 +394,7 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::writer_route::WriterRouteExec;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
 use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -2450,6 +2451,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     Arc::new(schema),
                 )?))
             }
+            NodeKind::WriterRoute(r#gen::WriterRouteExecNode {
+                input,
+                key_columns,
+                channels,
+                target_bytes,
+            }) => {
+                let to_usize =
+                    |value: u64| usize::try_from(value).map_err(|e| plan_datafusion_err!("{e}"));
+                Ok(Arc::new(WriterRouteExec::try_new(
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?,
+                    key_columns
+                        .into_iter()
+                        .map(to_usize)
+                        .collect::<Result<Vec<_>>>()?,
+                    to_usize(channels)?,
+                    to_usize(target_bytes)?,
+                )?))
+            }
             NodeKind::Coalesce(r#gen::CoalesceExecNode {
                 input,
                 output_partitions,
@@ -4474,6 +4493,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 input,
                 split_points,
                 ordering: Some(self.try_encode_lex_ordering(channel.ordering(), proto_converter)?),
+            })
+        } else if let Some(route) = node.downcast_ref::<WriterRouteExec>() {
+            let input = try_encode_physical_plan_with_converter(
+                self,
+                proto_converter,
+                route.input().clone(),
+            )?;
+            let to_u64 =
+                |value: usize| u64::try_from(value).map_err(|e| plan_datafusion_err!("{e}"));
+            NodeKind::WriterRoute(r#gen::WriterRouteExecNode {
+                input,
+                key_columns: route
+                    .key_columns()
+                    .iter()
+                    .map(|index| to_u64(*index))
+                    .collect::<Result<Vec<_>>>()?,
+                channels: to_u64(route.channels())?,
+                target_bytes: to_u64(route.target_bytes())?,
             })
         } else if let Some(coalesce) = node.downcast_ref::<CoalesceExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -9355,6 +9392,33 @@ mod tests {
         assert_eq!(decoded.fetch(), 3);
         assert_eq!(decoded.schema(), schema);
         assert!(decoded.input().is::<EmptyExec>());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_writer_route() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("p", DataType::Utf8, true),
+        ]));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(WriterRouteExec::try_new(
+            Arc::new(EmptyExec::new(schema)),
+            vec![1],
+            7,
+            3 << 30,
+        )?);
+        let codec = RemoteExecutionCodec;
+        let bytes = try_encode_physical_plan(&codec, Arc::clone(&plan))?;
+        let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let decoded = decoded
+            .downcast_ref::<WriterRouteExec>()
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a WriterRouteExec"))?;
+        assert_eq!(decoded.key_columns(), &[1]);
+        assert_eq!(decoded.channels(), 7);
+        assert_eq!(decoded.target_bytes(), 3 << 30);
+        assert_eq!(decoded.schema(), plan.schema());
         Ok(())
     }
 

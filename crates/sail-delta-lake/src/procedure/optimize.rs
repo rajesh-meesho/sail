@@ -453,7 +453,7 @@ pub(crate) async fn plan(
     } else {
         DeltaWriterExecOptions::try_from(delta_options)?
     };
-    writer_options.target_file_size = max_size as u64;
+    writer_options.target_file_size = Some(max_size as u64);
     if is_clustered && !logical_clustering_cols.is_empty() {
         writer_options.clustering_provider =
             Some(crate::clustering::LIQUID_CLUSTERING_PROVIDER.to_string());

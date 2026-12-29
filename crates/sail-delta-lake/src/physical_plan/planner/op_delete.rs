@@ -19,9 +19,8 @@ use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapter
 use super::commit::assemble_commit_plan;
 use super::context::PlannerContext;
 use super::metadata_predicate::{build_metadata_filter, predicate_requires_stats};
-use super::utils::{
-    LogReplayOptions, build_log_replay_pipeline_with_options, prepare_delta_writer_input,
-};
+use super::optimize_write::{WriterInput, prepare_row_level_write_input};
+use super::utils::{LogReplayOptions, build_log_replay_pipeline_with_options};
 use crate::datasource::{
     DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, df_logical_schema,
     physical_predicate_uses_struct_value, rewrite_predicate_for_column_mapping,
@@ -209,7 +208,15 @@ pub async fn build_delete_plan(
         projection.push((operation, OPERATION_COLUMN.to_string()));
         Arc::new(ProjectionExec::try_new(projection, scan_exec)?)
     };
-    let writer_input = prepare_delta_writer_input(writer_rows, &partition_columns, None)?;
+    let WriterInput {
+        plan: writer_input,
+        bin_size,
+    } = prepare_row_level_write_input(
+        ctx,
+        snapshot_state.metadata().configuration(),
+        writer_rows,
+        &partition_columns,
+    )?;
 
     let operation = Some(DeltaOperation::Delete {
         predicate: condition.source,
@@ -252,7 +259,7 @@ pub async fn build_delete_plan(
         change_data_writer,
         Some(snapshot_state.physical_partition_columns()),
         ctx.table_url().clone(),
-        writer_options,
+        writer_options.with_bin_size(bin_size),
         ctx.metadata_configuration().clone(),
         partition_columns,
         ctx.table_exists(),

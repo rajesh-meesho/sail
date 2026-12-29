@@ -21,6 +21,7 @@ pub(crate) mod op_replace_matching;
 mod op_truncate;
 mod op_update;
 mod op_write;
+mod optimize_write;
 mod row_level;
 
 pub use context::{DeltaPlannerConfig, PlannerContext};

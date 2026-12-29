@@ -37,7 +37,8 @@ use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_physical_plan::shared_cte::{SharedCte, SharedCteScanExec, share_ctes};
 
 use super::context::PlannerContext;
-use super::utils::{build_log_replay_pipeline, cast_expr_for_union, prepare_delta_writer_input};
+use super::optimize_write::{WriterInput, prepare_write_input};
+use super::utils::{build_log_replay_pipeline, cast_expr_for_union};
 use crate::datasource::{DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, df_logical_schema};
 use crate::physical_plan::{
     DeltaCommitExec, DeltaScanByAddsExec, DeltaWriterExec, DeltaWriterExecOptions,
@@ -343,9 +344,13 @@ pub(crate) async fn build_replace_plan(
         OPERATION_COLUMN.to_string(),
     ));
     let rows = Arc::new(ProjectionExec::try_new(projection, rows)?);
-    let rows = prepare_delta_writer_input(rows, ctx.partition_columns(), sort_order)?;
+    let WriterInput {
+        plan: rows,
+        bin_size,
+    } = prepare_write_input(ctx, rows, sort_order)?;
 
     let mut options = DeltaWriterExecOptions::try_from(ctx.options().clone())?
+        .with_bin_size(bin_size)
         .with_generation_expressions(ctx.generation_expressions().clone())
         .with_identity_columns(ctx.identity_columns().clone());
     options.change_data_row_tags = change_data;

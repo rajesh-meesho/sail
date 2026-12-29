@@ -82,6 +82,8 @@ impl AllFilesInCrc {
     }
 }
 
+const OPTIMIZE_WRITE_CONFIG: &str = "spark.databricks.delta.optimizeWrite.enabled";
+
 pub(crate) fn session_replace_where_constraint_check(
     config: &SessionConfig,
 ) -> datafusion_common::Result<bool> {
@@ -98,11 +100,64 @@ pub(crate) fn session_allow_sync_identity_to_lower_high_water_mark(
     )
 }
 
+pub(crate) fn session_optimize_write(
+    config: &SessionConfig,
+) -> datafusion_common::Result<Option<bool>> {
+    session_optional_bool(config, OPTIMIZE_WRITE_CONFIG)
+}
+
+const OPTIMIZE_WRITE_BIN_SIZE_CONFIG: &str = "spark.databricks.delta.optimizeWrite.binSize";
+
+/// The bin size of an optimized write in bytes, from the session configuration. As in Delta
+/// Lake, a value without a unit counts mebibytes, and the default is 512 MiB.
+pub(crate) fn session_optimize_write_bin_size(
+    config: &SessionConfig,
+) -> datafusion_common::Result<u64> {
+    let value = match config.get_extension::<SessionConfigService>() {
+        Some(service) => service.get_option(OPTIMIZE_WRITE_BIN_SIZE_CONFIG)?,
+        None => None,
+    };
+    match value {
+        Some(value) => parse_mebibyte_size(&value).ok_or_else(|| {
+            datafusion_common::DataFusionError::Plan(format!(
+                "{OPTIMIZE_WRITE_BIN_SIZE_CONFIG} must be a positive size such as 512m, got: {value}"
+            ))
+        }),
+        None => Ok(512 << 20),
+    }
+}
+
+/// Parses a size as Spark parses a byte configuration whose unit is mebibytes: an integer with
+/// an optional unit `b`, `k`, `m`, `g`, `t` or `p`, each also with a trailing `b`, in any case.
+fn parse_mebibyte_size(value: &str) -> Option<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = value.split_at(digits);
+    let number = number.parse::<u64>().ok()?;
+    let shift = match unit {
+        "b" => 0,
+        "" | "m" | "mb" => 20,
+        "k" | "kb" => 10,
+        "g" | "gb" => 30,
+        "t" | "tb" => 40,
+        "p" | "pb" => 50,
+        _ => return None,
+    };
+    number.checked_mul(1 << shift).filter(|bytes| *bytes > 0)
+}
+
 pub(crate) fn session_bool(
     config: &SessionConfig,
     key: &str,
     default: bool,
 ) -> datafusion_common::Result<bool> {
+    session_optional_bool(config, key).map(|value| value.unwrap_or(default))
+}
+
+fn session_optional_bool(
+    config: &SessionConfig,
+    key: &str,
+) -> datafusion_common::Result<Option<bool>> {
     let value = match config.get_extension::<SessionConfigService>() {
         Some(service) => service.get_option(key)?,
         None => None,
@@ -116,7 +171,6 @@ pub(crate) fn session_bool(
             })
         })
         .transpose()
-        .map(|value| value.unwrap_or(default))
 }
 
 pub(crate) fn session_user_metadata(
@@ -858,5 +912,18 @@ mod tests {
         .unwrap();
         let writer_opts = DeltaWriterExecOptions::try_from(overridden_limit).unwrap();
         assert_eq!(writer_opts.max_records_per_file, None);
+    }
+
+    #[test]
+    fn mebibyte_sizes_parse_as_in_spark() {
+        assert_eq!(parse_mebibyte_size("512"), Some(512 << 20));
+        assert_eq!(parse_mebibyte_size("256m"), Some(256 << 20));
+        assert_eq!(parse_mebibyte_size("1G"), Some(1 << 30));
+        assert_eq!(parse_mebibyte_size("64kb"), Some(64 << 10));
+        assert_eq!(parse_mebibyte_size("1048576b"), Some(1 << 20));
+        assert_eq!(parse_mebibyte_size(" 2gb "), Some(2 << 30));
+        for invalid in ["", "0", "1.5g", "-1", "12x", "m"] {
+            assert_eq!(parse_mebibyte_size(invalid), None, "{invalid}");
+        }
     }
 }

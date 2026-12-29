@@ -59,6 +59,7 @@ use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
 use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+use sail_physical_plan::writer_route::WriterRepartitionExec;
 
 use super::join_filter::{JoinFilterBuildExec, JoinFilterBuildRefExec, plan_join_filters};
 use crate::error::{ExecutionError, ExecutionResult};
@@ -1028,6 +1029,7 @@ fn plan_job_graph_stages(
     } else if plan.is::<RepartitionExec>()
         || plan.is::<ExplicitRepartitionExec>()
         || plan.is::<KeyDistributionExec>()
+        || plan.is::<WriterRepartitionExec>()
         || plan.is::<RangeShuffleExec>()
         || plan.is::<CoalescePartitionsExec>()
         || plan.is::<SortPreservingMergeExec>()
@@ -1143,6 +1145,24 @@ fn plan_job_graph_stages(
         let plan = create_shuffle(child, graph, properties, consumption, scalar_context)?;
         let has_pending_scalar_subquery_expr = reads_scalar_subquery(&plan)?;
         PlannedSubtree::new(plan, has_pending_scalar_subquery_expr)
+    } else if let Some(repartition) = subtree.plan.downcast_ref::<WriterRepartitionExec>() {
+        // The rows name their channel, which the shuffle drops.
+        let properties = Arc::clone(repartition.properties());
+        let channels = repartition.channels();
+        let child = subtree.only_child()?;
+        let child = PlannedSubtree::new(
+            Arc::new(repartition.routed_input(child.plan)?),
+            child.has_pending_scalar_subquery_expr,
+        );
+        let plan = push_shuffle(
+            child,
+            graph,
+            OutputDistribution::Channel { channels },
+            properties,
+            consumption,
+            scalar_context,
+        )?;
+        PlannedSubtree::without_pending_scalar_subquery_expr(plan)
     } else if let Some(shuffle) = subtree.plan.downcast_ref::<RangeShuffleExec>() {
         // The rows name their channel, which the shuffle drops.
         let properties = Arc::clone(&shuffle.properties);
@@ -4003,6 +4023,38 @@ mod tests {
                 last.plan
                     .schema()
                     .column_with_name(CHANNEL_COLUMN)
+                    .is_none()
+            );
+            assert_eq!(last.plan.output_partitioning().partition_count(), 4);
+        }
+    }
+
+    #[test]
+    fn writer_repartition_shuffles_by_channel() {
+        use sail_physical_plan::writer_route::{
+            WRITER_ROUTE_CHANNEL_COLUMN, WriterRepartitionExec,
+        };
+
+        for options in [flight_shuffle_options(), blocking_shuffle_options()] {
+            let plan =
+                Arc::new(WriterRepartitionExec::try_new(empty_plan(), vec![0], 4, 1).unwrap());
+            let graph = JobGraph::try_new(plan, options).unwrap();
+            let writers = graph
+                .stages()
+                .iter()
+                .filter(|stage| stage.plan.name() == "WriterRouteExec")
+                .collect::<Vec<_>>();
+            assert_eq!(writers.len(), 1, "one WriterRouteExec stage in\n{graph}");
+            assert!(matches!(
+                writers[0].distribution,
+                OutputDistribution::Channel { channels: 4 }
+            ));
+            // The rows after the shuffle do not have the channel.
+            let last = graph.stages().last().unwrap();
+            assert!(
+                last.plan
+                    .schema()
+                    .column_with_name(WRITER_ROUTE_CHANNEL_COLUMN)
                     .is_none()
             );
             assert_eq!(last.plan.output_partitioning().partition_count(), 4);

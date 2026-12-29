@@ -29,7 +29,8 @@ use super::commit::{
     assemble_commit_plan, build_adds_from_touched_files, build_remove_from_touched_files,
 };
 use super::context::PlannerContext;
-use super::utils::{LogReplayOptions, prepare_delta_writer_input};
+use super::optimize_write::{WriterInput, prepare_row_level_write_input};
+use super::utils::LogReplayOptions;
 use crate::datasource::PATH_COLUMN;
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeltaCommitExec,
@@ -160,7 +161,15 @@ pub(crate) async fn build_row_level_rewrite_plan(
         writer_input,
         &mut options,
     )?;
-    let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
+    let WriterInput {
+        plan: writer_input,
+        bin_size,
+    } = prepare_row_level_write_input(
+        ctx,
+        snapshot_state.metadata().configuration(),
+        writer_input,
+        &partition_columns,
+    )?;
 
     // Build the remove source from the touched files, if any.
     let remove_source = if let Some(touched_plan) = &touched_plan_opt {
@@ -214,7 +223,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         change_data_writer,
         Some(snapshot_state.physical_partition_columns()),
         ctx.table_url().clone(),
-        options,
+        options.with_bin_size(bin_size),
         ctx.metadata_configuration().clone(),
         partition_columns,
         true, // table exists
@@ -314,7 +323,15 @@ pub(crate) async fn assemble_row_level_mor_plan(
         writer_input,
         &mut options,
     )?;
-    let writer_input = prepare_delta_writer_input(writer_input, &partition_columns, None)?;
+    let WriterInput {
+        plan: writer_input,
+        bin_size,
+    } = prepare_row_level_write_input(
+        ctx,
+        snapshot_state.metadata().configuration(),
+        writer_input,
+        &partition_columns,
+    )?;
     let writer_schema = writer_input.schema();
     let mut write_context = prepare_delta_write_context(
         ctx.table_url(),
@@ -348,7 +365,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
     let writer: Arc<dyn ExecutionPlan> = Arc::new(DeltaWriterExec::new(
         writer_input,
         ctx.table_url().clone(),
-        options,
+        options.with_bin_size(bin_size),
         ctx.metadata_configuration().clone(),
         partition_columns.clone(),
         PhysicalSinkMode::Append,

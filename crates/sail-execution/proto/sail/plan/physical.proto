@@ -111,6 +111,7 @@ message ExtendedPhysicalPlanNode {
     SkippableReduceExecNode skippable_reduce = 94;
     JoinFilterExecNode join_filter = 95;
     JoinFilterSummaryExecNode join_filter_summary = 96;
+    WriterRouteExecNode writer_route = 97;
   }
 }
 
@@ -1492,6 +1493,13 @@ message RangeChannelExecNode {
   bytes input = 1;
   bytes split_points = 2;
   LexOrdering ordering = 3;
+}
+
+message WriterRouteExecNode {
+  bytes input = 1;
+  repeated uint64 key_columns = 2;
+  uint64 channels = 3;
+  uint64 target_bytes = 4;
 }
 
 message CoalesceExecNode {

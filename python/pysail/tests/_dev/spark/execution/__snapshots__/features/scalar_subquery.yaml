@@ -814,6 +814,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -1536,6 +1539,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -2256,6 +2262,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -3297,6 +3306,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -4145,6 +4157,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -4791,6 +4806,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -5415,6 +5433,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -6083,6 +6104,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -6800,6 +6824,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -7450,6 +7477,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -8076,6 +8106,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -8752,6 +8785,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -9425,6 +9461,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -10082,6 +10121,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -10724,6 +10766,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -11393,6 +11438,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -12131,6 +12179,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -12822,6 +12873,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -13489,6 +13543,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -14120,6 +14177,9 @@ data:
     physical_plan after EnforceBarrierPartitioning:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSinglePartitionWriterRoute:
+    SAME TEXT AS ABOVE
+
     physical_plan after PruneFilePartitionsAtExecution:
     SAME TEXT AS ABOVE
 
@@ -14729,6 +14789,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -15360,6 +15423,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -15994,6 +16060,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:
@@ -16657,6 +16726,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after EnforceBarrierPartitioning:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSinglePartitionWriterRoute:
     SAME TEXT AS ABOVE
 
     physical_plan after PruneFilePartitionsAtExecution:

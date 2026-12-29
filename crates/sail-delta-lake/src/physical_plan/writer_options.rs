@@ -15,13 +15,18 @@ use crate::options::r#gen::DeltaWriteOptions;
 use crate::options::{DeltaCompressionCodec, PARQUET_WRITER_VERSION};
 use crate::spec::TableProperties;
 
+/// The target file size when neither the options nor an optimized write set one.
+const DEFAULT_TARGET_FILE_SIZE: u64 = 100 << 20;
+
 /// Options for the Delta Lake writer execution plan.
 ///
 /// This is a subset of `DeltaWriteOptions` containing only the fields used
 /// during physical writing. It derives serde for use in the physical plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaWriterExecOptions {
-    pub target_file_size: u64,
+    /// The encoded size at which a writer task closes a file, if set.
+    #[serde(default)]
+    pub target_file_size: Option<u64>,
     pub write_batch_size: std::num::NonZeroUsize,
     #[serde(default)]
     pub compression: DeltaCompressionCodec,
@@ -88,6 +93,19 @@ impl TryFrom<DeltaWriteOptions> for DeltaWriterExecOptions {
 }
 
 impl DeltaWriterExecOptions {
+    /// The encoded size at which a writer task closes a file.
+    pub(crate) fn effective_target_file_size(&self) -> u64 {
+        self.target_file_size.unwrap_or(DEFAULT_TARGET_FILE_SIZE)
+    }
+
+    /// Makes the bin of an optimized write the target file size, unless the options set one.
+    pub(crate) fn with_bin_size(mut self, bin_size: Option<u64>) -> Self {
+        if let Some(bin_size) = bin_size {
+            self.target_file_size.get_or_insert(bin_size);
+        }
+        self
+    }
+
     /// Build writer options for metadata-only plans (such as partition-only `DELETE` or
     /// no-op `OPTIMIZE`) that keep `DeltaWriterExec` in the plan shape but never write
     /// Parquet files. Session-level Parquet write settings are intentionally ignored.
@@ -226,9 +244,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bin_size_is_the_target_file_size_unless_set() {
+        let options = |target_file_size: Option<u64>| -> DeltaWriterExecOptions {
+            serde_json::from_value(serde_json::json!({
+                "target_file_size": target_file_size,
+                "write_batch_size": 1024,
+                "merge_schema": false,
+                "change_data": false,
+                "replace_where": null
+            }))
+            .unwrap()
+        };
+        let size = |options: DeltaWriterExecOptions| options.effective_target_file_size();
+        assert_eq!(
+            size(options(None).with_bin_size(None)),
+            DEFAULT_TARGET_FILE_SIZE
+        );
+        assert_eq!(size(options(None).with_bin_size(Some(512))), 512);
+        assert_eq!(size(options(Some(100)).with_bin_size(None)), 100);
+        assert_eq!(size(options(Some(100)).with_bin_size(Some(512))), 100);
+        assert_eq!(size(options(Some(1024)).with_bin_size(Some(512))), 1024);
+    }
+
+    #[test]
     fn writer_exec_options_serde_roundtrip() {
         let base = DeltaWriterExecOptions {
-            target_file_size: 1024 * 1024,
+            target_file_size: Some(1024 * 1024),
             write_batch_size: NonZeroUsize::new(512).unwrap(),
             compression: DeltaCompressionCodec::Snappy,
             max_records_per_file: None,

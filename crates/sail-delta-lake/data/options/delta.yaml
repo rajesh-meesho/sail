@@ -435,9 +435,21 @@
 
 - key: optimize_write
   description: |
-    Whether to optimize the write by breaking skew and coalescing data into chunkier files.
-  supported: false
-  rust_type: bool
+    Whether to write fewer and larger files. The tasks of the write count the bytes of the values of
+    each table partition in memory. A part of a table partition that reaches one bin in a task, or
+    256 MiB when the bin is larger, stays in that task. The smaller parts move to a few tasks, about
+    one for each bin of the table partition, and are written together. The bin size is the
+    `spark.databricks.delta.optimizeWrite.binSize` configuration, 512 MiB by default. A writer task
+    closes a file once its encoded size reaches `target_file_size`, which is one bin unless it is
+    set, so a file holds the rows that its task receives for a table partition up to that size. A
+    task holds at most 256 MiB of rows while it routes them, and less with a bounded memory pool,
+    for which a `fair` memory pool suits better than a `greedy` one. If unset, the `spark.databricks.delta.optimizeWrite.enabled`
+    configuration is used, and then the `delta.autoOptimize.optimizeWrite` table property.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_bool
+  supported: true
+  rust_type: "Option<bool>"
   scopes:
     - write
   origins:
@@ -445,7 +457,7 @@
       keys:
         - optimize_write
         - optimizeWrite
-      parser: crate::options::parsers::parse_bool
+      parser: crate::options::parsers::parse_explicit_bool
 
 - key: merge_schema
   description: |
@@ -665,13 +677,13 @@
 
 - key: target_file_size
   description: |
-    Target size of files written by the Delta Lake writer.
-    This is a hint and may not be strictly enforced.
+    Target size of files written by the Delta Lake writer, in encoded bytes. A writer task closes
+    a file once the file reaches this size. If unset, 100 MiB, or one bin with an optimized write.
   default:
-    value: "104857600"
-    parser: crate::options::parsers::parse_u64
+    value: ""
+    parser: crate::options::parsers::parse_optional_u64
   supported: true
-  rust_type: u64
+  rust_type: "Option<u64>"
   scopes:
     - write
   origins:
@@ -679,12 +691,12 @@
       keys:
         - target_file_size
         - targetFileSize
-      parser: crate::options::parsers::parse_u64
+      parser: crate::options::parsers::parse_optional_u64
     - type: table_property
       keys:
         - option.target_file_size
         - option.targetFileSize
-      parser: crate::options::parsers::parse_u64
+      parser: crate::options::parsers::parse_optional_u64
 
 - key: write_batch_size
   description: |

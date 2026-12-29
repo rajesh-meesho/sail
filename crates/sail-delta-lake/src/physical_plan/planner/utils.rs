@@ -29,6 +29,7 @@ use super::log_scan::{
     DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
 };
 use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
+use super::optimize_write::{WriterInput, prepare_write_input};
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
@@ -313,7 +314,7 @@ pub fn build_standard_write_layers(
     sort_order: Option<LexRequirement>,
     original_schema: SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
+    let WriterInput { plan, bin_size } = prepare_write_input(ctx, Arc::clone(&input), sort_order)?;
 
     let writer_schema = plan.schema();
     let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
@@ -321,6 +322,7 @@ pub fn build_standard_write_layers(
         plan,
         ctx.table_url().clone(),
         ctx.writer_options()?
+            .with_bin_size(bin_size)
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),

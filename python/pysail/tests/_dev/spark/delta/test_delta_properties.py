@@ -274,6 +274,7 @@ def test_retention_calendar_interval_forms(spark, property_table, interval):
         ("delta.minWriterVersion", "0", "minWriterVersion"),
         ("delta.feature.appendOnly", "invalid", "feature"),
         ("delta.feature.rowTracking", "supported", "(?i)(unsupported|not supported)"),
+        ("delta.autoOptimize.optimizeWrite", "auto", "(?i)boolean"),
     ],
 )
 def test_invalid_properties_remain_atomic_with_arbitrary_properties_enabled(spark, property_table, key, value, error):
@@ -287,6 +288,23 @@ def test_invalid_properties_remain_atomic_with_arbitrary_properties_enabled(spar
             f"ALTER TABLE {name} SET TBLPROPERTIES ('custom.valid'='must-not-persist', '{key}'='{value}')"
         ).collect()
     assert _tree(path) == before
+    spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
+    assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
+
+
+def test_auto_optimize_properties_are_stored_by_their_delta_names(spark, property_table):
+    name, path = property_table
+    with _settings(spark, **{"spark.databricks.delta.allowArbitraryProperties.enabled": "false"}):
+        spark.sql(
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('delta.autoOptimize.optimizeWrite'='true', "
+            "'DELTA.AUTOOPTIMIZE.AUTOCOMPACT'='FALSE', 'delta.autoOptimize'='true')"
+        ).collect()
+    configuration = _effective(path, "metaData")["configuration"]
+    assert {key: configuration.get(key) for key in configuration if "autoOptimize" in key} == {
+        "delta.autoOptimize.optimizeWrite": "true",
+        "delta.autoOptimize.autoCompact": "FALSE",
+        "delta.autoOptimize": "true",
+    }
     spark.sql(f"INSERT INTO {name} VALUES (2)").collect()  # noqa: S608
     assert spark.table(name).orderBy("id").collect() == [Row(id=1), Row(id=2)]
 

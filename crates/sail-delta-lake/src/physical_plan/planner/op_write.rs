@@ -18,9 +18,10 @@ use sail_common_datafusion::logical_expr::ExprWithSource;
 
 use super::context::PlannerContext;
 use super::metadata_predicate::{build_metadata_filter, predicate_requires_stats};
+use super::optimize_write::{WriterInput, prepare_write_input};
 use super::utils::{
     LogReplayOptions, align_schemas_for_union, build_log_replay_pipeline_with_options,
-    build_standard_write_layers, prepare_delta_writer_input,
+    build_standard_write_layers,
 };
 use crate::datasource::{DeltaScanConfig, RowTrackingScanColumns};
 use crate::physical_plan::{
@@ -71,7 +72,7 @@ async fn build_full_overwrite_plan(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
 
-    let plan = prepare_delta_writer_input(input, ctx.partition_columns(), sort_order)?;
+    let WriterInput { plan, bin_size } = prepare_write_input(ctx, input, sort_order)?;
 
     let writer_schema = plan.schema();
     let write_context =
@@ -80,6 +81,7 @@ async fn build_full_overwrite_plan(
         plan,
         ctx.table_url().clone(),
         ctx.writer_options()?
+            .with_bin_size(bin_size)
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),
@@ -263,7 +265,10 @@ async fn build_overwrite_if_plan(
     } else {
         UnionExec::try_new(vec![aligned_new, aligned_old])?
     };
-    let union_plan = prepare_delta_writer_input(union_plan, ctx.partition_columns(), sort_order)?;
+    let WriterInput {
+        plan: union_plan,
+        bin_size,
+    } = prepare_write_input(ctx, union_plan, sort_order)?;
 
     let change_data_writer = if write_cdf && !single_stream_cdf {
         let deleted = build_old_data_plan(
@@ -296,7 +301,7 @@ async fn build_overwrite_if_plan(
     let writer = Arc::new(DeltaWriterExec::new(
         Arc::clone(&union_plan),
         ctx.table_url().clone(),
-        writer_options,
+        writer_options.with_bin_size(bin_size),
         ctx.metadata_configuration().clone(),
         ctx.partition_columns().to_vec(),
         PhysicalSinkMode::OverwriteIf {
