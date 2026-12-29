@@ -11,16 +11,22 @@ Feature: Delta Lake operationMetrics in commitInfo
         DROP TABLE IF EXISTS delta_op_metrics_collect
         """
 
-    Scenario: CREATE TABLE AS SELECT result can be collected
+    Scenario: CREATE TABLE AS SELECT gives an empty result that can be collected
       When query template
         """
         CREATE TABLE delta_op_metrics_collect
         USING DELTA LOCATION {{ location.sql }}
         AS SELECT * FROM VALUES (1, 'a'), (2, 'b') AS t(id, value)
         """
+      Then query result is empty
+      When query
+        """
+        SELECT id, value FROM delta_op_metrics_collect
+        """
       Then query result collected
-        | count |
-        | 2     |
+        | id | value |
+        | 1  | a     |
+        | 2  | b     |
 
   Rule: WRITE operationMetrics
 
