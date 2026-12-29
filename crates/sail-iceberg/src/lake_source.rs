@@ -157,6 +157,7 @@ impl DataSource for IcebergLakeSource {
             delta_retry_validation_error: _,
             input,
             sql_insert,
+            sql_create: _,
             metadata_only: _,
             mode,
             partition_by,

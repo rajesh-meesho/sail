@@ -71,6 +71,8 @@ pub struct DeltaPlannerConfig {
     pub reads_target_table: bool,
     /// Whether this write is schema-only DDL that commits metadata without writing Parquet files.
     pub metadata_only: bool,
+    /// Whether the write is a SQL CREATE TABLE statement.
+    pub sql_create: bool,
 }
 
 impl DeltaPlannerConfig {
@@ -105,6 +107,7 @@ impl DeltaPlannerConfig {
             table_replacement: None,
             reads_target_table: false,
             metadata_only: false,
+            sql_create: false,
         }
     }
 
@@ -192,6 +195,11 @@ impl DeltaPlannerConfig {
 
     pub fn with_metadata_only(mut self, metadata_only: bool) -> Self {
         self.metadata_only = metadata_only;
+        self
+    }
+
+    pub fn with_sql_create(mut self, sql_create: bool) -> Self {
+        self.sql_create = sql_create;
         self
     }
 
@@ -320,6 +328,7 @@ impl<'a> PlannerContext<'a> {
     pub fn configure_write_commit(&self, context: &mut DeltaCommitContext) {
         context.identity_columns_to_track = self.config.identity_columns_to_track.clone();
         context.reads_target_table = self.config.reads_target_table;
+        context.sql_create = self.config.sql_create;
         context.transaction = self
             .options()
             .txn_app_id

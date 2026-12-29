@@ -96,6 +96,10 @@ pub struct DeltaCommitContext {
     /// The writer declares that the file actions only rearrange existing data.
     #[serde(default)]
     pub rearrange_only: bool,
+    /// The write is a SQL CREATE TABLE statement, so the commit that creates the table records a
+    /// create even when the statement names the table by path.
+    #[serde(default)]
+    pub sql_create: bool,
 }
 
 impl DeltaCommitContext {

@@ -541,6 +541,7 @@ mod tests {
             delta_append_predicate: None,
             delta_retry_validation_error: None,
             sql_insert: false,
+            sql_create: false,
             metadata_only: false,
             mode: SinkMode::OverwriteIf {
                 condition: Box::new(ExprWithSource::new(col("p").eq(lit(1)), None)),

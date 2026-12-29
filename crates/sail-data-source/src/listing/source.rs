@@ -583,6 +583,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             options,
             lakehouse_table,
             sql_insert: _,
+            sql_create: _,
             metadata_only: _,
             identity_columns_to_track: _,
             delta_append_predicate: _,

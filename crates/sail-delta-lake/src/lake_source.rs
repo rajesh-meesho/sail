@@ -189,6 +189,7 @@ impl DataSource for DeltaLakeSource {
             delta_append_predicate,
             delta_retry_validation_error,
             sql_insert,
+            sql_create,
             metadata_only,
             mode,
             partition_by,
@@ -300,6 +301,7 @@ impl DataSource for DeltaLakeSource {
                     } else {
                         CommandOutput::Count
                     },
+                    sql_create,
                     metadata_only,
                     path,
                     mode,
@@ -824,6 +826,9 @@ pub struct DeltaWriteNodeOptions {
     pub retry_validation_error: Option<WriteValidationError>,
     pub identity_columns_to_track: Vec<String>,
     pub output: CommandOutput,
+    /// The statement is a SQL CREATE TABLE, which records the commit that creates the table as a
+    /// create.
+    pub sql_create: bool,
     #[educe(Debug(ignore))]
     pub metadata_only: bool,
     pub path: String,
@@ -912,6 +917,7 @@ pub(crate) async fn plan_delta_write(
         retry_validation_error,
         identity_columns_to_track,
         output,
+        sql_create,
         metadata_only,
         path,
         mode,
@@ -1815,6 +1821,7 @@ pub(crate) async fn plan_delta_write(
     )
     .with_output(output)
     .with_metadata_only(metadata_only)
+    .with_sql_create(sql_create)
     .with_cluster_by(cluster_by)
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))

@@ -397,6 +397,9 @@ pub struct SinkInfo {
     pub identity_columns_to_track: Vec<String>,
     /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
     pub sql_insert: bool,
+    /// A SQL CREATE TABLE statement, with or without a query. A format may record the commit
+    /// that creates the table as a create even when the statement names the table by path.
+    pub sql_create: bool,
     /// Schema-only table DDL that commits metadata without writing data files.
     pub metadata_only: bool,
     pub mode: SinkMode,

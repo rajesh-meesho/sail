@@ -516,6 +516,7 @@ impl PlanResolver<'_> {
             .with_mode(write_mode)
             .with_format("delta".to_string())
             .with_table_is_external(true)
+            .with_sql_create()
             .with_metadata_only();
         self.resolve_write_with_builder(empty_input, builder, state)
             .await
@@ -647,6 +648,7 @@ impl PlanResolver<'_> {
             if mode != spec::CreateTableMode::CreateOrReplace {
                 let builder = super::super::write::WritePlanBuilder::new()
                     .with_partition_by(partition_by)
+                    .with_cluster_by(cluster_by)
                     .with_table_properties(properties)
                     .with_table_comment(comment)
                     .with_options(options);
@@ -865,6 +867,7 @@ impl PlanResolver<'_> {
             .with_table_properties(properties)
             .with_table_comment(comment)
             .with_table_is_external(is_external || is_delta_path)
+            .with_sql_create()
             .with_options(write_options);
 
         self.resolve_write_with_builder(input, builder, state).await

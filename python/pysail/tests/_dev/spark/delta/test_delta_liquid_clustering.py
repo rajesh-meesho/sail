@@ -29,6 +29,17 @@ def _domain_metadata(path: Path) -> dict[str, dict]:
     return domains
 
 
+def test_create_table_by_path_cluster_by(spark, tmp_path):
+    path = tmp_path / "clustered"
+    spark.sql(f"CREATE TABLE delta.`{path}` (id INT, category STRING) USING delta CLUSTER BY (id)").collect()
+
+    detail = spark.sql(f"DESCRIBE DETAIL delta.`{path}`").first()
+    assert list(detail.clusteringColumns) == ["id"]
+    assert "clustering" in detail.tableFeatures
+    domains = _domain_metadata(path)
+    assert json.loads(domains["delta.clustering"]["configuration"]) == {"clusteringColumns": [["id"]]}
+
+
 def test_create_table_cluster_by_and_none(spark, tmp_path, request):
     path = tmp_path / "clustered"
     name = "lc_create_basic"

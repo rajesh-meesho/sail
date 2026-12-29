@@ -55,8 +55,8 @@ def test_append_with_user_metadata_records_value(spark, tmp_path):
 
     commit_info = _read_latest_commit_info(delta_path)
     assert commit_info.get("userMetadata") == "job=daily-load run=42"
-    # First write to a non-existing path is a CREATE TABLE commit.
-    assert commit_info.get("operation") == "CREATE TABLE"
+    # A write by path that creates the table is a WRITE commit, as in Delta Lake.
+    assert commit_info.get("operation") == "WRITE"
 
 
 def test_overwrite_with_user_metadata_records_value(spark, tmp_path):

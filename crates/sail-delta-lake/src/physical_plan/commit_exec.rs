@@ -606,6 +606,13 @@ impl ExecutionPlan for DeltaCommitExec {
             && staged_create.is_none()
             && table_replacement.is_none()
             && crate::options::session_records_empty_commits(context.session_config())?;
+        // Delta Lake records a write by path that creates its table as a WRITE, and a SQL
+        // CREATE TABLE or a statement that creates or replaces a table through a catalog as a
+        // create.
+        let records_create = self.commit_context.sql_create
+            || staged_create.is_some()
+            || table_replacement.is_some()
+            || self.lakehouse_table.is_some();
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -779,9 +786,7 @@ impl ExecutionPlan for DeltaCommitExec {
                 }
                 _ => None,
             };
-            // For new tables, always ensure Protocol + Metadata are present and use Create.
-            // Even if the writer supplied an operation (e.g., Overwrite), the first commit
-            // must initialize the table with protocol and metadata.
+            // The first commit of a new table always initializes it with protocol and metadata.
             let (operation, mut final_actions) = if !table_exists {
                 let mut create_actions = final_actions;
                 let has_protocol = create_actions
@@ -857,15 +862,30 @@ impl ExecutionPlan for DeltaCommitExec {
                         PhysicalSinkMode::ErrorIfExists => SaveMode::ErrorIfExists,
                     },
                 };
-                (
+                let operation = if records_create {
                     DeltaOperation::Create {
                         mode: create_mode,
                         location: table_url.to_string(),
                         protocol: Box::new(protocol),
                         metadata: Box::new(metadata),
-                    },
-                    create_actions,
-                )
+                    }
+                } else {
+                    match Self::write_operation_for_sink_mode(&partition_columns, &sink_mode) {
+                        DeltaOperation::Write {
+                            partition_by,
+                            predicate,
+                            overwrite_scope,
+                            ..
+                        } => DeltaOperation::Write {
+                            mode: create_mode,
+                            partition_by,
+                            predicate,
+                            overwrite_scope,
+                        },
+                        operation => operation,
+                    }
+                };
+                (operation, create_actions)
             } else {
                 (
                     operation.clone().unwrap_or_else(|| {
