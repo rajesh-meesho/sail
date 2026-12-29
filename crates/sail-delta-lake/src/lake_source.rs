@@ -1450,7 +1450,9 @@ pub(crate) async fn plan_delta_write(
             )
         }
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mut configuration = configuration;
         if !table_exists || replaces_metadata {
+            apply_table_property_defaults(ctx.config(), &mut configuration)?;
             validate_delta_retention_properties(ctx.config(), &configuration)?;
         }
         configuration
@@ -3464,6 +3466,41 @@ pub(crate) fn validate_delta_property_overrides(
     Ok(validated_sets)
 }
 
+/// Adds the table property defaults of the session to the configuration of a table that a
+/// statement creates or replaces, where the table does not set the property itself. A write that
+/// keeps the metadata of an existing table, and a clone, take no defaults, as in Delta Lake.
+/// When the table, or else the session, sets `delta.ignoreProtocolDefaults` to `true`, the
+/// session gives no protocol versions or table features.
+pub(crate) fn apply_table_property_defaults(
+    config: &SessionConfig,
+    configuration: &mut HashMap<String, String>,
+) -> Result<()> {
+    let Some(service) = config.get_extension::<SessionConfigService>() else {
+        return Ok(());
+    };
+    let settings =
+        service.get_options_with_prefix(crate::spec::properties::TABLE_PROPERTY_DEFAULTS_PREFIX)?;
+    let defaults = crate::spec::properties::table_property_defaults(
+        settings.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let ignore_key = crate::spec::properties::IGNORE_PROTOCOL_DEFAULTS_KEY;
+    let ignore_protocol_defaults = configuration
+        .get(ignore_key)
+        .or_else(|| defaults.get(ignore_key))
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    for (key, value) in defaults {
+        if ignore_protocol_defaults
+            && key != ignore_key
+            && crate::schema::manager::is_delta_protocol_property(&key)
+        {
+            continue;
+        }
+        configuration.entry(key).or_insert(value);
+    }
+    Ok(())
+}
+
 fn validate_delta_retention_properties(
     config: &SessionConfig,
     properties: &HashMap<String, String>,
@@ -4013,6 +4050,7 @@ fn create_table_protocol_and_metadata(
         }
         apply_catalog_required_properties(&mut metadata_configuration, required_properties)?;
     }
+    apply_table_property_defaults(config, &mut metadata_configuration)?;
     validate_delta_retention_properties(config, &metadata_configuration)?;
 
     let normalized_schema = strip_column_mapping_metadata(&normalize_delta_schema(declared_schema));
@@ -4522,10 +4560,7 @@ fn validate_existing_delta_create_table_properties(
     // Protocol directives are stored separately from the metadata configuration.
     // Test for explicit declarations above: even protocol-only declarations request
     // a comparison of the remaining (possibly empty) configuration.
-    declared.retain(|key, _| {
-        !crate::schema::manager::is_delta_protocol_property(key)
-            && !key.eq_ignore_ascii_case("delta.ignoreProtocolDefaults")
-    });
+    declared.retain(|key, _| !crate::schema::manager::is_delta_protocol_property(key));
     let mut existing = snapshot.metadata().configuration().clone();
     if existing_is_clustered {
         existing.retain(|key, _| {

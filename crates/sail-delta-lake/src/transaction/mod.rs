@@ -5044,6 +5044,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &HashMap::new(),
         )?;
         let metadata = test_metadata([("delta.enableInCommitTimestamps", "true")]);
@@ -5127,6 +5128,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &HashMap::new(),
         )?;
         let metadata = test_metadata([]);
@@ -5159,6 +5161,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             false,
             false,
             false,
@@ -5302,6 +5305,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &HashMap::new(),
         )?;
         let metadata = test_metadata([]);
@@ -5363,6 +5367,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let log_store = test_log_store(store);
         let protocol = protocol_for_create(
+            false,
             false,
             false,
             false,

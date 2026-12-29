@@ -53,7 +53,7 @@ use crate::options::r#gen::DeltaReadOptions;
 use crate::schema::{
     attach_column_mapping_metadata, metadata_for_create_with_struct_type, normalize_delta_schema,
     protocol_for_create, schema_has_column_defaults, schema_has_generated_columns,
-    schema_has_identity_columns,
+    schema_has_identity_columns, schema_has_invariants,
 };
 pub use crate::snapshot::DeltaSnapshot;
 use crate::snapshot::{
@@ -648,6 +648,7 @@ fn catalog_managed_bootstrap_actions(
         schema_has_column_defaults(&kernel_schema),
         schema_has_identity_columns(&kernel_schema),
         contains_variant_arrow(normalized_schema.as_ref()),
+        schema_has_invariants(&kernel_schema),
         &configuration,
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;

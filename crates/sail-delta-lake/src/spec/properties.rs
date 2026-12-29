@@ -316,6 +316,45 @@ where
     Ok(canonicalized)
 }
 
+/// The table property that, when `true` for a table that is created, gives the table only the
+/// protocol that its metadata requires: the session gives it no protocol versions or table
+/// features, and the table does not start at writer version 2. Like the protocol versions, it
+/// is not kept in the table configuration.
+pub const IGNORE_PROTOCOL_DEFAULTS_KEY: &str = "delta.ignoreProtocolDefaults";
+
+/// The prefix of the session configuration keys that give the table properties of a table that
+/// is created or replaced.
+pub const TABLE_PROPERTY_DEFAULTS_PREFIX: &str = "spark.databricks.delta.properties.defaults.";
+
+/// Returns the table properties that the session configuration gives a table that is created or
+/// replaced.
+///
+/// A key `<prefix><name>` gives the property `delta.<name>` when that is the exact name of a
+/// table property that Sail knows, or of a table feature. Other keys are ignored with a warning,
+/// as Delta Lake ignores keys that name no property.
+pub fn table_property_defaults<'a>(
+    settings: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> DeltaResult<HashMap<String, String>> {
+    let mut defaults = HashMap::new();
+    for (setting, value) in settings {
+        let Some(name) = setting.strip_prefix(TABLE_PROPERTY_DEFAULTS_PREFIX) else {
+            continue;
+        };
+        let key = format!("delta.{name}");
+        let key = if name.starts_with("feature.") {
+            key.to_ascii_lowercase()
+        } else if canonicalize_table_property_key(&key) == Some(key.as_str()) {
+            key
+        } else {
+            log::warn!("ignoring {setting}: {key} is not a table property that Sail knows");
+            continue;
+        };
+        let value = canonicalize_and_validate_table_property_value(&key, value)?;
+        defaults.insert(key, value);
+    }
+    Ok(defaults)
+}
+
 fn is_canonical_materialized_row_tracking_property(canonical: &str) -> bool {
     matches!(
         canonical,
@@ -478,6 +517,7 @@ pub(crate) fn canonicalize_table_property_key(key: &str) -> Option<&'static str>
         "delta.logcompactioninterval" | "log_compaction_interval" | "logcompactioninterval" => {
             Some("delta.logCompactionInterval")
         }
+        "delta.ignoreprotocoldefaults" => Some(IGNORE_PROTOCOL_DEFAULTS_KEY),
         "delta.autooptimize" => Some("delta.autoOptimize"),
         "delta.autooptimize.optimizewrite" => Some("delta.autoOptimize.optimizeWrite"),
         "delta.autooptimize.autocompact" => Some("delta.autoOptimize.autoCompact"),
@@ -533,6 +573,7 @@ fn canonicalize_and_validate_table_property_value(key: &str, value: &str) -> Del
         | ENABLE_ROW_TRACKING_KEY
         | ROW_TRACKING_SUSPENDED_KEY
         | "delta.randomizeFilePrefixes"
+        | IGNORE_PROTOCOL_DEFAULTS_KEY
         | "delta.autoOptimize"
         | "delta.autoOptimize.optimizeWrite"
         | "delta.autoOptimize.autoCompact" => parse_bool(value).map(|_| ()).ok_or_else(|| {
@@ -1071,6 +1112,37 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn table_property_defaults_take_known_properties_and_features() -> DeltaResult<()> {
+        let prefix = TABLE_PROPERTY_DEFAULTS_PREFIX;
+        let settings = [
+            (format!("{prefix}autoOptimize.optimizeWrite"), "true"),
+            (format!("{prefix}randomizeFilePrefixes"), "false"),
+            (format!("{prefix}feature.deletionVectors"), "supported"),
+            (format!("{prefix}notAProperty"), "x"),
+            (format!("{prefix}autooptimize.autocompact"), "true"),
+            (
+                "spark.databricks.delta.autoCompact.enabled".to_string(),
+                "true",
+            ),
+        ];
+        let defaults = table_property_defaults(settings.iter().map(|(k, v)| (k.as_str(), *v)))?;
+        let mut defaults = defaults.into_iter().collect::<Vec<_>>();
+        defaults.sort();
+        assert_eq!(
+            defaults,
+            [
+                ("delta.autoOptimize.optimizeWrite", "true"),
+                ("delta.feature.deletionvectors", "supported"),
+                ("delta.randomizeFilePrefixes", "false"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let invalid = format!("{prefix}autoOptimize.optimizeWrite");
+        assert!(table_property_defaults([(invalid.as_str(), "maybe")]).is_err());
         Ok(())
     }
 

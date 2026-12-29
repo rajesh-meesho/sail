@@ -596,7 +596,7 @@ pub(crate) async fn prepare(
         })
         .or_else(|| session_time_zone(ctx.session_config().options()))
         .map(str::to_owned);
-    let configuration =
+    let mut configuration =
         canonicalize_and_validate_table_properties(info.properties).map_err(external)?;
     validate_configuration(&configuration)?;
 
@@ -650,6 +650,8 @@ pub(crate) async fn prepare(
         ) => {}
         Err(error) => return Err(error.into()),
     }
+    crate::lake_source::apply_table_property_defaults(ctx.session_config(), &mut configuration)?;
+    validate_configuration(&configuration)?;
 
     // List all candidate Parquet files under the table root.
     let mut discovered = Vec::new();

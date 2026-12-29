@@ -757,3 +757,180 @@ def test_save_as_table_overwrite_preserves_tblproperties_while_replace_resets(sp
         assert _effective(path, "metaData")["configuration"] == {}
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+_DEFAULTS = "spark.databricks.delta.properties.defaults."
+
+
+@pytest.mark.parametrize("create", ["path", "create_table", "ctas"])
+def test_table_property_defaults_apply_to_new_tables(spark, tmp_path, create):
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    defaults = {
+        f"{_DEFAULTS}autoOptimize.optimizeWrite": "true",
+        f"{_DEFAULTS}autoOptimize.autoCompact": "false",
+        f"{_DEFAULTS}randomizeFilePrefixes": "false",
+        f"{_DEFAULTS}notAProperty": "x",
+    }
+    try:
+        with _settings(spark, **defaults):
+            if create == "path":
+                spark.range(2).write.format("delta").save(str(path))
+            elif create == "create_table":
+                spark.sql(
+                    f"CREATE TABLE defaults_table (id BIGINT) USING delta LOCATION '{location}' "
+                    "TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'false')"
+                ).collect()
+            else:
+                spark.sql(f"CREATE TABLE defaults_table USING delta LOCATION '{location}' AS SELECT 1 AS id").collect()
+        configuration = _effective(path, "metaData")["configuration"]
+        assert {key: value for key, value in configuration.items() if key.startswith("delta.")} == {
+            "delta.autoOptimize.optimizeWrite": "false" if create == "create_table" else "true",
+            "delta.autoOptimize.autoCompact": "false",
+            "delta.randomizeFilePrefixes": "false",
+        }
+    finally:
+        spark.sql("DROP TABLE IF EXISTS defaults_table").collect()
+
+
+def test_table_property_defaults_leave_existing_tables_unchanged(spark, tmp_path):
+    path = str(tmp_path / "table")
+    spark.range(2).write.format("delta").save(path)
+    before = _effective(tmp_path / "table", "metaData")
+    with _settings(spark, **{f"{_DEFAULTS}appendOnly": "true"}):
+        spark.range(2).write.format("delta").mode("append").save(path)
+        spark.range(2).write.format("delta").mode("overwrite").save(path)
+        assert _effective(tmp_path / "table", "metaData") == before
+        spark.range(2).selectExpr("id", "id AS x").write.format("delta").mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).save(path)
+    assert _effective(tmp_path / "table", "metaData")["configuration"] == before["configuration"]
+    protocol = _effective(tmp_path / "table", "protocol")
+    assert (protocol["minReaderVersion"], protocol["minWriterVersion"]) == (1, 2)
+
+
+_PROTOCOL_DEFAULTS = {f"{_DEFAULTS}minWriterVersion": "3", f"{_DEFAULTS}feature.deletionVectors": "supported"}
+
+
+# The expected protocols and configurations are those of Delta Lake 3.3.
+@pytest.mark.parametrize(
+    ("settings", "properties", "protocol", "configuration"),
+    [
+        ({**_PROTOCOL_DEFAULTS, f"{_DEFAULTS}ignoreProtocolDefaults": "true"}, {}, (1, 1, [], []), {}),
+        (_PROTOCOL_DEFAULTS, {"delta.ignoreProtocolDefaults": "true"}, (1, 1, [], []), {}),
+        (
+            {**_PROTOCOL_DEFAULTS, f"{_DEFAULTS}ignoreProtocolDefaults": "true"},
+            {"delta.ignoreProtocolDefaults": "false"},
+            (3, 7, ["deletionVectors"], ["appendOnly", "checkConstraints", "deletionVectors", "invariants"]),
+            {},
+        ),
+        (
+            {f"{_DEFAULTS}ignoreProtocolDefaults": "true", f"{_DEFAULTS}appendOnly": "true"},
+            {f"{_DEFAULTS}minReaderVersion": "2"},
+            (1, 7, [], ["appendOnly"]),
+            {"delta.appendOnly": "true"},
+        ),
+        (
+            {},
+            {"delta.ignoreProtocolDefaults": "true", "delta.enableChangeDataFeed": "true"},
+            (1, 7, [], ["changeDataFeed"]),
+            {"delta.enableChangeDataFeed": "true"},
+        ),
+        ({}, {"delta.ignoreProtocolDefaults": "true", "delta.minWriterVersion": "3"}, (1, 3, [], []), {}),
+    ],
+    ids=["session", "table", "table_false_over_session", "other_defaults_kept", "required_feature", "explicit_version"],
+)
+def test_ignore_protocol_defaults(spark, tmp_path, settings, properties, protocol, configuration):
+    path = tmp_path / "table"
+    session_settings = {**settings, **{k: v for k, v in properties.items() if k.startswith(_DEFAULTS)}}
+    table_properties = {k: v for k, v in properties.items() if not k.startswith(_DEFAULTS)}
+    clause = ", ".join(f"'{k}' = '{v}'" for k, v in table_properties.items())
+    clause = f"TBLPROPERTIES ({clause})" if clause else ""
+    with _settings(spark, **session_settings):
+        spark.sql(f"CREATE TABLE delta.`{path}` (id BIGINT) USING delta {clause}").collect()
+    actual = _effective(path, "protocol")
+    assert (
+        actual["minReaderVersion"],
+        actual["minWriterVersion"],
+        sorted(actual.get("readerFeatures") or []),
+        sorted(actual.get("writerFeatures") or []),
+    ) == protocol
+    assert _effective(path, "metaData")["configuration"] == configuration
+
+
+# Delta Lake 3.3 enforces a column that is not nullable, also in a struct, with the invariants
+# feature.
+@pytest.mark.parametrize("columns", ["id BIGINT NOT NULL", "s STRUCT<a: BIGINT NOT NULL>"], ids=["top", "nested"])
+def test_ignore_protocol_defaults_keeps_invariants_of_columns_that_are_not_nullable(spark, tmp_path, columns):
+    path = tmp_path / "table"
+    spark.sql(
+        f"CREATE TABLE delta.`{path}` ({columns}) USING delta TBLPROPERTIES ('delta.ignoreProtocolDefaults' = 'true')"
+    ).collect()
+    protocol = _effective(path, "protocol")
+    assert (
+        protocol["minReaderVersion"],
+        protocol["minWriterVersion"],
+        protocol.get("readerFeatures") or [],
+        protocol.get("writerFeatures"),
+    ) == (1, 7, [], ["invariants"])
+
+
+def test_ignore_protocol_defaults_of_the_session_for_a_write_by_path(spark, tmp_path):
+    path = tmp_path / "table"
+    with _settings(spark, **_PROTOCOL_DEFAULTS, **{f"{_DEFAULTS}ignoreProtocolDefaults": "true"}):
+        spark.range(2).write.format("delta").save(str(path))
+    protocol = _effective(path, "protocol")
+    assert (protocol["minReaderVersion"], protocol["minWriterVersion"]) == (1, 1)
+    assert _effective(path, "metaData")["configuration"] == {}
+
+
+_REPLACE_STATEMENTS = {
+    "create_or_replace_as_select": "CREATE OR REPLACE TABLE {name} USING delta AS SELECT 2 AS id",
+    "replace_as_select": "REPLACE TABLE {name} USING delta AS SELECT 2 AS id",
+    "replace": "REPLACE TABLE {name} (id BIGINT) USING delta",
+}
+
+
+@pytest.mark.parametrize("statement", sorted(_REPLACE_STATEMENTS))
+def test_table_property_defaults_apply_to_replaced_tables(spark, tmp_path, statement):
+    path = tmp_path / "table"
+    name = "defaults_replaced"
+    location = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{location}'").collect()
+        with _settings(spark, **{f"{_DEFAULTS}autoOptimize.optimizeWrite": "true"}):
+            spark.sql(_REPLACE_STATEMENTS[statement].format(name=name)).collect()
+        configuration = _effective(path, "metaData")["configuration"]
+        assert configuration.get("delta.autoOptimize.optimizeWrite") == "true"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_table_property_defaults_skip_overwrites_and_clones(spark, tmp_path):
+    name = "defaults_overwritten"
+    clone = "defaults_clone"
+    path = tmp_path / "table"
+    location = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {name} (id BIGINT) USING delta LOCATION '{location}' TBLPROPERTIES ('team.owner' = 'x')"
+        ).collect()
+        with _settings(spark, **{f"{_DEFAULTS}autoOptimize.optimizeWrite": "true"}):
+            spark.range(2).write.format("delta").mode("overwrite").saveAsTable(name)
+            assert _effective(path, "metaData")["configuration"] == {"team.owner": "x"}
+            spark.sql(f"CREATE TABLE {clone} SHALLOW CLONE {name}").collect()
+            properties = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {clone}").collect()}
+            assert "delta.autoOptimize.optimizeWrite" not in properties
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {clone}").collect()
+        spark.sql(f"DROP TABLE IF EXISTS {name}").collect()
+
+
+def test_table_property_defaults_reject_invalid_values(spark, tmp_path):
+    path = tmp_path / "table"
+    with (
+        _settings(spark, **{f"{_DEFAULTS}autoOptimize.optimizeWrite": "maybe"}),
+        pytest.raises(Exception, match=r"(?i)boolean"),
+    ):
+        spark.range(2).write.format("delta").save(str(path))
+    assert not (path / "_delta_log").exists()

@@ -7,6 +7,7 @@ use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 
 use super::mapping::{annotate_new_fields_for_column_mapping, compute_max_column_id};
+use crate::spec::properties::IGNORE_PROTOCOL_DEFAULTS_KEY;
 use crate::spec::{
     ArrayType, CheckpointPolicy, ColumnMappingMode, ColumnMetadataKey, DataType,
     DeltaError as DeltaTableError, DeltaResult, MapType, Metadata, MetadataValue, Protocol,
@@ -397,6 +398,7 @@ pub fn protocol_for_metadata_with_base(
             enable_column_defaults: schema_has_column_defaults(&schema),
             enable_identity_columns: schema_has_identity_columns(&schema),
             enable_variant: contains_variant(schema.fields()),
+            enable_invariants: schema_has_invariants(&schema),
             existing_table: existing_protocol.is_some(),
         },
         configuration,
@@ -405,12 +407,26 @@ pub fn protocol_for_metadata_with_base(
 }
 
 /// Returns `true` if `key` is a Delta protocol directive property (`delta.minReaderVersion`,
-/// `delta.minWriterVersion`, or `delta.feature.*`) that belongs to the protocol action rather
-/// than `metaData.configuration`.
+/// `delta.minWriterVersion`, `delta.feature.*`, or `delta.ignoreProtocolDefaults`) that belongs
+/// to the protocol action rather than `metaData.configuration`.
 pub(crate) fn is_delta_protocol_property(key: &str) -> bool {
     key.eq_ignore_ascii_case("delta.minReaderVersion")
         || key.eq_ignore_ascii_case("delta.minWriterVersion")
+        || key.eq_ignore_ascii_case(IGNORE_PROTOCOL_DEFAULTS_KEY)
         || strip_delta_feature_prefix(key).is_some()
+}
+
+/// Whether a Delta StructType schema has a column that the invariants feature enforces: a column
+/// that is not nullable or has a legacy invariant, in nested structs too. As in Delta Lake, the
+/// fields of array elements and map values do not count.
+pub fn schema_has_invariants(schema: &StructType) -> bool {
+    schema.fields().any(|field| {
+        !field.is_nullable()
+            || field
+                .get_config_value(&ColumnMetadataKey::Invariants)
+                .is_some()
+            || matches!(field.data_type(), DataType::Struct(inner) if schema_has_invariants(inner))
+    })
 }
 
 /// Removes protocol version and table-feature directive properties from `metadata.configuration`.
@@ -670,9 +686,11 @@ fn apply_protocol_version_properties(
     if requested_reader.is_none() && requested_writer.is_none() {
         return Ok(derived);
     }
+    // A new table starts from reader version 1: a reader version that its features require
+    // comes with writer version 7 when merged, so it is not part of the requested pair.
     let base_reader = existing_protocol
         .map(Protocol::min_reader_version)
-        .unwrap_or_else(|| derived.min_reader_version());
+        .unwrap_or(1);
     let base_writer = existing_protocol
         .map(Protocol::min_writer_version)
         .unwrap_or_else(|| derived.min_writer_version());
@@ -703,7 +721,9 @@ fn apply_protocol_version_properties(
 /// In addition to the explicitly toggled features, this function scans the table
 /// `configuration` for `delta.feature.<name> = "supported"` and
 /// `delta.minReaderVersion` / `delta.minWriterVersion` entries and includes
-/// the corresponding protocol requirements.
+/// the corresponding protocol requirements. `enable_invariants` states that the schema has a
+/// column that the invariants feature enforces, which `delta.ignoreProtocolDefaults` keeps.
+#[expect(clippy::too_many_arguments)]
 pub fn protocol_for_create(
     enable_column_mapping: bool,
     enable_timestamp_ntz: bool,
@@ -712,6 +732,7 @@ pub fn protocol_for_create(
     enable_column_defaults: bool,
     enable_identity_columns: bool,
     enable_variant: bool,
+    enable_invariants: bool,
     configuration: &HashMap<String, String>,
 ) -> DeltaResult<Protocol> {
     let derived = derive_protocol_for_features(
@@ -723,6 +744,7 @@ pub fn protocol_for_create(
             enable_column_defaults,
             enable_identity_columns,
             enable_variant,
+            enable_invariants,
             existing_table: false,
         },
         configuration,
@@ -738,6 +760,7 @@ struct ProtocolFeatureInputs {
     enable_column_defaults: bool,
     enable_identity_columns: bool,
     enable_variant: bool,
+    enable_invariants: bool,
     existing_table: bool,
 }
 
@@ -753,6 +776,7 @@ fn derive_protocol_for_features(
         enable_column_defaults,
         enable_identity_columns,
         enable_variant,
+        enable_invariants,
         existing_table,
     } = inputs;
     let mut reader_features = IndexSet::new();
@@ -866,9 +890,18 @@ fn derive_protocol_for_features(
         writer_features.insert(TableFeature::V2Checkpoint);
     }
 
-    if existing_table {
+    // A new table starts at writer version 2, unless it ignores the protocol defaults. Then, like
+    // an existing table, it lists only the features that its metadata requires.
+    let ignore_protocol_defaults = !existing_table
+        && configuration
+            .get(IGNORE_PROTOCOL_DEFAULTS_KEY)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if existing_table || ignore_protocol_defaults {
         if table_properties.append_only() {
             writer_features.insert(TableFeature::AppendOnly);
+        }
+        if ignore_protocol_defaults && enable_invariants {
+            writer_features.insert(TableFeature::Invariants);
         }
         if has_check_constraints {
             writer_features.insert(TableFeature::CheckConstraints);
@@ -933,9 +966,13 @@ fn derive_protocol_for_features(
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{metadata_for_create_with_struct_type, protocol_for_create, protocol_for_metadata};
+    use super::{
+        metadata_for_create_with_struct_type, protocol_for_create, protocol_for_metadata,
+        schema_has_invariants,
+    };
     use crate::spec::{
-        ColumnMetadataKey, DataType, DeltaResult, Metadata, StructField, StructType, TableFeature,
+        ArrayType, ColumnMetadataKey, DataType, DeltaResult, Metadata, StructField, StructType,
+        TableFeature,
     };
 
     #[test]
@@ -992,6 +1029,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &HashMap::new(),
         )?;
         assert_eq!(protocol.min_reader_version(), 1);
@@ -1035,6 +1073,7 @@ mod tests {
                 .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
                 .collect::<HashMap<_, _>>();
             let protocol = protocol_for_create(
+                false,
                 false,
                 false,
                 false,
@@ -1096,6 +1135,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             &HashMap::new(),
         )?;
         assert_eq!(protocol.min_reader_version(), 3);
@@ -1112,12 +1152,111 @@ mod tests {
             "delta.constraints.positive_id".to_string(),
             "id > 0".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 1);
         assert_eq!(protocol.min_writer_version(), 3);
         assert_eq!(protocol.reader_features(), None);
         assert_eq!(protocol.writer_features(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_for_create_ignores_protocol_defaults() -> DeltaResult<()> {
+        fn protocol(entries: &[(&str, &str)]) -> DeltaResult<crate::spec::Protocol> {
+            let config = entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>();
+            protocol_for_create(
+                false, false, false, false, false, false, false, false, &config,
+            )
+        }
+        fn versions(entries: &[(&str, &str)]) -> DeltaResult<(i32, i32)> {
+            let protocol = protocol(entries)?;
+            Ok((protocol.min_reader_version(), protocol.min_writer_version()))
+        }
+        let ignore = ("delta.ignoreProtocolDefaults", "true");
+        assert_eq!(versions(&[])?, (1, 2));
+        assert_eq!(
+            versions(&[("delta.ignoreProtocolDefaults", "false")])?,
+            (1, 2)
+        );
+        assert_eq!(versions(&[ignore])?, (1, 1));
+        assert_eq!(
+            versions(&[ignore, ("delta.minWriterVersion", "3")])?,
+            (1, 3)
+        );
+        for (property, feature) in [
+            ("delta.appendOnly", TableFeature::AppendOnly),
+            ("delta.enableChangeDataFeed", TableFeature::ChangeDataFeed),
+        ] {
+            let required = protocol(&[ignore, (property, "true")])?;
+            assert_eq!(
+                (required.min_reader_version(), required.min_writer_version()),
+                (1, 7)
+            );
+            assert_eq!(required.writer_features(), Some(&[feature][..]));
+        }
+        let feature = ("delta.feature.deletionVectors", "supported");
+        let ignored = protocol(&[ignore, feature])?;
+        assert!(ignored.has_writer_feature(&TableFeature::DeletionVectors));
+        assert!(!ignored.has_writer_feature(&TableFeature::AppendOnly));
+        assert!(!ignored.has_writer_feature(&TableFeature::Invariants));
+        let defaults = protocol(&[feature])?;
+        assert!(defaults.has_writer_feature(&TableFeature::AppendOnly));
+        assert!(defaults.has_writer_feature(&TableFeature::Invariants));
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_for_create_takes_a_writer_version_below_the_features() -> DeltaResult<()> {
+        let config = HashMap::from([
+            ("delta.minWriterVersion".to_string(), "3".to_string()),
+            (
+                "delta.feature.deletionVectors".to_string(),
+                "supported".to_string(),
+            ),
+        ]);
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
+        assert_eq!(
+            (protocol.min_reader_version(), protocol.min_writer_version()),
+            (3, 7)
+        );
+        for feature in [
+            TableFeature::AppendOnly,
+            TableFeature::CheckConstraints,
+            TableFeature::DeletionVectors,
+            TableFeature::Invariants,
+        ] {
+            assert!(protocol.has_writer_feature(&feature), "{feature:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn columns_that_are_not_nullable_are_invariants_outside_arrays_and_maps() -> DeltaResult<()> {
+        let id = StructField::not_null("id", DataType::LONG);
+        let schema = |field: StructField| StructType::try_new([field]);
+        assert!(!schema_has_invariants(&schema(StructField::nullable(
+            "id",
+            DataType::LONG
+        ))?));
+        assert!(schema_has_invariants(&schema(id.clone())?));
+        assert!(schema_has_invariants(&schema(StructField::nullable(
+            "s",
+            DataType::Struct(Box::new(schema(id.clone())?))
+        ))?));
+        assert!(!schema_has_invariants(&schema(StructField::nullable(
+            "a",
+            DataType::Array(Box::new(ArrayType::new(
+                DataType::Struct(Box::new(schema(id)?)),
+                true
+            )))
+        ))?));
         Ok(())
     }
 
@@ -1129,8 +1268,9 @@ mod tests {
             "id > 0".to_string(),
         );
         config.insert("delta.checkpointPolicy".to_string(), "v2".to_string());
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::V2Checkpoint));
@@ -1146,8 +1286,9 @@ mod tests {
             "delta.feature.variantType-preview".to_string(),
             "supported".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, true, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, true, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::VariantTypePreview));
@@ -1166,8 +1307,9 @@ mod tests {
             "delta.enableVariantShredding".to_string(),
             "true".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(!protocol.has_reader_feature(&TableFeature::VariantType));
@@ -1188,8 +1330,9 @@ mod tests {
             "delta.enableVariantShredding".to_string(),
             "true".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, true, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, true, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::VariantType));
@@ -1236,6 +1379,7 @@ mod tests {
                     .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
             );
             let protocol = protocol_for_create(
+                false,
                 false,
                 false,
                 false,
@@ -1291,8 +1435,9 @@ mod tests {
             "delta.feature.variantShredding".to_string(),
             "supported".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, true, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, true, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::VariantType));
@@ -1311,8 +1456,9 @@ mod tests {
             "delta.feature.variantShredding-preview".to_string(),
             "supported".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(!protocol.has_reader_feature(&TableFeature::VariantType));
@@ -1331,8 +1477,9 @@ mod tests {
             "delta.feature.variantShredding".to_string(),
             "supported".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, true, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, true, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::VariantType));
@@ -1396,6 +1543,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 &configuration,
             )?;
             assert_eq!(protocol.min_reader_version(), 1);
@@ -1446,8 +1594,9 @@ mod tests {
     fn protocol_for_create_activates_v2_checkpoint_from_checkpoint_policy() -> DeltaResult<()> {
         let mut config = HashMap::new();
         config.insert("delta.checkpointPolicy".to_string(), "v2".to_string());
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::V2Checkpoint));
@@ -1466,6 +1615,7 @@ mod tests {
                 checkpoint_policy.to_string(),
             )]);
             let protocol = protocol_for_create(
+                false,
                 false,
                 false,
                 false,
@@ -1495,9 +1645,9 @@ mod tests {
             "delta.feature.v2Checkpiont".to_string(), // intentional typo
             "supported".to_string(),
         );
-        let Err(err) =
-            protocol_for_create(false, false, false, false, false, false, false, &config)
-        else {
+        let Err(err) = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        ) else {
             panic!("expected protocol_for_create to error on unknown feature name");
         };
         let msg = err.to_string();
@@ -1516,9 +1666,9 @@ mod tests {
             "delta.feature.v2Checkpoint".to_string(),
             "true".to_string(), // invalid
         );
-        let Err(err) =
-            protocol_for_create(false, false, false, false, false, false, false, &config)
-        else {
+        let Err(err) = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        ) else {
             panic!("expected protocol_for_create to error on invalid feature value");
         };
         let msg = err.to_string();
@@ -1537,8 +1687,9 @@ mod tests {
             "delta.enableDeletionVectors".to_string(),
             "true".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert_eq!(protocol.min_reader_version(), 3);
         assert_eq!(protocol.min_writer_version(), 7);
         assert!(protocol.has_reader_feature(&TableFeature::DeletionVectors));
@@ -1554,8 +1705,9 @@ mod tests {
             "delta.enableDeletionVectors".to_string(),
             "false".to_string(),
         );
-        let protocol =
-            protocol_for_create(false, false, false, false, false, false, false, &config)?;
+        let protocol = protocol_for_create(
+            false, false, false, false, false, false, false, false, &config,
+        )?;
         assert!(!protocol.has_reader_feature(&TableFeature::DeletionVectors));
         assert!(!protocol.has_writer_feature(&TableFeature::DeletionVectors));
         Ok(())
