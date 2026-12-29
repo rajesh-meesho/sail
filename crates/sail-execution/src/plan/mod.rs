@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod cooperative_output;
 mod shuffle_buffer;
 mod shuffle_compact;
 mod shuffle_read;
 mod shuffle_write;
 mod stage_input;
 
+pub(crate) use cooperative_output::CooperativeOutputExec;
 use datafusion::physical_plan::ExecutionPlan;
 use sail_iceberg::physical_plan::IcebergRewriteExec;
 pub(crate) use shuffle_read::ShuffleReadExec;

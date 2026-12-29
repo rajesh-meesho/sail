@@ -11,6 +11,8 @@ use datafusion::common::{Result, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coalesce::LimitedBatchCoalescer;
+use datafusion::physical_plan::coop::make_cooperative;
+use datafusion::physical_plan::execution_plan::SchedulingType;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::future::BoxFuture;
@@ -37,6 +39,9 @@ impl ShuffleReadExec {
         replicated: bool,
     ) -> Self {
         let partitions = properties.output_partitioning().partition_count();
+        let properties = Arc::new(
+            PlanProperties::clone(&properties).with_scheduling_type(SchedulingType::Cooperative),
+        );
         Self {
             properties,
             reader,
@@ -166,7 +171,19 @@ impl ExecutionPlan for ShuffleReadExec {
         Ok(self)
     }
 
+    /// The stream consumes task budget for each batch, so that a task reading inputs that are
+    /// ready without waiting still yields to the runtime, where a stop signal can abort it.
     fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        Ok(make_cooperative(self.read(partition, context)?))
+    }
+}
+
+impl ShuffleReadExec {
+    fn read(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
