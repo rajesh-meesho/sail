@@ -157,6 +157,18 @@ pub(crate) fn session_records_empty_commits(
     session_bool(config, SKIP_RECORDING_EMPTY_COMMITS_CONFIG, true).map(|skip| !skip)
 }
 
+const MERGE_REPARTITION_BEFORE_WRITE_CONFIG: &str =
+    "spark.databricks.delta.merge.repartitionBeforeWrite.enabled";
+
+/// Whether a MERGE into a partitioned table routes the rows that it writes as an optimized write
+/// does, from `spark.databricks.delta.merge.repartitionBeforeWrite.enabled`, `true` by default as
+/// in Delta Lake.
+pub(crate) fn session_merge_repartitions_before_write(
+    config: &SessionConfig,
+) -> datafusion_common::Result<bool> {
+    session_bool(config, MERGE_REPARTITION_BEFORE_WRITE_CONFIG, true)
+}
+
 pub(crate) fn session_bool(
     config: &SessionConfig,
     key: &str,

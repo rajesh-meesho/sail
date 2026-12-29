@@ -149,8 +149,9 @@ def test_cdf_update_delete_merge(spark, tmp_path, deletion_vectors, column_mappi
             assert int(metrics.get("numOutputRows", 0)) == (1 if deletion_vectors else 3)
         else:
             assert int(metrics["numDeletedRows"]) == 1
-            # MERGE's inserted row is in a separate file, so DELETE copies no rows.
-            assert int(metrics.get("numOutputRows", 0)) == 0
+            # MERGE writes the rows of each table partition in one file, so DELETE copies the
+            # inserted row unless it deletes with deletion vectors.
+            assert int(metrics.get("numOutputRows", 0)) == (0 if deletion_vectors else 1)
         cdc = [a["cdc"] for a in _actions(path, version) if "cdc" in a]
         assert cdc
         for action in cdc:

@@ -166,6 +166,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
         bin_size,
     } = prepare_row_level_write_input(
         ctx,
+        &row_level_info.command,
         snapshot_state.metadata().configuration(),
         writer_input,
         &partition_columns,
@@ -328,6 +329,7 @@ pub(crate) async fn assemble_row_level_mor_plan(
         bin_size,
     } = prepare_row_level_write_input(
         ctx,
+        &row_level_info.command,
         snapshot_state.metadata().configuration(),
         writer_input,
         &partition_columns,

@@ -331,6 +331,9 @@ def _last_commit(path):
 @pytest.mark.parametrize("deletion_vectors", [False, True])
 @pytest.mark.parametrize("statement", sorted(ROW_LEVEL_STATEMENTS))
 def test_optimize_write_row_level(session, tmp_path, statement, deletion_vectors):
+    # A MERGE into a partitioned table routes its rows unless this is off, so here the table
+    # property alone decides.
+    session.sql("SET spark.databricks.delta.merge.repartitionBeforeWrite.enabled = false").collect()
     results = {}
     for enabled in [False, True]:
         name = f"delta_optimize_write_{statement}_{int(deletion_vectors)}_{int(enabled)}"

@@ -9,11 +9,15 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, LexRequirement, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use sail_common_datafusion::datasource::RowLevelCommand;
 use sail_physical_plan::writer_route::WriterRepartitionExec;
 
 use super::context::PlannerContext;
 use super::utils::prepare_delta_writer_input;
-use crate::options::{session_optimize_write, session_optimize_write_bin_size};
+use crate::options::{
+    session_merge_repartitions_before_write, session_optimize_write,
+    session_optimize_write_bin_size,
+};
 use crate::physical_plan::create_projection;
 
 const OPTIMIZE_WRITE_PROPERTY: &str = "delta.autoOptimize.optimizeWrite";
@@ -85,14 +89,23 @@ pub(super) fn prepare_write_input(
 }
 
 /// Builds the input of a `DeltaWriterExec` for a DELETE, UPDATE or MERGE that rewrites rows,
-/// optimized when the write asks for it or the table property in `configuration` does.
+/// optimized when the write asks for it or the table property in `configuration` does, and for a
+/// MERGE into a partitioned table unless `spark.databricks.delta.merge.repartitionBeforeWrite.enabled`
+/// is `false`.
 pub(super) fn prepare_row_level_write_input(
     ctx: &PlannerContext<'_>,
+    command: &RowLevelCommand,
     configuration: &HashMap<String, String>,
     input: Arc<dyn ExecutionPlan>,
     partition_columns: &[String],
 ) -> Result<WriterInput> {
-    if optimize_write_setting(ctx, configuration)? {
+    // Delta Lake repartitions the rows that a MERGE writes by the partition columns, so one task
+    // writes each table partition. The route keeps the few files per table partition and writes a
+    // large table partition with several tasks.
+    let merge_route = matches!(command, RowLevelCommand::Merge)
+        && !partition_columns.is_empty()
+        && session_merge_repartitions_before_write(ctx.session().config())?;
+    if merge_route || optimize_write_setting(ctx, configuration)? {
         prepare_optimized_delta_writer_input(ctx, input, partition_columns)
     } else {
         prepare_delta_writer_input(input, partition_columns, None).map(WriterInput::plain)

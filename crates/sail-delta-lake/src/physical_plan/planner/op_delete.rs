@@ -213,6 +213,7 @@ pub async fn build_delete_plan(
         bin_size,
     } = prepare_row_level_write_input(
         ctx,
+        &RowLevelCommand::Delete,
         snapshot_state.metadata().configuration(),
         writer_rows,
         &partition_columns,
