@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, FieldRef, Schema};
+use datafusion::common::config::TableParquetOptions;
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::HigherOrderUDF;
@@ -83,6 +84,19 @@ where
     let message =
         M::decode(buf).map_err(|e| plan_datafusion_err!("failed to decode message: {e}"))?;
     Ok(message)
+}
+
+pub(super) fn try_decode_table_parquet_options(buf: &[u8]) -> Result<TableParquetOptions> {
+    let message = try_decode_message::<gen_datafusion_common::TableParquetOptions>(buf)?;
+    let mut options: TableParquetOptions = (&message).try_into()?;
+    // The DataFusion conversion leaves out the footer key-value metadata that its encoding keeps.
+    // The encoding drops keys without a value, so every decoded key has one.
+    options.key_value_metadata = message
+        .key_value_metadata
+        .into_iter()
+        .map(|(key, value)| (key, Some(value)))
+        .collect();
+    Ok(options)
 }
 
 pub(super) fn try_decode_schema(buf: &[u8]) -> Result<Schema> {
@@ -291,4 +305,21 @@ pub(super) fn try_decode_higher_order_udf(
             Arc::from(session_timezone),
         ))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_parquet_options_keep_their_footer_metadata() -> Result<()> {
+        let mut options = TableParquetOptions::default();
+        options
+            .key_value_metadata
+            .insert("key".to_string(), Some("value".to_string()));
+        let message = gen_datafusion_common::TableParquetOptions::try_from(&options)?;
+        let decoded = try_decode_table_parquet_options(&message.encode_to_vec())?;
+        assert_eq!(decoded.key_value_metadata, options.key_value_metadata);
+        Ok(())
+    }
 }

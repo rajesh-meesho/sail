@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use datafusion::common::config::{ArrowOptions, CsvOptions, TableParquetOptions};
+use datafusion::common::config::{ArrowOptions, CsvOptions};
 use datafusion::common::parsers::CompressionTypeVariant;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{
@@ -423,7 +423,7 @@ use crate::plan::{StageInputExec, r#gen};
 use crate::proto::converter::MAX_EMPTY_GROUPING_SETS;
 use crate::proto::decode::{
     try_decode_field_ref, try_decode_message, try_decode_physical_expr_with_converter,
-    try_decode_physical_plan_with_converter, try_decode_schema,
+    try_decode_physical_plan_with_converter, try_decode_schema, try_decode_table_parquet_options,
 };
 #[cfg(test)]
 use crate::proto::decode::{try_decode_physical_expr, try_decode_physical_plan};
@@ -889,9 +889,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 // decoding needs the complete file/partition/virtual schema.
                 base_config.schema = Some(table_schema.table_schema().as_ref().try_into()?);
                 let predicate_schema = Arc::clone(table_schema.table_schema());
-                let options =
-                    try_decode_message::<gen_datafusion_common::TableParquetOptions>(&options)?;
-                let options: TableParquetOptions = (&options).try_into()?;
+                let options = try_decode_table_parquet_options(&options)?;
                 let predicate = predicate
                     .map(|predicate| {
                         try_decode_physical_expr_with_converter(
@@ -1948,9 +1946,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .map_err(|e| plan_datafusion_err!("invalid Parquet write path: {e}"))?;
                 let write_id = uuid::Uuid::try_parse(&write_id)
                     .map_err(|e| plan_datafusion_err!("invalid Parquet write ID: {e}"))?;
-                let options =
-                    try_decode_message::<gen_datafusion_common::TableParquetOptions>(&options)?;
-                let options: TableParquetOptions = (&options).try_into()?;
+                let options = try_decode_table_parquet_options(&options)?;
                 let ordering = ordering
                     .map(|ordering| {
                         self.try_decode_lex_ordering(
@@ -8622,6 +8618,7 @@ fn decode_range_sample_options(
 mod tests {
     use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
     use datafusion::arrow::datatypes::{Schema, SchemaRef};
+    use datafusion::common::config::TableParquetOptions;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::functions::datetime::date_part::DatePartFunc;
     use datafusion::functions::datetime::date_trunc::DateTruncFunc;
