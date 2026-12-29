@@ -602,6 +602,10 @@ impl ExecutionPlan for DeltaCommitExec {
         let table_replacement = self.table_replacement.clone();
 
         let properties = CommitProperties::with_checksum_config(context.session_config())?;
+        let records_empty_commit = self.table_exists
+            && staged_create.is_none()
+            && table_replacement.is_none()
+            && crate::options::session_records_empty_commits(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -715,8 +719,9 @@ impl ExecutionPlan for DeltaCommitExec {
             }
             // Empty overwrites may emit writer metrics but no log actions. They still
             // register a missing name, just like an idempotent retry.
-            if (!has_data && commit_context.transaction.is_none())
-                || !has_commit_payload_actions(&final_actions)
+            if !records_empty_commit
+                && ((!has_data && commit_context.transaction.is_none())
+                    || !has_commit_payload_actions(&final_actions))
             {
                 if let Some(replacement) = table_replacement
                     && !replacement.existing

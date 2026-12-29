@@ -146,6 +146,17 @@ fn parse_mebibyte_size(value: &str) -> Option<u64> {
     number.checked_mul(1 << shift).filter(|bytes| *bytes > 0)
 }
 
+const SKIP_RECORDING_EMPTY_COMMITS_CONFIG: &str =
+    "spark.databricks.delta.skipRecordingEmptyCommits";
+
+/// Whether a commit that changes no files is recorded in the log. Delta Lake skips such commits
+/// unless `spark.databricks.delta.skipRecordingEmptyCommits` is `false`.
+pub(crate) fn session_records_empty_commits(
+    config: &SessionConfig,
+) -> datafusion_common::Result<bool> {
+    session_bool(config, SKIP_RECORDING_EMPTY_COMMITS_CONFIG, true).map(|skip| !skip)
+}
+
 pub(crate) fn session_bool(
     config: &SessionConfig,
     key: &str,

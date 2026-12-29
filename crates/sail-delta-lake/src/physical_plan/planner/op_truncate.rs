@@ -26,7 +26,8 @@ pub(super) async fn build_truncate_plan(
     let snapshot = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    // Validate even empty tables, for which the commit node intentionally skips a commit.
+    // Validate even empty tables, whose truncation changes no files and is committed only when
+    // the session records empty commits.
     DeltaWriteContext::validate_snapshot_write_target(snapshot, &DeltaOperation::Truncate {})?;
     PROTOCOL
         .check_append_only(snapshot)
