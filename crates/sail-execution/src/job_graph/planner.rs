@@ -59,6 +59,7 @@ use sail_physical_plan::remote_checkpoint::RemoteCheckpointCommitExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::scalar_subquery::reads_scalar_subquery;
 use sail_physical_plan::shared_cte::{SharedCte, SharedCteExec, SharedCteScanExec};
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 use sail_physical_plan::writer_route::WriterRepartitionExec;
 
 use super::join_filter::{JoinFilterBuildExec, JoinFilterBuildRefExec, plan_join_filters};
@@ -955,6 +956,7 @@ fn plan_job_graph_stages(
     } else if plan.is::<NestedLoopJoinExec>()
         || plan.is::<CrossJoinExec>()
         || plan.is::<PiecewiseMergeJoinExec>()
+        || plan.is::<ValueSetFilterExec>()
     {
         let (left, right) = plan.children().two()?;
         vec![

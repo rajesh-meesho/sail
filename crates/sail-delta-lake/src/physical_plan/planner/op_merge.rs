@@ -9,13 +9,11 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
-use datafusion_common::{JoinType, NullEquality};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal};
 use sail_common_datafusion::datasource::{
@@ -23,6 +21,7 @@ use sail_common_datafusion::datasource::{
     RowLevelOperationType, RowLevelTarget,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 
 use super::super::writer_options::DeltaWriterExecOptions;
 use super::commit::{
@@ -138,13 +137,7 @@ pub(crate) async fn build_row_level_rewrite_plan(
     //
     // Untouched files remain as-is (not removed, not rewritten).
     let writer_input: Arc<dyn ExecutionPlan> = if let Some(touched_plan) = &touched_plan_opt {
-        build_targeted_writer_input(
-            row_level_info.command,
-            &expanded,
-            touched_plan,
-            !ctx.config().identity_columns_to_track.is_empty()
-                || options.merge_change_data_preimage.is_some(),
-        )?
+        build_targeted_writer_input(row_level_info.command, &expanded, touched_plan)?
     } else if options.merge_change_data_preimage.is_some() {
         // Without file removals, untouched target rows must not be rewritten.
         // NULL paths retain inserts and source-metric rows from the same evaluation.
@@ -500,24 +493,24 @@ pub(super) fn sort_by_column_preserving_partitioning(
 
 /// Build targeted writer input for a Copy-on-Write UPDATE or MERGE.
 ///
-/// Filters the expanded plan to include only:
-/// - Insert rows (path is NULL) — new rows not in any existing file
-/// - Touched rows (inner join with touched files) — rows from files being rewritten
+/// Keeps the rows of the touched files, read from one evaluation of the expanded plan.
+/// MERGE also keeps the rows that no target file holds (path is NULL): inserted rows
+/// and source metrics. The touched paths are read in full by every partition.
 fn build_targeted_writer_input(
     command: RowLevelCommand,
     expanded: &Arc<dyn ExecutionPlan>,
     touched_plan: &Arc<dyn ExecutionPlan>,
-    single_evaluation: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // Keep the postimage stream single-consumer: it may contain stateful identity allocation.
-    let projected_for_touched = if single_evaluation {
-        Arc::clone(expanded)
-    } else {
-        reset_plan_states(Arc::clone(expanded))?
+    let keep_inserted = match command {
+        RowLevelCommand::Merge => true,
+        RowLevelCommand::Update => false,
+        RowLevelCommand::Truncate | RowLevelCommand::Delete => {
+            return internal_err!(
+                "DELETE/TRUNCATE does not use the targeted row-level writer input assembly path"
+            );
+        }
     };
-    let touched_plan_for_writer = reset_plan_states(Arc::clone(touched_plan))?;
-    let projected_schema = expanded.schema();
-    if projected_schema.column_with_name(PATH_COLUMN).is_none() {
+    if expanded.schema().column_with_name(PATH_COLUMN).is_none() {
         return internal_err!(
             "row-level writer input is missing required column '{PATH_COLUMN}' for targeted rewrite"
         );
@@ -531,79 +524,16 @@ fn build_targeted_writer_input(
             "row-level touched file plan is missing required column '{PATH_COLUMN}'"
         );
     }
-
-    let path_idx = projected_schema
-        .index_of(PATH_COLUMN)
-        .map_err(|e| DataFusionError::Plan(format!("{e}")))?;
-
-    // Touched rows: inner join touched_paths (small, collected) with writer input (big).
-    let touched_schema = touched_plan.schema();
-    let touched_idx = touched_schema
-        .index_of(PATH_COLUMN)
-        .map_err(|e| DataFusionError::Plan(format!("{e}")))?;
-
-    let join = Arc::new(HashJoinExec::try_new(
-        touched_plan_for_writer,
-        projected_for_touched,
-        vec![(
-            Arc::new(Column::new(PATH_COLUMN, touched_idx)),
-            Arc::new(Column::new(PATH_COLUMN, path_idx)),
-        )],
-        None,
-        &if command == RowLevelCommand::Merge && single_evaluation {
-            JoinType::Right
-        } else {
-            JoinType::Inner
-        },
-        None,
-        PartitionMode::CollectLeft,
-        NullEquality::NullEqualsNothing,
-        false,
-    )?);
-    let join: Arc<dyn ExecutionPlan> = if command == RowLevelCommand::Merge && single_evaluation {
-        let touched: Arc<dyn PhysicalExpr> =
-            Arc::new(datafusion_physical_expr::expressions::IsNotNullExpr::new(
-                Arc::new(Column::new(PATH_COLUMN, touched_idx)),
-            ));
-        let inserted: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(Arc::new(Column::new(
-            PATH_COLUMN,
-            touched_schema.fields().len() + path_idx,
-        ))));
-        Arc::new(FilterExec::try_new(
-            Arc::new(BinaryExpr::new(touched, Operator::Or, inserted)),
-            join,
-        )?)
-    } else {
-        join
-    };
-
-    // Keep only the right side columns (original writer input schema) after join.
-    let left_cols = touched_schema.fields().len();
-    let proj_exprs = projected_schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            (
-                Arc::new(Column::new(f.name(), left_cols + i))
-                    as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-                f.name().clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let touched_rows: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(proj_exprs, join)?);
-
-    match command {
-        RowLevelCommand::Merge if !single_evaluation => {
-            UnionExec::try_new(vec![build_insert_rows_input(expanded)?, touched_rows])
-        }
-        RowLevelCommand::Update | RowLevelCommand::Merge => Ok(touched_rows),
-        RowLevelCommand::Truncate | RowLevelCommand::Delete => {
-            internal_err!(
-                "DELETE/TRUNCATE does not use the targeted row-level writer input assembly path"
-            )
-        }
-    }
+    let touched = reset_plan_states(Arc::clone(touched_plan))?;
+    let touched_path = Arc::new(Column::new_with_schema(PATH_COLUMN, &touched.schema())?);
+    let path = Arc::new(Column::new_with_schema(PATH_COLUMN, &expanded.schema())?);
+    Ok(Arc::new(ValueSetFilterExec::try_new(
+        touched,
+        touched_path,
+        Arc::clone(expanded),
+        path,
+        keep_inserted,
+    )?))
 }
 
 /// Build MERGE MoR writer input for source-only INSERT rows.

@@ -394,6 +394,7 @@ use sail_physical_plan::streaming::filter::StreamFilterExec;
 use sail_physical_plan::streaming::limit::StreamLimitExec;
 use sail_physical_plan::streaming::source_adapter::StreamSourceAdapterExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 use sail_physical_plan::writer_route::WriterRouteExec;
 use sail_python_udf::config::PySparkUdfConfig;
 use sail_python_udf::udf::pyspark_batch_collector::PySparkBatchCollectorUDF;
@@ -2391,6 +2392,35 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 try_decode_physical_plan_with_converter(ctx, self, proto_converter, &sample)?,
                 decode_range_sample_options(options)?,
             )?)),
+            NodeKind::ValueSetFilter(r#gen::ValueSetFilterExecNode {
+                values,
+                values_key,
+                input,
+                input_key,
+                keep_nulls,
+            }) => {
+                let values =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &values)?;
+                let values_key = try_decode_physical_expr_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &values_key,
+                    &values.schema(),
+                )?;
+                let input =
+                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
+                let input_key = try_decode_physical_expr_with_converter(
+                    ctx,
+                    self,
+                    proto_converter,
+                    &input_key,
+                    &input.schema(),
+                )?;
+                Ok(Arc::new(ValueSetFilterExec::try_new(
+                    values, values_key, input, input_key, keep_nulls,
+                )?))
+            }
             NodeKind::RangeChannel(r#gen::RangeChannelExecNode {
                 input,
                 split_points,
@@ -4477,6 +4507,30 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     proto_converter,
                     resample.decisions().clone(),
                 )?,
+            })
+        } else if let Some(filter) = node.downcast_ref::<ValueSetFilterExec>() {
+            NodeKind::ValueSetFilter(r#gen::ValueSetFilterExecNode {
+                values: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    filter.values().clone(),
+                )?,
+                values_key: try_encode_physical_expr_with_converter(
+                    self,
+                    proto_converter,
+                    filter.values_key(),
+                )?,
+                input: try_encode_physical_plan_with_converter(
+                    self,
+                    proto_converter,
+                    filter.input().clone(),
+                )?,
+                input_key: try_encode_physical_expr_with_converter(
+                    self,
+                    proto_converter,
+                    filter.input_key(),
+                )?,
+                keep_nulls: filter.keep_nulls(),
             })
         } else if let Some(channel) = node.downcast_ref::<RangeChannelExec>() {
             let input = try_encode_physical_plan_with_converter(
@@ -9423,6 +9477,40 @@ mod tests {
         assert_eq!(decoded.channels(), 7);
         assert_eq!(decoded.target_bytes(), 3 << 30);
         assert_eq!(decoded.schema(), plan.schema());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_value_set_filter() -> Result<()> {
+        use datafusion::physical_expr::expressions::{CastExpr, col};
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let values = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+        let input = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("k", DataType::Utf8, true),
+        ]));
+        let codec = RemoteExecutionCodec;
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(col("a", &input)?, DataType::Utf8, None));
+        for input_key in [col("k", &input)?, cast] {
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(ValueSetFilterExec::try_new(
+                Arc::new(EmptyExec::new(Arc::clone(&values))),
+                col("v", &values)?,
+                Arc::new(EmptyExec::new(Arc::clone(&input))),
+                Arc::clone(&input_key),
+                true,
+            )?);
+            let bytes = try_encode_physical_plan(&codec, Arc::clone(&plan))?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let decoded = decoded
+                .downcast_ref::<ValueSetFilterExec>()
+                .ok_or_else(|| plan_datafusion_err!("decoded plan is not a ValueSetFilterExec"))?;
+            assert_eq!(decoded.values_key().to_string(), "v@0");
+            assert_eq!(decoded.input_key().to_string(), input_key.to_string());
+            assert!(decoded.keep_nulls());
+            assert_eq!(decoded.schema(), plan.schema());
+        }
         Ok(())
     }
 

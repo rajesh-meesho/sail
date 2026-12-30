@@ -32,5 +32,6 @@ pub mod skippable_reduce;
 pub mod spark_partition_id;
 pub mod streaming;
 pub mod tail;
+pub mod value_set_filter;
 pub mod writer_input;
 pub mod writer_route;

@@ -20,6 +20,7 @@ use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use sail_physical_plan::barrier::BarrierExec;
 use sail_physical_plan::join_filter::JoinFilterExec;
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::plan::StageInputExec;
@@ -472,6 +473,7 @@ impl JobGraph {
 /// inputs as it comes, and a barrier runs its inputs to the end one by one. A join
 /// filter waits for its summary for a limited time, then takes the data of its input
 /// as it comes while it reads the summary, and drops its input when no row can match.
+/// A value set filter reads its values to the end before its input.
 /// Among others, a sort-merge join is not listed: it decides by the data which
 /// input it reads next.
 fn reads_inputs_in_fixed_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -484,7 +486,8 @@ fn reads_inputs_in_fixed_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
         || plan.is::<InterleaveExec>()
         || plan.is::<ScalarSubqueryExec>()
         || plan.is::<BarrierExec>()
-        || plan.is::<JoinFilterExec>();
+        || plan.is::<JoinFilterExec>()
+        || plan.is::<ValueSetFilterExec>();
     (children.len() < 2 || known) && children.into_iter().all(reads_inputs_in_fixed_order)
 }
 

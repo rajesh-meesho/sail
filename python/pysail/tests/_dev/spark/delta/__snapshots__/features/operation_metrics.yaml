@@ -18,22 +18,22 @@ data:
   operation: MERGE
   operationMetrics:
     executionTimeMs: <time_ms>
-    numAddedBytes: 4172
-    numAddedFiles: 4
-    numFiles: 4
-    numOutputBytes: 4172
-    numOutputFiles: 4
+    numAddedBytes: 3168
+    numAddedFiles: 3
+    numFiles: 3
+    numOutputBytes: 3168
+    numOutputFiles: 3
     numOutputRows: 6
     numRemovedBytes: 1096
     numRemovedFiles: 1
     numSourceRows: 4
-    numTargetBytesAdded: 4172
+    numTargetBytesAdded: 3168
     numTargetBytesRemoved: 1096
     numTargetChangeFilesAdded: 0
     numTargetDeletionVectorsAdded: 0
     numTargetDeletionVectorsRemoved: 0
     numTargetDeletionVectorsUpdated: 0
-    numTargetFilesAdded: 4
+    numTargetFilesAdded: 3
     numTargetFilesRemoved: 1
     numTargetRowsCopied: 4
     numTargetRowsDeleted: 0

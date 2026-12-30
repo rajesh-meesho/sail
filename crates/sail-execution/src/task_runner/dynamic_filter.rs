@@ -7,6 +7,9 @@
 //! partition of its stage, so a join that the task runs at one of several partitions would wait
 //! for reports that never come. The task gives each such join inputs of one partition, then lets
 //! DataFusion push the join filters into the scans of the task.
+//!
+//! A value set filter reads all of its values in each task, so it fills its dynamic filter
+//! without waiting for other partitions.
 
 use std::sync::Arc;
 
@@ -35,9 +38,10 @@ use sail_physical_plan::join_filter::JoinFilterExec;
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::range_repartition::RangeRepartitionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 
-/// Marks a job context whose tasks push the dynamic filters of their collected hash joins into
-/// their scans.
+/// Marks a job context whose tasks push the dynamic filters of their collected hash joins and
+/// value set filters into their scans.
 pub(crate) struct BroadcastJoinFilters;
 
 /// The context with [`BroadcastJoinFilters`].
@@ -47,9 +51,10 @@ pub(crate) fn with_broadcast_join_filters(context: &TaskContext) -> Arc<TaskCont
     Arc::new(with_config(context, config))
 }
 
-/// The task plan with the dynamic filters of its collected hash joins pushed into its scans, and
-/// a context in which the joins fill them, when the context carries [`BroadcastJoinFilters`],
-/// the options keep dynamic filters on, and every join gets the build reports that it counts.
+/// The task plan with the dynamic filters of its collected hash joins and value set filters
+/// pushed into its scans, and a context in which those nodes fill them, when the context carries
+/// [`BroadcastJoinFilters`], the options keep dynamic filters on, and every join gets the build
+/// reports that it counts.
 /// `partition` is the partition of the plan that the task runs.
 pub(super) fn push_join_dynamic_filters(
     plan: Arc<dyn ExecutionPlan>,
@@ -86,15 +91,17 @@ fn with_config(context: &TaskContext, config: SessionConfig) -> TaskContext {
     )
 }
 
-/// The task plan with the dynamic filters of its hash joins pushed into its scans, or none when
-/// the plan has no collected hash join, a join with a filter has a build key of a nested type,
-/// or a join would wait for a partition that the task does not run.
+/// The task plan with the dynamic filters of its hash joins and value set filters pushed into
+/// its scans, or none when the plan has neither a collected hash join nor a value set filter, a
+/// join with a filter has a build key of a nested type, or a join would wait for a partition
+/// that the task does not run. In the last two cases the value set filters of the plan run
+/// without dynamic filters too.
 fn filtered_plan(
     plan: &Arc<dyn ExecutionPlan>,
     partition: usize,
     options: &ConfigOptions,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if !any_node(plan, is_viewable_join)? {
+    if !any_node(plan, fills_filter_in_task)? {
         return Ok(None);
     }
     let plan = view_joins(plan, Runs::One(partition))?;
@@ -106,15 +113,15 @@ fn filtered_plan(
     let plan = FilterPushdown::new_post_optimization().optimize(plan, &options)?;
     if any_node(&plan, has_nested_filter_key)? {
         log::debug!(
-            "partition {partition} runs without join dynamic filters: a hash join with a filter \
-            has a nested build key"
+            "partition {partition} runs without dynamic filters of joins and value set filters: a \
+            hash join with a filter has a nested build key"
         );
         return Ok(None);
     }
     if !reports_arrive(&plan, Runs::One(partition))? {
         log::debug!(
-            "partition {partition} runs without join dynamic filters: a hash join with a filter \
-            would not get every build report"
+            "partition {partition} runs without dynamic filters of joins and value set filters: a \
+            hash join with a filter would not get every build report"
         );
         return Ok(None);
     }
@@ -213,7 +220,10 @@ fn child_runs(plan: &dyn ExecutionPlan, partition: usize) -> Option<Vec<Runs>> {
     if let Some(map) = plan.downcast_ref::<PartitionMapExec>() {
         return Some(vec![Runs::One(map.input_partition)]);
     }
-    if plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() {
+    if plan.is::<CrossJoinExec>()
+        || plan.is::<NestedLoopJoinExec>()
+        || plan.is::<ValueSetFilterExec>()
+    {
         return Some(vec![Runs::All, one]);
     }
     if plan.is::<SortMergeJoinExec>() {
@@ -259,6 +269,11 @@ fn child_runs(plan: &dyn ExecutionPlan, partition: usize) -> Option<Vec<Runs>> {
         }
         _ => None,
     }
+}
+
+/// Whether a node can fill a dynamic filter from what the task reads.
+fn fills_filter_in_task(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    is_viewable_join(plan) || plan.is::<ValueSetFilterExec>()
 }
 
 /// Whether a plan is a collected hash join that can get a dynamic filter, which needs every
@@ -598,6 +613,25 @@ mod tests {
         assert_eq!(plan.output_partitioning().partition_count(), 2);
         assert_eq!(run(&ctx, &plan, 1).await?, 1);
         assert!(run(&ctx, &plan, 0).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_task_fills_the_filter_of_a_value_set_filter_from_its_own_values() -> TestResult {
+        let ctx = SessionContext::new_with_config(SessionConfig::new());
+        let input = scan(&ctx, "t", vec![vec![1, 2], vec![3, 4]]).await?;
+        let values = rows(vec![3])?;
+        let values_key = col("id", &values.schema())?;
+        let input_key = col("id", &input.schema())?;
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(ValueSetFilterExec::try_new(
+            values, values_key, input, input_key, false,
+        )?);
+        let Some(plan) = filtered_plan(&plan, 1, &options(&ctx))? else {
+            return Err("the value set filter gets no filter".into());
+        };
+        assert!(text(&plan).contains("DynamicFilter"), "{}", text(&plan));
+        assert_eq!(run(&ctx, &plan, 1).await?, 1);
+        assert_eq!(run(&ctx, &plan, 0).await?, 0);
         Ok(())
     }
 

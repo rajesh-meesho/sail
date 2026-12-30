@@ -36,6 +36,7 @@ use sail_common_datafusion::scan::ParquetScanMetadata;
 use sail_data_source::formats::csv::CsvSource;
 use sail_function::aggregate::order::{is_order_irrelevant, stops_at_overflow};
 use sail_physical_plan::shared_cte::SharedCteExec;
+use sail_physical_plan::value_set_filter::ValueSetFilterExec;
 
 use crate::aggregate_merge::is_average_of_small_integers;
 
@@ -43,13 +44,13 @@ use crate::aggregate_merge::is_average_of_small_integers;
 /// Runs after EnsureRequirements, which otherwise splits files by byte size and
 /// treats filtered (inexact) row counts as a reason to add round-robin exchanges.
 ///
-/// With `parallel_probes`, the probe input of a `CollectLeft` hash join keeps its
-/// parallelism: a scan whose row groups are fewer than its byte ranges is followed
-/// by a round-robin exchange to the number of byte ranges, and a round-robin
-/// exchange above the scan is kept, so the join does not probe in fewer partitions
-/// than the scan was planned with. The exchange changes the order of the joined rows,
-/// so it is only added where that order cannot change the result, and it has no more
-/// partitions than its input has batches.
+/// With `parallel_probes`, the probe input of a `CollectLeft` hash join, and the input
+/// of a value set filter, keeps its parallelism: a scan whose row groups are fewer than
+/// its byte ranges is followed by a round-robin exchange to the number of byte ranges,
+/// and a round-robin exchange above the scan is kept, so the join does not probe in
+/// fewer partitions than the scan was planned with. The exchange changes the order of
+/// the joined rows, so it is only added where that order cannot change the result, and
+/// it has no more partitions than its input has batches.
 #[derive(Debug, Default)]
 pub struct OptimizeScanPartitions {
     pub parallel_probes: bool,
@@ -75,9 +76,9 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
 
 /// Rewrites the scans of the plan. `limited` is set below an operator with a fetch that does
 /// not consume all of its input first. `probe` is set below the probe input of a `CollectLeft`
-/// hash join, through filters and projections, when `parallel_probes` is set and the order of
-/// the rows cannot change the result, which `order_free` tells, as [`input_order_free`]
-/// describes.
+/// hash join or the input of a value set filter, through filters and projections, when
+/// `parallel_probes` is set and the order of the rows cannot change the result, which
+/// `order_free` tells, as [`input_order_free`] describes.
 fn rewrite(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -93,19 +94,23 @@ fn rewrite(
     let collect_left_join = plan
         .downcast_ref::<HashJoinExec>()
         .is_some_and(|join| join.mode == PartitionMode::CollectLeft);
+    // A value set filter reads its values in full, and its partitions are those of its input.
+    let value_set_filter = plan.is::<ValueSetFilterExec>();
     let passes_probe =
         plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<CooperativeExec>();
-    // Unknown scan partition counts may shrink through unary operators and
-    // union/collect-left joins. Keep partition alignment for other multi-input
-    // operators (e.g. InterleaveExec). Explicit exchanges retain their outputs.
-    let allow_count_change = children.len() <= 1 || plan.is::<UnionExec>() || collect_left_join;
+    // Unknown scan partition counts may shrink through unary operators, unions,
+    // collect-left joins and value set filters. Keep partition alignment for other
+    // multi-input operators (e.g. InterleaveExec). Explicit exchanges retain their outputs.
+    let allow_count_change =
+        children.len() <= 1 || plan.is::<UnionExec>() || collect_left_join || value_set_filter;
     let children = children
         .into_iter()
         .enumerate()
         .map(|(index, child)| {
             let child_order_free = parallel_probes && input_order_free(&plan, index, order_free)?;
-            let child_probe =
-                child_order_free && ((collect_left_join && index == 1) || (probe && passes_probe));
+            let child_probe = child_order_free
+                && (((collect_left_join || value_set_filter) && index == 1)
+                    || (probe && passes_probe));
             let rewritten = rewrite(
                 Arc::clone(child),
                 config,
@@ -231,7 +236,8 @@ fn input_order_free(plan: &Arc<dyn ExecutionPlan>, index: usize, order_free: boo
         || plan.is::<SortExec>()
         || plan.is::<SortPreservingMergeExec>()
         || plan.is::<OutputRequirementExec>()
-        || plan.is::<ScalarSubqueryExec>())
+        || plan.is::<ScalarSubqueryExec>()
+        || plan.is::<ValueSetFilterExec>())
 }
 
 /// Returns whether the order of the input rows of the aggregate cannot change its result, as
@@ -399,7 +405,7 @@ mod tests {
         ScalarSubqueryResults, SubqueryIndex,
     };
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion::physical_expr::expressions::{CastExpr, Column, lit};
+    use datafusion::physical_expr::expressions::{CastExpr, Column, col, lit};
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -552,6 +558,22 @@ mod tests {
         };
         assert_eq!(probe_partitions(join(filter()?)?, false)?, 1);
         assert_eq!(probe_partitions(join(filter()?)?, true)?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_set_filter_reads_its_input_in_the_partitions_of_its_scan() -> Result<()> {
+        let filter = || -> Result<Arc<dyn ExecutionPlan>> {
+            let (values, input) = (scan(4)?, scan(4)?);
+            let values_key = col("k", &values.schema())?;
+            let input_key = col("k", &input.schema())?;
+            Ok(Arc::new(ValueSetFilterExec::try_new(
+                values, values_key, input, input_key, false,
+            )?))
+        };
+        // One row group read as four ranges becomes one partition, unless it is a probe.
+        assert_eq!(probe_partitions(filter()?, false)?, 1);
+        assert_eq!(probe_partitions(filter()?, true)?, 4);
         Ok(())
     }
 

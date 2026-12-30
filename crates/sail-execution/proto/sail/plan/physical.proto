@@ -112,6 +112,7 @@ message ExtendedPhysicalPlanNode {
     JoinFilterExecNode join_filter = 95;
     JoinFilterSummaryExecNode join_filter_summary = 96;
     WriterRouteExecNode writer_route = 97;
+    ValueSetFilterExecNode value_set_filter = 98;
   }
 }
 
@@ -1501,6 +1502,14 @@ message WriterRouteExecNode {
   repeated uint64 key_columns = 2;
   uint64 channels = 3;
   uint64 target_bytes = 4;
+}
+
+message ValueSetFilterExecNode {
+  bytes values = 1;
+  bytes values_key = 2;
+  bytes input = 3;
+  bytes input_key = 4;
+  bool keep_nulls = 5;
 }
 
 message CoalesceExecNode {

@@ -331,8 +331,10 @@
     Whether a hash join whose tasks each read its whole build input, such as a broadcast
     join, gives its probe scan in the same task a filter of the build keys. Each task fills
     the filter from its own build input, without waiting for other tasks, and the scan uses
-    it to skip files, row groups and pages. Tasks add these filters to the plan they run, so
-    the plan that EXPLAIN shows does not include them.
+    it to skip files, row groups and pages. A filter of rows by a set of values that each task
+    reads in full, such as the files that a Delta MERGE or UPDATE rewrites, does the same.
+    Tasks add these filters to the plan they run, so the plan that EXPLAIN shows does not
+    include them.
   experimental: true
 
 - key: cluster.join_filter.max_build_rows
